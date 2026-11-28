@@ -43,15 +43,17 @@ impl PedalState {
 
     /// Engaging sostenuto captures exactly the keys held at that instant — the
     /// pedal's tab rail can only catch damper levers that are already raised,
-    /// so keys pressed afterwards are not held. Releasing it drops the whole
-    /// captured set at once.
+    /// so keys pressed afterwards are not held. Only the rising edge
+    /// (`false -> true`) captures: repeated or continuous `true` messages while
+    /// the pedal is already down keep the originally captured set. Releasing it
+    /// drops the whole captured set at once.
     pub fn set_sostenuto(&mut self, on: bool, held: &[bool; NUM_KEYS]) {
-        self.sostenuto = on;
-        if on {
+        if on && !self.sostenuto {
             self.captured = *held;
-        } else {
+        } else if !on {
             self.captured = [false; NUM_KEYS];
         }
+        self.sostenuto = on;
     }
 
     pub fn is_captured(&self, index: usize) -> bool {
@@ -182,12 +184,80 @@ mod tests {
     }
 
     #[test]
-    fn re_engaging_sostenuto_recaptures() {
+    fn repeated_sostenuto_on_keeps_the_original_captured_set() {
         let mut p = PedalState::new();
         p.set_sostenuto(true, &held_set(&[48]));
+        // Continuous controllers send repeated CC 66 >= 64 while the pedal is
+        // already engaged; this must not overwrite the captured set.
+        p.set_sostenuto(true, &held_set(&[60]));
+        p.set_sostenuto(true, &held_set(&[]));
+        assert!(p.is_captured(key_index(48).unwrap()));
+        assert!(!p.is_captured(key_index(60).unwrap()));
+    }
+
+    #[test]
+    fn re_engaging_sostenuto_after_release_recaptures() {
+        let mut p = PedalState::new();
+        p.set_sostenuto(true, &held_set(&[48]));
+        p.set_sostenuto(false, &held_set(&[]));
         p.set_sostenuto(true, &held_set(&[60]));
         assert!(!p.is_captured(key_index(48).unwrap()));
         assert!(p.is_captured(key_index(60).unwrap()));
+    }
+
+    /// A continuous sostenuto CC 66 stream `0, 70, 80, 90, 0` keeps the keys
+    /// held at the rising edge (70) captured through 80 and 90, and drops them
+    /// only when the pedal returns below 64 at 0.
+    #[test]
+    fn sostenuto_cc_stream_captures_only_on_rising_edge() {
+        use crate::engine::Engine;
+        use crate::midi::ump::Midi1Stream;
+        use crate::preset::Preset;
+
+        let (mut engine, _tx) = Engine::new(&Preset::default());
+        let mut stream = Midi1Stream::new();
+        let mut push = |engine: &mut Engine, bytes: &[u8]| {
+            stream.push_bytes(bytes, |event| engine.handle_event(event));
+        };
+
+        let c3 = key_index(48).unwrap();
+        let c4 = key_index(60).unwrap();
+
+        // Pedal starts up (CC 66 = 0); strike and hold C3.
+        push(&mut engine, &[0xB0, 66, 0]);
+        push(&mut engine, &[0x90, 48, 90]);
+        // Rising edge (CC 66 = 70): captures C3.
+        push(&mut engine, &[0xB0, 66, 70]);
+        assert!(engine.pedals().is_captured(c3));
+
+        // Release C3 and press C4 while the pedal continues travelling down.
+        push(&mut engine, &[0x80, 48, 64]);
+        push(&mut engine, &[0x90, 60, 90]);
+        push(&mut engine, &[0xB0, 66, 80]);
+        assert!(
+            engine.pedals().is_captured(c3),
+            "CC 66 = 80 wiped C3 from the captured set"
+        );
+        assert!(
+            !engine.pedals().is_captured(c4),
+            "CC 66 = 80 newly captured C4 while already engaged"
+        );
+
+        // Release C4 and send another value above 64 (CC 66 = 90): C3 stays
+        // captured and undamped; C4 is damped.
+        push(&mut engine, &[0x80, 60, 64]);
+        push(&mut engine, &[0xB0, 66, 90]);
+        assert!(
+            engine.pedals().is_captured(c3),
+            "CC 66 = 90 wiped C3 from the captured set"
+        );
+        assert_eq!(engine.pedals().damper_amount(c3, false), 0.0);
+        assert_eq!(engine.pedals().damper_amount(c4, false), 1.0);
+
+        // Pedal released (CC 66 = 0): C3 is dropped and damped.
+        push(&mut engine, &[0xB0, 66, 0]);
+        assert!(!engine.pedals().is_captured(c3));
+        assert_eq!(engine.pedals().damper_amount(c3, false), 1.0);
     }
 
     #[test]
