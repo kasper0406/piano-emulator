@@ -521,6 +521,11 @@ pub unsafe extern "C" fn pe_render(
             _ => true,
         };
         if overlaps {
+            // A contract violation, but leaving the host's buffer as it was
+            // would play whatever it last held (often the previous block, on
+            // a loop). Silence it instead; raw writes, so no aliasing `&mut`.
+            std::ptr::write_bytes(left, 0, n);
+            std::ptr::write_bytes(right, 0, n);
             return;
         }
         let _ = FLUSH_TO_ZERO.try_with(|set| {

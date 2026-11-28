@@ -451,14 +451,18 @@ fn overlapping_render_buffers_and_oversized_preset_len_are_refused() {
         assert!(!engine.is_null());
         pe_event(engine, note_on(60, 90));
 
-        // Same pointer and partially overlapping ranges must be no-ops.
+        // Same pointer and partially overlapping ranges are refused and
+        // silenced rather than rendered into, or left holding stale audio.
+        let voices = pe_active_voices(engine);
         let mut buf = vec![42.0f32; 256];
         pe_render(engine, buf.as_mut_ptr(), buf.as_mut_ptr(), 128);
+        assert!(buf[..128].iter().all(|&v| v == 0.0), "same-pointer target not silenced");
+        assert!(buf[128..].iter().all(|&v| v == 42.0), "wrote past `frames`");
+        buf.fill(42.0);
         pe_render(engine, buf.as_mut_ptr(), buf.as_mut_ptr().add(64), 128);
-        assert!(
-            buf.iter().all(|&v| v == 42.0),
-            "overlapping render targets were mutated"
-        );
+        assert!(buf[..192].iter().all(|&v| v == 0.0), "overlapping target not silenced");
+        assert!(buf[192..].iter().all(|&v| v == 42.0), "wrote past `frames`");
+        assert_eq!(pe_active_voices(engine), voices, "a refused render advanced the engine");
 
         // Oversized length in `pe_load_preset_toml` must return invalid arg,
         // never constructing an invalid slice or panicking.
