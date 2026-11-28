@@ -212,35 +212,50 @@ impl PedalSlew {
             .spawn(move || {
                 let (lock, condvar) = &*worker;
                 let mut last = clock.now();
-                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut just_settled = false;
                 loop {
-                    if state.stopping {
-                        return;
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if just_settled && !state.slew.settled() {
+                        // A new target arrived while `sink` was running after
+                        // the previous ramp finished; re-anchor the clock so
+                        // time spent in `sink` does not eat into the new ramp.
+                        last = clock.now();
                     }
-                    let was_settled = state.slew.settled();
-                    state = if was_settled {
-                        // Nothing to do until a pedal message arrives.
-                        clock.wait(condvar, state)
-                    } else {
-                        clock.wait_tick(condvar, state, Slew::TICK)
-                    };
-                    if state.stopping {
-                        return;
-                    }
-                    if was_settled {
-                        // Re-anchor the clock when leaving idle so the time
-                        // spent asleep does not count toward travel time.
-                        if !state.slew.settled() {
-                            last = clock.now();
+                    let position = loop {
+                        if state.stopping {
+                            return;
                         }
-                        continue;
-                    }
-                    let now = clock.now();
-                    let dt = clock.elapsed(last, now).as_secs_f32();
-                    last = now;
-                    if let Some(position) = state.slew.advance(dt) {
-                        sink(Event::Pedal(PedalEvent::Sustain(position)));
-                    }
+                        let was_settled = state.slew.settled();
+                        state = if was_settled {
+                            // Nothing to do until a pedal message arrives.
+                            clock.wait(condvar, state)
+                        } else {
+                            clock.wait_tick(condvar, state, Slew::TICK)
+                        };
+                        if state.stopping {
+                            return;
+                        }
+                        if was_settled {
+                            // Re-anchor the clock when leaving idle so the time
+                            // spent asleep does not count toward travel time.
+                            if !state.slew.settled() {
+                                last = clock.now();
+                            }
+                            continue;
+                        }
+                        let now = clock.now();
+                        let dt = clock.elapsed(last, now).as_secs_f32();
+                        last = now;
+                        if let Some(position) = state.slew.advance(dt) {
+                            just_settled = state.slew.settled();
+                            break position;
+                        }
+                    };
+                    // Release the mutex before invoking `sink` so callbacks
+                    // cannot deadlock on re-entrant `set_target` calls or hold
+                    // up the Core MIDI receive thread.
+                    drop(state);
+                    sink(Event::Pedal(PedalEvent::Sustain(position)));
                 }
             })
             .expect("spawning the pedal slew thread");
@@ -756,5 +771,55 @@ mod tests {
         );
         assert!(positions.windows(2).all(|w| w[1] > w[0]), "{positions:?}");
         assert_eq!(*positions.last().unwrap(), 1.0);
+    }
+
+    /// `EventSink` runs with the slew mutex released: a callback that
+    /// re-entrantly calls `set_target` (or contends on another lock) must not
+    /// deadlock on the non-reentrant `Mutex`.
+    #[test]
+    fn event_sink_runs_without_holding_the_slew_mutex() {
+        let clock = FakeClock::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle: Arc<Mutex<Option<Arc<PedalSlew>>>> = Arc::new(Mutex::new(None));
+        let reversed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let sink_handle = Arc::clone(&handle);
+        let sink_reversed = Arc::clone(&reversed);
+        let slew = Arc::new(PedalSlew::start_with_clock(
+            Arc::new(move |event| {
+                if let Event::Pedal(PedalEvent::Sustain(p)) = event {
+                    // On the very first step, re-entrantly reverse the target
+                    // from inside the sink callback. Holding the slew mutex
+                    // across `sink` would deadlock here immediately.
+                    if !sink_reversed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        if let Some(s) = sink_handle.lock().unwrap().as_ref() {
+                            s.set_target(0.0);
+                        }
+                    }
+                    let _ = tx.send(p);
+                }
+            }),
+            clock.clone(),
+        ));
+        *handle.lock().unwrap() = Some(Arc::clone(&slew));
+
+        clock.wait_until_idle();
+        slew.set_target(1.0);
+
+        let mut positions = Vec::new();
+        loop {
+            let p = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("deadlocked or stalled during re-entrant sink callback");
+            positions.push(p);
+            if positions.len() >= 2 && p == 0.0 {
+                break;
+            }
+        }
+        *handle.lock().unwrap() = None;
+        drop(slew);
+
+        assert!(positions[0] > 0.0 && positions[0] < 1.0, "{positions:?}");
+        assert_eq!(*positions.last().unwrap(), 0.0, "{positions:?}");
     }
 }
