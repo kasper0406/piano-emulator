@@ -26,6 +26,9 @@ public enum MIDITranslation {
     static let ccUnaCorda: UInt8 = 67
     /// A switched controller is down at 64 and up below it.
     static let switchThreshold: UInt8 = 64
+    /// MIDI 2.0 32-bit equivalent of `switchThreshold` (min-center-max maps
+    /// 7-bit 64 to exact centre `0x8000_0000`).
+    static let umpSwitchThreshold: UInt32 = 0x8000_0000
     /// "This keyboard does not measure release velocity", not "released
     /// infinitely slowly".
     static let defaultReleaseVelocity: UInt32 = 64
@@ -120,9 +123,10 @@ public enum MIDITranslation {
         pe_event_t(kind: kind, key: key, vel: vel, value: value)
     }
 
-    /// One controller change, either protocol. `position` is already 0…1.
-    static func controller(_ index: UInt8, _ position: Float) -> pe_event_t? {
-        let down = position >= Float(switchThreshold) / 127.0
+    /// One controller change, either protocol. `position` is already 0…1;
+    /// `down` is evaluated in the protocol's own integer space so Core MIDI's
+    /// up-translation of CC 64 (`0x8000_0000`) engages switched pedals.
+    static func controller(_ index: UInt8, _ position: Float, down: Bool) -> pe_event_t? {
         switch index & 0x7F {
         case ccSustain:
             return event(Kind.sustain, value: min(max(position, 0.0), 1.0))
@@ -156,7 +160,8 @@ public enum MIDITranslation {
                 Kind.noteOff, key: UInt32(key),
                 vel: released == 0 ? defaultReleaseVelocity : UInt32(released))
         case 0xB:
-            return controller(d1, Float(d2 & 0x7F) / 127.0)
+            let value = d2 & 0x7F
+            return controller(d1, Float(value) / 127.0, down: value >= switchThreshold)
         default:
             return nil
         }
@@ -191,7 +196,7 @@ public enum MIDITranslation {
                 Kind.noteOff, key: UInt32(key),
                 vel: v16 == 0 ? defaultReleaseVelocity : UInt32(velocityFromUMP(v16)))
         case 0xB:
-            return controller(index, Float(w1) / Float(UInt32.max))
+            return controller(index, Float(w1) / Float(UInt32.max), down: w1 >= umpSwitchThreshold)
         default:
             return nil
         }

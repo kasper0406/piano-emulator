@@ -152,10 +152,12 @@ fn playable(key: u8) -> Option<u8> {
 
 /// One controller change, either protocol, as an [`Event`].
 ///
-/// `position` is already `0.0..=1.0`; the switched pedals are down from half
-/// travel, which is the 7-bit convention (64 of 127) carried over exactly.
-fn controller(index: u8, position: f32) -> Option<Event> {
-    let down = position >= f32::from(SWITCH_THRESHOLD) / 127.0;
+/// `position` is already `0.0..=1.0`; `down` is evaluated in the protocol's own
+/// integer space (`>= 64` for 7-bit MIDI 1.0, `>= 0x8000_0000` for 32-bit
+/// MIDI 2.0) so that Core MIDI's up-translation of CC value 64 (`0x8000_0000`,
+/// exactly 0.5) engages switched pedals instead of falling below `64.0 / 127.0`,
+/// and `0x7FFF_FFFF` stays below threshold without `f32` rounding.
+fn controller(index: u8, position: f32, down: bool) -> Option<Event> {
     match index & 0x7F {
         CC_SUSTAIN => Some(Event::Pedal(PedalEvent::Sustain(position.clamp(0.0, 1.0)))),
         CC_SOSTENUTO => Some(Event::Pedal(PedalEvent::Sostenuto(down))),
@@ -167,6 +169,10 @@ fn controller(index: u8, position: f32) -> Option<Event> {
 /// A switched controller is down at 64 and up below it — the convention every
 /// sustain-capable controller follows, and the one the file reader uses.
 const SWITCH_THRESHOLD: u8 = 64;
+
+/// MIDI 2.0 32-bit equivalent of [`SWITCH_THRESHOLD`]: min-center-max maps
+/// 7-bit 64 to exact centre (`0x8000_0000`).
+const UMP_SWITCH_THRESHOLD: u32 = 0x8000_0000;
 
 /// One MIDI 1.0 channel-voice UMP (message type 2), as an [`Event`].
 fn from_midi1_words(word: u32) -> Option<Event> {
@@ -202,7 +208,9 @@ fn from_midi1_message(status: u8, d1: u8, d2: u8) -> Option<Event> {
                 v => u16::from(v),
             },
         }),
-        STATUS_CONTROL_CHANGE => controller(d1, pedal_from_midi1(d2)),
+        STATUS_CONTROL_CHANGE => {
+            controller(d1, pedal_from_midi1(d2), (d2 & 0x7F) >= SWITCH_THRESHOLD)
+        }
         _ => None,
     }
 }
@@ -235,7 +243,7 @@ fn from_midi2_words(w0: u32, w1: u32) -> Option<Event> {
                 },
             })
         }
-        STATUS_CONTROL_CHANGE => controller(index, pedal_from_ump(w1)),
+        STATUS_CONTROL_CHANGE => controller(index, pedal_from_ump(w1), w1 >= UMP_SWITCH_THRESHOLD),
         _ => None,
     }
 }
@@ -517,6 +525,38 @@ mod tests {
         // 32-bit step apart do not collapse.
         let fine = events_of(&[0x40B0_4000, 0x8000_0000, 0x40B0_4000, 0x8000_0100]);
         assert_ne!(fine[0], fine[1]);
+    }
+
+    /// Core MIDI translates 7-bit CC value 64 (the exact switch-on threshold)
+    /// to MIDI 2.0's exact centre `0x8000_0000`, and `0x7FFF_FFFF` is the
+    /// highest value below it. Both must land on the right side of the switch
+    /// without `f32` rounding or `64 / 127` mismatch.
+    #[test]
+    fn switched_pedals_honour_the_exact_midi2_midpoint() {
+        let events = events_of(&[
+            0x40B0_4200,
+            0x7FFF_FFFF, // CC 66 just below midpoint -> off
+            0x40B0_4200,
+            0x8000_0000, // CC 66 at exact midpoint (translated 64) -> on
+            0x40B0_4300,
+            0x7FFF_FFFF, // CC 67 just below midpoint -> off
+            0x40B0_4300,
+            0x8000_0000, // CC 67 at exact midpoint (translated 64) -> on
+        ]);
+        assert_eq!(
+            events,
+            vec![
+                Event::Pedal(PedalEvent::Sostenuto(false)),
+                Event::Pedal(PedalEvent::Sostenuto(true)),
+                Event::Pedal(PedalEvent::UnaCorda(false)),
+                Event::Pedal(PedalEvent::UnaCorda(true)),
+            ]
+        );
+        // MIDI 1.0 boundary agrees: 63 is off, 64 is on.
+        assert_eq!(
+            bytes_of(&[0xB0, 66, 63, 0xB0, 66, 64, 0xB0, 67, 63, 0xB0, 67, 64]),
+            events
+        );
     }
 
     /// MIDI 2.0's note on at velocity zero is the silent press, and nothing
