@@ -55,7 +55,7 @@ use coremidi::{
     VirtualDestination,
 };
 use std::fmt;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -124,10 +124,10 @@ impl Slew {
 
     /// Advances by `dt` seconds. Returns the new position if it moved.
     pub fn advance(&mut self, dt: f32) -> Option<f32> {
-        if self.settled() {
+        if self.settled() || !dt.is_finite() || dt <= 0.0 {
             return None;
         }
-        let step = (dt / Self::TRAVEL_S).max(0.0);
+        let step = dt / Self::TRAVEL_S;
         let delta = self.target - self.current;
         self.current = if delta.abs() <= step {
             self.target
@@ -135,6 +135,50 @@ impl Slew {
             self.current + step * delta.signum()
         };
         Some(self.current)
+    }
+}
+
+/// Time and wait source for [`PedalSlew`], abstracted so tests can drive time
+/// deterministically (e.g. simulating an idle gap before a pedal move).
+trait SlewClock: Send + 'static {
+    type Instant: Copy;
+
+    fn now(&self) -> Self::Instant;
+
+    fn elapsed(&self, since: Self::Instant, now: Self::Instant) -> Duration;
+
+    fn wait<'a>(
+        &self,
+        condvar: &Condvar,
+        guard: MutexGuard<'a, SlewState>,
+    ) -> MutexGuard<'a, SlewState> {
+        condvar.wait(guard).unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait_tick<'a>(
+        &self,
+        condvar: &Condvar,
+        guard: MutexGuard<'a, SlewState>,
+        tick: Duration,
+    ) -> MutexGuard<'a, SlewState> {
+        match condvar.wait_timeout(guard, tick) {
+            Ok((g, _)) => g,
+            Err(poisoned) => poisoned.into_inner().0,
+        }
+    }
+}
+
+struct SystemClock;
+
+impl SlewClock for SystemClock {
+    type Instant = Instant;
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn elapsed(&self, since: Instant, now: Instant) -> Duration {
+        now.saturating_duration_since(since)
     }
 }
 
@@ -151,6 +195,10 @@ struct SlewState {
 
 impl PedalSlew {
     fn start(sink: EventSink) -> PedalSlew {
+        Self::start_with_clock(sink, SystemClock)
+    }
+
+    fn start_with_clock<C: SlewClock>(sink: EventSink, clock: C) -> PedalSlew {
         let shared = Arc::new((
             Mutex::new(SlewState {
                 slew: Slew::new(0.0),
@@ -163,24 +211,32 @@ impl PedalSlew {
             .name("pedal-slew".to_string())
             .spawn(move || {
                 let (lock, condvar) = &*worker;
-                let mut last = Instant::now();
-                let mut state = lock.lock().expect("slew mutex");
+                let mut last = clock.now();
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    state = if state.slew.settled() {
+                    if state.stopping {
+                        return;
+                    }
+                    let was_settled = state.slew.settled();
+                    state = if was_settled {
                         // Nothing to do until a pedal message arrives.
-                        last = Instant::now();
-                        condvar.wait(state).expect("slew mutex")
+                        clock.wait(condvar, state)
                     } else {
-                        condvar
-                            .wait_timeout(state, Slew::TICK)
-                            .expect("slew mutex")
-                            .0
+                        clock.wait_tick(condvar, state, Slew::TICK)
                     };
                     if state.stopping {
                         return;
                     }
-                    let now = Instant::now();
-                    let dt = now.duration_since(last).as_secs_f32();
+                    if was_settled {
+                        // Re-anchor the clock when leaving idle so the time
+                        // spent asleep does not count toward travel time.
+                        if !state.slew.settled() {
+                            last = clock.now();
+                        }
+                        continue;
+                    }
+                    let now = clock.now();
+                    let dt = clock.elapsed(last, now).as_secs_f32();
                     last = now;
                     if let Some(position) = state.slew.advance(dt) {
                         sink(Event::Pedal(PedalEvent::Sustain(position)));
@@ -580,5 +636,125 @@ mod tests {
         assert_eq!(slew.advance(1.0), None);
         slew.set_target(0.25);
         assert_eq!(slew.advance(1.0), None);
+        slew.set_target(1.0);
+        assert_eq!(slew.advance(0.0), None);
+        assert_eq!(slew.advance(-0.01), None);
+        assert_eq!(slew.advance(f32::NAN), None);
+    }
+
+    #[derive(Clone)]
+    struct FakeClock {
+        now_ns: Arc<std::sync::atomic::AtomicU64>,
+        idle: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl FakeClock {
+        fn new() -> Self {
+            FakeClock {
+                now_ns: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                idle: Arc::new((Mutex::new(false), Condvar::new())),
+            }
+        }
+
+        fn advance(&self, delta: Duration) {
+            self.now_ns.fetch_add(
+                delta.as_nanos() as u64,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }
+
+        fn wait_until_idle(&self) {
+            let (lock, cv) = &*self.idle;
+            let mut waiting = lock.lock().unwrap();
+            while !*waiting {
+                waiting = cv.wait(waiting).unwrap();
+            }
+        }
+    }
+
+    impl SlewClock for FakeClock {
+        type Instant = u64;
+
+        fn now(&self) -> u64 {
+            self.now_ns.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn elapsed(&self, since: u64, now: u64) -> Duration {
+            Duration::from_nanos(now.saturating_sub(since))
+        }
+
+        fn wait<'a>(
+            &self,
+            condvar: &Condvar,
+            guard: MutexGuard<'a, SlewState>,
+        ) -> MutexGuard<'a, SlewState> {
+            {
+                let (lock, cv) = &*self.idle;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            let result = condvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+            {
+                let (lock, _) = &*self.idle;
+                *lock.lock().unwrap() = false;
+            }
+            result
+        }
+
+        fn wait_tick<'a>(
+            &self,
+            _condvar: &Condvar,
+            guard: MutexGuard<'a, SlewState>,
+            tick: Duration,
+        ) -> MutexGuard<'a, SlewState> {
+            self.advance(tick);
+            guard
+        }
+    }
+
+    /// After an idle period longer than `Slew::TRAVEL_S` (50 ms here), a full
+    /// pedal stamp must still slew across multiple intermediate positions
+    /// rather than jumping straight to 1.0 in one step.
+    #[test]
+    fn the_slew_is_honoured_after_a_fifty_millisecond_idle() {
+        let clock = FakeClock::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let slew = PedalSlew::start_with_clock(
+            Arc::new(move |event| {
+                if let Event::Pedal(PedalEvent::Sustain(p)) = event {
+                    let _ = tx.send(p);
+                }
+            }),
+            clock.clone(),
+        );
+
+        // Wait until the worker is asleep on `condvar.wait`, then let 50 ms
+        // elapse before stamping the pedal.
+        clock.wait_until_idle();
+        clock.advance(Duration::from_millis(50));
+        slew.set_target(1.0);
+
+        let mut positions = Vec::new();
+        loop {
+            let p = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("slew never finished");
+            positions.push(p);
+            if p == 1.0 {
+                break;
+            }
+        }
+        drop(slew);
+
+        assert!(
+            positions.len() >= 5,
+            "slew was bypassed after 50 ms idle: got {positions:?}"
+        );
+        assert!(
+            positions[0] < 0.5,
+            "first step jumped too far after idle: {positions:?}"
+        );
+        assert!(positions.windows(2).all(|w| w[1] > w[0]), "{positions:?}");
+        assert_eq!(*positions.last().unwrap(), 1.0);
     }
 }
