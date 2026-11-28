@@ -166,25 +166,31 @@ impl pe_event_t {
     /// do with. Every value is range-checked here: this is untrusted input from
     /// C, and the engine's own `Event` is a set of invariants.
     fn to_event(self) -> Option<Event> {
-        let key = u8::try_from(self.key).ok()?;
-        let vel = u16::try_from(self.vel.min(PE_MAX_VELOCITY)).ok()?;
-        let value = if self.value.is_finite() {
-            self.value.clamp(0.0, 1.0)
-        } else {
-            return None;
+        let key = || u8::try_from(self.key).ok();
+        let vel = || u16::try_from(self.vel.min(PE_MAX_VELOCITY)).ok();
+        let value = || {
+            self.value
+                .is_finite()
+                .then(|| self.value.clamp(0.0, 1.0))
         };
         Some(match self.kind {
-            k if k == pe_event_kind::PE_EVENT_NOTE_ON as u32 => Event::NoteOn { key, vel },
-            k if k == pe_event_kind::PE_EVENT_NOTE_OFF as u32 => Event::NoteOff { key, vel },
-            k if k == pe_event_kind::PE_EVENT_KEY_DOWN as u32 => Event::KeyDown { key },
+            k if k == pe_event_kind::PE_EVENT_NOTE_ON as u32 => Event::NoteOn {
+                key: key()?,
+                vel: vel()?,
+            },
+            k if k == pe_event_kind::PE_EVENT_NOTE_OFF as u32 => Event::NoteOff {
+                key: key()?,
+                vel: vel()?,
+            },
+            k if k == pe_event_kind::PE_EVENT_KEY_DOWN as u32 => Event::KeyDown { key: key()? },
             k if k == pe_event_kind::PE_EVENT_SUSTAIN as u32 => {
-                Event::Pedal(PedalEvent::Sustain(value))
+                Event::Pedal(PedalEvent::Sustain(value()?))
             }
             k if k == pe_event_kind::PE_EVENT_SOSTENUTO as u32 => {
-                Event::Pedal(PedalEvent::Sostenuto(value != 0.0))
+                Event::Pedal(PedalEvent::Sostenuto(value()? != 0.0))
             }
             k if k == pe_event_kind::PE_EVENT_UNA_CORDA as u32 => {
-                Event::Pedal(PedalEvent::UnaCorda(value != 0.0))
+                Event::Pedal(PedalEvent::UnaCorda(value()? != 0.0))
             }
             k if k == pe_event_kind::PE_EVENT_ALL_OFF as u32 => Event::AllOff,
             _ => return None,
@@ -336,10 +342,12 @@ pub extern "C" fn pe_create(host_sample_rate: f64, max_frames: u32) -> *mut pe_e
 /// `engine` must be a pointer from `pe_create` that has not been destroyed.
 #[no_mangle]
 pub unsafe extern "C" fn pe_destroy(engine: *mut pe_engine) {
-    if engine.is_null() {
-        return;
-    }
-    guard((), || drop(Box::from_raw(engine)));
+    guard((), || {
+        if engine.is_null() {
+            return;
+        }
+        drop(Box::from_raw(engine));
+    });
 }
 
 /// Silences the instrument and clears the boundary filter's history: every
@@ -360,10 +368,10 @@ pub unsafe extern "C" fn pe_destroy(engine: *mut pe_engine) {
 /// `engine` must be a live pointer from `pe_create`.
 #[no_mangle]
 pub unsafe extern "C" fn pe_reset(engine: *mut pe_engine) {
-    let Some(state) = engine.as_ref() else {
-        return;
-    };
     guard((), || {
+        let Some(state) = engine.as_ref() else {
+            return;
+        };
         let audio = state.audio();
         audio.engine.handle_event(Event::AllOff);
         // `AllOff` silences everything the engine is *about to* render, but the
@@ -402,15 +410,19 @@ pub unsafe extern "C" fn pe_load_preset_toml(
     text: *const c_char,
     len: usize,
 ) -> pe_status {
-    let Some(state) = engine.as_ref() else {
-        return pe_status::PE_ERR_NULL;
-    };
-    if text.is_null() {
-        state.set_error("preset text is null");
-        return pe_status::PE_ERR_NULL;
-    }
-    let bytes = std::slice::from_raw_parts(text as *const u8, len);
     guard(pe_status::PE_ERR_PANIC, || {
+        let Some(state) = engine.as_ref() else {
+            return pe_status::PE_ERR_NULL;
+        };
+        if text.is_null() {
+            state.set_error("preset text is null");
+            return pe_status::PE_ERR_NULL;
+        }
+        if len > isize::MAX as usize {
+            state.set_error("preset length exceeds addressable range");
+            return pe_status::PE_ERR_INVALID_ARGUMENT;
+        }
+        let bytes = std::slice::from_raw_parts(text as *const u8, len);
         let Ok(toml) = std::str::from_utf8(bytes) else {
             state.set_error("preset text is not valid UTF-8");
             return pe_status::PE_ERR_UTF8;
@@ -447,10 +459,10 @@ pub unsafe extern "C" fn pe_load_preset_toml(
 /// `engine` must be live.
 #[no_mangle]
 pub unsafe extern "C" fn pe_last_error(engine: *const pe_engine) -> *const c_char {
-    match engine.as_ref() {
+    guard(c"".as_ptr(), || match engine.as_ref() {
         Some(state) => (*state.last_error.get()).as_ptr(),
         None => c"".as_ptr(),
-    }
+    })
 }
 
 /// Renders `frames` frames into two non-interleaved channel buffers.
@@ -482,25 +494,39 @@ pub unsafe extern "C" fn pe_render(
     right: *mut f32,
     frames: u32,
 ) {
-    let Some(state) = engine.as_ref() else {
-        return;
-    };
-    if frames == 0 {
-        return;
-    }
-    if left.is_null() || right.is_null() {
-        return;
-    }
-    FLUSH_TO_ZERO.with(|set| {
-        if !set.get() {
-            enable_flush_to_zero();
-            set.set(true);
-        }
-    });
-    let n = frames as usize;
-    let l = std::slice::from_raw_parts_mut(left, n);
-    let r = std::slice::from_raw_parts_mut(right, n);
     guard((), || {
+        let Some(state) = engine.as_ref() else {
+            return;
+        };
+        if frames == 0 || left.is_null() || right.is_null() {
+            return;
+        }
+        let n = frames as usize;
+        let Some(byte_len) = n.checked_mul(std::mem::size_of::<f32>()) else {
+            return;
+        };
+        if byte_len > isize::MAX as usize {
+            return;
+        }
+        // Overlapping `left` and `right` buffers would create aliasing
+        // `&mut [f32]` references.
+        let l_addr = left as usize;
+        let r_addr = right as usize;
+        let overlaps = match (l_addr.checked_add(byte_len), r_addr.checked_add(byte_len)) {
+            (Some(l_end), Some(r_end)) => l_addr < r_end && r_addr < l_end,
+            _ => true,
+        };
+        if overlaps {
+            return;
+        }
+        let _ = FLUSH_TO_ZERO.try_with(|set| {
+            if !set.get() {
+                enable_flush_to_zero();
+                set.set(true);
+            }
+        });
+        let l = std::slice::from_raw_parts_mut(left, n);
+        let r = std::slice::from_raw_parts_mut(right, n);
         let Audio { engine, boundary } = state.audio();
         boundary.render(
             &mut |l: &mut [f32], r: &mut [f32]| engine.process(l, r),
@@ -528,13 +554,15 @@ pub unsafe extern "C" fn pe_render(
 /// `engine` must be live.
 #[no_mangle]
 pub unsafe extern "C" fn pe_event(engine: *mut pe_engine, event: pe_event_t) {
-    let Some(state) = engine.as_ref() else {
-        return;
-    };
-    let Some(event) = event.to_event() else {
-        return;
-    };
-    guard((), || state.audio().engine.handle_event(event));
+    guard((), || {
+        let Some(state) = engine.as_ref() else {
+            return;
+        };
+        let Some(event) = event.to_event() else {
+            return;
+        };
+        state.audio().engine.handle_event(event);
+    });
 }
 
 /// Queues an event for the audio thread through the engine's pre-allocated SPSC
@@ -552,13 +580,15 @@ pub unsafe extern "C" fn pe_event(engine: *mut pe_engine, event: pe_event_t) {
 /// `engine` must be live.
 #[no_mangle]
 pub unsafe extern "C" fn pe_post_event(engine: *mut pe_engine, event: pe_event_t) -> bool {
-    let Some(state) = engine.as_ref() else {
-        return false;
-    };
-    let Some(event) = event.to_event() else {
-        return false;
-    };
-    guard(false, || state.sender().send(event))
+    guard(false, || {
+        let Some(state) = engine.as_ref() else {
+            return false;
+        };
+        let Some(event) = event.to_event() else {
+            return false;
+        };
+        state.sender().send(event)
+    })
 }
 
 /// Writes the engine's state — the whole preset, as TOML — into `buf`, and
@@ -581,10 +611,10 @@ pub unsafe extern "C" fn pe_post_event(engine: *mut pe_engine, event: pe_event_t
 /// not null.
 #[no_mangle]
 pub unsafe extern "C" fn pe_save_state(engine: *mut pe_engine, buf: *mut u8, cap: usize) -> usize {
-    let Some(state) = engine.as_ref() else {
-        return 0;
-    };
     guard(0, || {
+        let Some(state) = engine.as_ref() else {
+            return 0;
+        };
         let toml = &*state.preset_toml.get();
         let needed = toml.len();
         if buf.is_null() || cap < needed {
@@ -603,7 +633,9 @@ pub unsafe extern "C" fn pe_save_state(engine: *mut pe_engine, buf: *mut u8, cap
 /// `engine` must be live.
 #[no_mangle]
 pub unsafe extern "C" fn pe_host_sample_rate(engine: *const pe_engine) -> f64 {
-    engine.as_ref().map_or(0.0, |state| state.host_sample_rate)
+    guard(0.0, || {
+        engine.as_ref().map_or(0.0, |state| state.host_sample_rate)
+    })
 }
 
 /// Whether the boundary resampler is bypassed — true exactly when the host runs
@@ -615,7 +647,9 @@ pub unsafe extern "C" fn pe_host_sample_rate(engine: *const pe_engine) -> f64 {
 /// `engine` must be live.
 #[no_mangle]
 pub unsafe extern "C" fn pe_is_bypassed(engine: *const pe_engine) -> bool {
-    engine.as_ref().is_some_and(|state| state.bypassed)
+    guard(false, || {
+        engine.as_ref().is_some_and(|state| state.bypassed)
+    })
 }
 
 /// Voices that are not idle, 0..=88 — the struck notes *and* every string
@@ -628,8 +662,10 @@ pub unsafe extern "C" fn pe_is_bypassed(engine: *const pe_engine) -> bool {
 /// `engine` must be live.
 #[no_mangle]
 pub unsafe extern "C" fn pe_active_voices(engine: *const pe_engine) -> u32 {
-    engine.as_ref().map_or(0, |state| {
-        (*state.audio.get()).engine.active_voices() as u32
+    guard(0, || {
+        engine.as_ref().map_or(0, |state| {
+            (*state.audio.get()).engine.active_voices() as u32
+        })
     })
 }
 
@@ -641,7 +677,9 @@ pub unsafe extern "C" fn pe_active_voices(engine: *const pe_engine) -> u32 {
 /// `engine` must be live.
 #[no_mangle]
 pub unsafe extern "C" fn pe_max_frames(engine: *const pe_engine) -> u32 {
-    engine.as_ref().map_or(0, |state| state.max_frames)
+    guard(0, || {
+        engine.as_ref().map_or(0, |state| state.max_frames)
+    })
 }
 
 #[cfg(test)]
@@ -710,6 +748,19 @@ mod tests {
         assert_eq!(
             event(sustain, 0, 0, -1.0).to_event(),
             Some(Event::Pedal(PedalEvent::Sustain(0.0)))
+        );
+        // Fields not named by the event's kind are ignored, as documented.
+        assert_eq!(
+            event(note_on, 60, 90, f32::NAN).to_event(),
+            Some(Event::NoteOn { key: 60, vel: 90 })
+        );
+        assert_eq!(
+            event(sustain, 9999, 9999, 0.5).to_event(),
+            Some(Event::Pedal(PedalEvent::Sustain(0.5)))
+        );
+        assert_eq!(
+            event(pe_event_kind::PE_EVENT_ALL_OFF as u32, 9999, 0, f32::NAN).to_event(),
+            Some(Event::AllOff)
         );
     }
 }

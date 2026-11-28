@@ -441,3 +441,32 @@ fn pe_is_bypassed_is_safe_concurrently_with_render() {
         }
     }
 }
+
+/// Overlapping `left` and `right` render targets (which would create aliasing
+/// `&mut [f32]` slices) and oversized preset lengths are refused cleanly.
+#[test]
+fn overlapping_render_buffers_and_oversized_preset_len_are_refused() {
+    unsafe {
+        let engine = pe_create(48_000.0, 256);
+        assert!(!engine.is_null());
+        pe_event(engine, note_on(60, 90));
+
+        // Same pointer and partially overlapping ranges must be no-ops.
+        let mut buf = vec![42.0f32; 256];
+        pe_render(engine, buf.as_mut_ptr(), buf.as_mut_ptr(), 128);
+        pe_render(engine, buf.as_mut_ptr(), buf.as_mut_ptr().add(64), 128);
+        assert!(
+            buf.iter().all(|&v| v == 42.0),
+            "overlapping render targets were mutated"
+        );
+
+        // Oversized length in `pe_load_preset_toml` must return invalid arg,
+        // never constructing an invalid slice or panicking.
+        let dummy = b"x";
+        assert_eq!(
+            pe_load_preset_toml(engine, dummy.as_ptr() as *const i8, usize::MAX),
+            pe_status::PE_ERR_INVALID_ARGUMENT
+        );
+        pe_destroy(engine);
+    }
+}
