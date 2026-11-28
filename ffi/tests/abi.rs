@@ -470,3 +470,33 @@ fn overlapping_render_buffers_and_oversized_preset_len_are_refused() {
         pe_destroy(engine);
     }
 }
+
+/// `pe_reset` must discard events already waiting in the SPSC queue instead of
+/// draining and playing them during its internal flush block.
+#[test]
+fn reset_discards_pending_queued_events() {
+    for &rate in &[48_000.0, 44_100.0] {
+        unsafe {
+            let engine = pe_create(rate, 256);
+            assert!(!engine.is_null());
+            // Leave a partial spill remainder before queueing a new note.
+            pe_event(engine, note_on(48, 90));
+            render(engine, 100);
+            assert!(pe_post_event(engine, note_on(60, 110)));
+
+            pe_reset(engine);
+            assert_eq!(
+                pe_active_voices(engine),
+                0,
+                "{rate} Hz: queued note fired during pe_reset"
+            );
+            let (l, r) = render(engine, 512);
+            assert_eq!(pe_active_voices(engine), 0);
+            assert!(
+                l.iter().chain(&r).all(|&v| v == 0.0),
+                "{rate} Hz: pe_reset left nonzero audio from a queued event"
+            );
+            pe_destroy(engine);
+        }
+    }
+}

@@ -373,6 +373,10 @@ pub unsafe extern "C" fn pe_reset(engine: *mut pe_engine) {
             return;
         };
         let audio = state.audio();
+        // Discard queued events before `AllOff` so the throwaway `process`
+        // call below cannot drain a pending `pe_post_event` and leave a voice
+        // ringing after reset.
+        audio.engine.discard_queued_events();
         audio.engine.handle_event(Event::AllOff);
         // `AllOff` silences everything the engine is *about to* render, but the
         // remainder FIFO of `DECISIONS.md` 47 still holds up to a block of audio
