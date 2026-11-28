@@ -401,3 +401,43 @@ fn the_event_queue_is_bounded_and_reports_its_limit() {
         pe_destroy(engine);
     }
 }
+
+/// `pe_is_bypassed` is documented as callable from any thread, so querying it
+/// concurrently with `pe_render` on the audio thread must not alias or race on
+/// `Audio`.
+#[test]
+fn pe_is_bypassed_is_safe_concurrently_with_render() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    struct ConstEnginePtr(*const pe_engine);
+    // SAFETY: `pe_is_bypassed` is explicitly thread-safe (`Thread: any`), and
+    // the spawned thread is joined before `pe_destroy`.
+    unsafe impl Send for ConstEnginePtr {}
+
+    for &(rate, expected) in &[(48_000.0, true), (44_100.0, false)] {
+        unsafe {
+            let engine = pe_create(rate, 256);
+            assert!(!engine.is_null());
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_reader = Arc::clone(&stop);
+            let ptr = ConstEnginePtr(engine);
+
+            let reader = std::thread::spawn(move || {
+                let ptr = ptr;
+                while !stop_reader.load(Ordering::Relaxed) {
+                    assert_eq!(pe_is_bypassed(ptr.0), expected);
+                }
+            });
+
+            pe_event(engine, note_on(60, 90));
+            for _ in 0..64 {
+                render(engine, 256);
+            }
+
+            stop.store(true, Ordering::Relaxed);
+            reader.join().expect("reader thread panicked");
+            pe_destroy(engine);
+        }
+    }
+}

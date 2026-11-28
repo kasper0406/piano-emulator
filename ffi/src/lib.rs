@@ -214,6 +214,7 @@ pub struct pe_engine {
     last_error: UnsafeCell<CString>,
     host_sample_rate: f64,
     max_frames: u32,
+    bypassed: bool,
 }
 
 thread_local! {
@@ -234,6 +235,7 @@ const MAX_HOST_RATE: f64 = 768_000.0;
 impl pe_engine {
     fn build(preset: Preset, toml: String, host_sample_rate: f64, max_frames: u32) -> Option<Self> {
         let boundary = Boundary::new(host_sample_rate, max_frames)?;
+        let bypassed = matches!(boundary, Boundary::Bypass);
         let (engine, sender) = Engine::new(&preset);
         Some(pe_engine {
             audio: UnsafeCell::new(Audio { engine, boundary }),
@@ -242,6 +244,7 @@ impl pe_engine {
             last_error: UnsafeCell::new(CString::default()),
             host_sample_rate,
             max_frames,
+            bypassed,
         })
     }
 
@@ -612,12 +615,7 @@ pub unsafe extern "C" fn pe_host_sample_rate(engine: *const pe_engine) -> f64 {
 /// `engine` must be live.
 #[no_mangle]
 pub unsafe extern "C" fn pe_is_bypassed(engine: *const pe_engine) -> bool {
-    engine.as_ref().is_some_and(|state| {
-        matches!(
-            (*state.audio.get()).boundary,
-            crate::resample::Boundary::Bypass
-        )
-    })
+    engine.as_ref().is_some_and(|state| state.bypassed)
 }
 
 /// Voices that are not idle, 0..=88 — the struck notes *and* every string
