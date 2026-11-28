@@ -324,13 +324,15 @@ fn source_name(source: &Source) -> String {
 }
 
 /// A running live input. Dropping it disconnects and disposes everything.
+///
+/// Rust drops struct fields in declaration order: `_virtual_destination` and
+/// `_port` are disposed before `_client` (which owns them in Core MIDI) and
+/// release their callback clones of `Arc<PedalSlew>`, after which `_slew` drops
+/// the final reference so the ticker stops and joins before `drop` returns.
 pub struct LiveInput {
-    /// Dropped last-ish; every port below belongs to it.
-    _client: Client,
-    _port: Port,
     _virtual_destination: Option<VirtualDestination>,
-    /// Ordered before the client in the struct so the ticker stops before the
-    /// queue it writes to can go away.
+    _port: Port,
+    _client: Client,
     _slew: Arc<PedalSlew>,
     connected: Vec<String>,
     protocol: &'static str,
@@ -459,9 +461,11 @@ pub fn open_with_sink(
     let (port, protocol) = match client.input_port_with_protocol("in", Protocol::Midi20, {
         let sink = sink.clone();
         move |list: &EventList, _: &mut ()| {
-            for packet in list.iter() {
-                ump::parse_ump(packet.data(), &sink);
-            }
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for packet in list.iter() {
+                    ump::parse_ump(packet.data(), &sink);
+                }
+            }));
         }
     }) {
         Ok(port) => (Port::Ump(port), "MIDI 2.0"),
@@ -473,9 +477,11 @@ pub fn open_with_sink(
             let sink = sink.clone();
             let port = client
                 .input_port("in", move |packets: &PacketList| {
-                    for packet in packets.iter() {
-                        stream.push_bytes(packet.data(), &sink);
-                    }
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        for packet in packets.iter() {
+                            stream.push_bytes(packet.data(), &sink);
+                        }
+                    }));
                 })
                 .map_err(LiveError::Port)?;
             (Port::Bytes(port), "MIDI 1.0")
@@ -486,9 +492,11 @@ pub fn open_with_sink(
         let sink = sink.clone();
         match client.virtual_destination_with_protocol(CLIENT_NAME, Protocol::Midi20, {
             move |list: &EventList| {
-                for packet in list.iter() {
-                    ump::parse_ump(packet.data(), &sink);
-                }
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    for packet in list.iter() {
+                        ump::parse_ump(packet.data(), &sink);
+                    }
+                }));
             }
         }) {
             Ok(destination) => (Some(destination), Some(CLIENT_NAME.to_string())),
