@@ -55,7 +55,7 @@ use coremidi::{
     VirtualDestination,
 };
 use std::fmt;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -124,10 +124,10 @@ impl Slew {
 
     /// Advances by `dt` seconds. Returns the new position if it moved.
     pub fn advance(&mut self, dt: f32) -> Option<f32> {
-        if self.settled() {
+        if self.settled() || !dt.is_finite() || dt <= 0.0 {
             return None;
         }
-        let step = (dt / Self::TRAVEL_S).max(0.0);
+        let step = dt / Self::TRAVEL_S;
         let delta = self.target - self.current;
         self.current = if delta.abs() <= step {
             self.target
@@ -135,6 +135,50 @@ impl Slew {
             self.current + step * delta.signum()
         };
         Some(self.current)
+    }
+}
+
+/// Time and wait source for [`PedalSlew`], abstracted so tests can drive time
+/// deterministically (e.g. simulating an idle gap before a pedal move).
+trait SlewClock: Send + 'static {
+    type Instant: Copy;
+
+    fn now(&self) -> Self::Instant;
+
+    fn elapsed(&self, since: Self::Instant, now: Self::Instant) -> Duration;
+
+    fn wait<'a>(
+        &self,
+        condvar: &Condvar,
+        guard: MutexGuard<'a, SlewState>,
+    ) -> MutexGuard<'a, SlewState> {
+        condvar.wait(guard).unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait_tick<'a>(
+        &self,
+        condvar: &Condvar,
+        guard: MutexGuard<'a, SlewState>,
+        tick: Duration,
+    ) -> MutexGuard<'a, SlewState> {
+        match condvar.wait_timeout(guard, tick) {
+            Ok((g, _)) => g,
+            Err(poisoned) => poisoned.into_inner().0,
+        }
+    }
+}
+
+struct SystemClock;
+
+impl SlewClock for SystemClock {
+    type Instant = Instant;
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn elapsed(&self, since: Instant, now: Instant) -> Duration {
+        now.saturating_duration_since(since)
     }
 }
 
@@ -151,6 +195,10 @@ struct SlewState {
 
 impl PedalSlew {
     fn start(sink: EventSink) -> PedalSlew {
+        Self::start_with_clock(sink, SystemClock)
+    }
+
+    fn start_with_clock<C: SlewClock>(sink: EventSink, clock: C) -> PedalSlew {
         let shared = Arc::new((
             Mutex::new(SlewState {
                 slew: Slew::new(0.0),
@@ -163,28 +211,51 @@ impl PedalSlew {
             .name("pedal-slew".to_string())
             .spawn(move || {
                 let (lock, condvar) = &*worker;
-                let mut last = Instant::now();
-                let mut state = lock.lock().expect("slew mutex");
+                let mut last = clock.now();
+                let mut just_settled = false;
                 loop {
-                    state = if state.slew.settled() {
-                        // Nothing to do until a pedal message arrives.
-                        last = Instant::now();
-                        condvar.wait(state).expect("slew mutex")
-                    } else {
-                        condvar
-                            .wait_timeout(state, Slew::TICK)
-                            .expect("slew mutex")
-                            .0
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if just_settled && !state.slew.settled() {
+                        // A new target arrived while `sink` was running after
+                        // the previous ramp finished; re-anchor the clock so
+                        // time spent in `sink` does not eat into the new ramp.
+                        last = clock.now();
+                    }
+                    let position = loop {
+                        if state.stopping {
+                            return;
+                        }
+                        let was_settled = state.slew.settled();
+                        state = if was_settled {
+                            // Nothing to do until a pedal message arrives.
+                            clock.wait(condvar, state)
+                        } else {
+                            clock.wait_tick(condvar, state, Slew::TICK)
+                        };
+                        if state.stopping {
+                            return;
+                        }
+                        if was_settled {
+                            // Re-anchor the clock when leaving idle so the time
+                            // spent asleep does not count toward travel time.
+                            if !state.slew.settled() {
+                                last = clock.now();
+                            }
+                            continue;
+                        }
+                        let now = clock.now();
+                        let dt = clock.elapsed(last, now).as_secs_f32();
+                        last = now;
+                        if let Some(position) = state.slew.advance(dt) {
+                            just_settled = state.slew.settled();
+                            break position;
+                        }
                     };
-                    if state.stopping {
-                        return;
-                    }
-                    let now = Instant::now();
-                    let dt = now.duration_since(last).as_secs_f32();
-                    last = now;
-                    if let Some(position) = state.slew.advance(dt) {
-                        sink(Event::Pedal(PedalEvent::Sustain(position)));
-                    }
+                    // Release the mutex before invoking `sink` so callbacks
+                    // cannot deadlock on re-entrant `set_target` calls or hold
+                    // up the Core MIDI receive thread.
+                    drop(state);
+                    sink(Event::Pedal(PedalEvent::Sustain(position)));
                 }
             })
             .expect("spawning the pedal slew thread");
@@ -253,13 +324,15 @@ fn source_name(source: &Source) -> String {
 }
 
 /// A running live input. Dropping it disconnects and disposes everything.
+///
+/// Rust drops struct fields in declaration order: `_virtual_destination` and
+/// `_port` are disposed before `_client` (which owns them in Core MIDI) and
+/// release their callback clones of `Arc<PedalSlew>`, after which `_slew` drops
+/// the final reference so the ticker stops and joins before `drop` returns.
 pub struct LiveInput {
-    /// Dropped last-ish; every port below belongs to it.
-    _client: Client,
-    _port: Port,
     _virtual_destination: Option<VirtualDestination>,
-    /// Ordered before the client in the struct so the ticker stops before the
-    /// queue it writes to can go away.
+    _port: Port,
+    _client: Client,
     _slew: Arc<PedalSlew>,
     connected: Vec<String>,
     protocol: &'static str,
@@ -388,9 +461,11 @@ pub fn open_with_sink(
     let (port, protocol) = match client.input_port_with_protocol("in", Protocol::Midi20, {
         let sink = sink.clone();
         move |list: &EventList, _: &mut ()| {
-            for packet in list.iter() {
-                ump::parse_ump(packet.data(), &sink);
-            }
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for packet in list.iter() {
+                    ump::parse_ump(packet.data(), &sink);
+                }
+            }));
         }
     }) {
         Ok(port) => (Port::Ump(port), "MIDI 2.0"),
@@ -402,9 +477,11 @@ pub fn open_with_sink(
             let sink = sink.clone();
             let port = client
                 .input_port("in", move |packets: &PacketList| {
-                    for packet in packets.iter() {
-                        stream.push_bytes(packet.data(), &sink);
-                    }
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        for packet in packets.iter() {
+                            stream.push_bytes(packet.data(), &sink);
+                        }
+                    }));
                 })
                 .map_err(LiveError::Port)?;
             (Port::Bytes(port), "MIDI 1.0")
@@ -415,9 +492,11 @@ pub fn open_with_sink(
         let sink = sink.clone();
         match client.virtual_destination_with_protocol(CLIENT_NAME, Protocol::Midi20, {
             move |list: &EventList| {
-                for packet in list.iter() {
-                    ump::parse_ump(packet.data(), &sink);
-                }
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    for packet in list.iter() {
+                        ump::parse_ump(packet.data(), &sink);
+                    }
+                }));
             }
         }) {
             Ok(destination) => (Some(destination), Some(CLIENT_NAME.to_string())),
@@ -580,5 +659,175 @@ mod tests {
         assert_eq!(slew.advance(1.0), None);
         slew.set_target(0.25);
         assert_eq!(slew.advance(1.0), None);
+        slew.set_target(1.0);
+        assert_eq!(slew.advance(0.0), None);
+        assert_eq!(slew.advance(-0.01), None);
+        assert_eq!(slew.advance(f32::NAN), None);
+    }
+
+    #[derive(Clone)]
+    struct FakeClock {
+        now_ns: Arc<std::sync::atomic::AtomicU64>,
+        idle: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl FakeClock {
+        fn new() -> Self {
+            FakeClock {
+                now_ns: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                idle: Arc::new((Mutex::new(false), Condvar::new())),
+            }
+        }
+
+        fn advance(&self, delta: Duration) {
+            self.now_ns.fetch_add(
+                delta.as_nanos() as u64,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }
+
+        fn wait_until_idle(&self) {
+            let (lock, cv) = &*self.idle;
+            let mut waiting = lock.lock().unwrap();
+            while !*waiting {
+                waiting = cv.wait(waiting).unwrap();
+            }
+        }
+    }
+
+    impl SlewClock for FakeClock {
+        type Instant = u64;
+
+        fn now(&self) -> u64 {
+            self.now_ns.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn elapsed(&self, since: u64, now: u64) -> Duration {
+            Duration::from_nanos(now.saturating_sub(since))
+        }
+
+        fn wait<'a>(
+            &self,
+            condvar: &Condvar,
+            guard: MutexGuard<'a, SlewState>,
+        ) -> MutexGuard<'a, SlewState> {
+            {
+                let (lock, cv) = &*self.idle;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            let result = condvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+            {
+                let (lock, _) = &*self.idle;
+                *lock.lock().unwrap() = false;
+            }
+            result
+        }
+
+        fn wait_tick<'a>(
+            &self,
+            _condvar: &Condvar,
+            guard: MutexGuard<'a, SlewState>,
+            tick: Duration,
+        ) -> MutexGuard<'a, SlewState> {
+            self.advance(tick);
+            guard
+        }
+    }
+
+    /// After an idle period longer than `Slew::TRAVEL_S` (50 ms here), a full
+    /// pedal stamp must still slew across multiple intermediate positions
+    /// rather than jumping straight to 1.0 in one step.
+    #[test]
+    fn the_slew_is_honoured_after_a_fifty_millisecond_idle() {
+        let clock = FakeClock::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let slew = PedalSlew::start_with_clock(
+            Arc::new(move |event| {
+                if let Event::Pedal(PedalEvent::Sustain(p)) = event {
+                    let _ = tx.send(p);
+                }
+            }),
+            clock.clone(),
+        );
+
+        // Wait until the worker is asleep on `condvar.wait`, then let 50 ms
+        // elapse before stamping the pedal.
+        clock.wait_until_idle();
+        clock.advance(Duration::from_millis(50));
+        slew.set_target(1.0);
+
+        let mut positions = Vec::new();
+        loop {
+            let p = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("slew never finished");
+            positions.push(p);
+            if p == 1.0 {
+                break;
+            }
+        }
+        drop(slew);
+
+        assert!(
+            positions.len() >= 5,
+            "slew was bypassed after 50 ms idle: got {positions:?}"
+        );
+        assert!(
+            positions[0] < 0.5,
+            "first step jumped too far after idle: {positions:?}"
+        );
+        assert!(positions.windows(2).all(|w| w[1] > w[0]), "{positions:?}");
+        assert_eq!(*positions.last().unwrap(), 1.0);
+    }
+
+    /// `EventSink` runs with the slew mutex released: a callback that
+    /// re-entrantly calls `set_target` (or contends on another lock) must not
+    /// deadlock on the non-reentrant `Mutex`.
+    #[test]
+    fn event_sink_runs_without_holding_the_slew_mutex() {
+        let clock = FakeClock::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle: Arc<Mutex<Option<Arc<PedalSlew>>>> = Arc::new(Mutex::new(None));
+        let reversed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let sink_handle = Arc::clone(&handle);
+        let sink_reversed = Arc::clone(&reversed);
+        let slew = Arc::new(PedalSlew::start_with_clock(
+            Arc::new(move |event| {
+                if let Event::Pedal(PedalEvent::Sustain(p)) = event {
+                    // On the very first step, re-entrantly reverse the target
+                    // from inside the sink callback. Holding the slew mutex
+                    // across `sink` would deadlock here immediately.
+                    if !sink_reversed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        if let Some(s) = sink_handle.lock().unwrap().as_ref() {
+                            s.set_target(0.0);
+                        }
+                    }
+                    let _ = tx.send(p);
+                }
+            }),
+            clock.clone(),
+        ));
+        *handle.lock().unwrap() = Some(Arc::clone(&slew));
+
+        clock.wait_until_idle();
+        slew.set_target(1.0);
+
+        let mut positions = Vec::new();
+        loop {
+            let p = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("deadlocked or stalled during re-entrant sink callback");
+            positions.push(p);
+            if positions.len() >= 2 && p == 0.0 {
+                break;
+            }
+        }
+        *handle.lock().unwrap() = None;
+        drop(slew);
+
+        assert!(positions[0] > 0.0 && positions[0] < 1.0, "{positions:?}");
+        assert_eq!(*positions.last().unwrap(), 0.0, "{positions:?}");
     }
 }
