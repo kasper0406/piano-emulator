@@ -265,6 +265,13 @@ impl Engine {
         debug_assert_eq!(done, frames);
     }
 
+    /// Discards any events currently waiting in the SPSC queue without applying
+    /// them. Used by a host reset so events posted before the reset cannot fire
+    /// when the remainder FIFO is flushed.
+    pub fn discard_queued_events(&mut self) {
+        while self.events.pop().is_ok() {}
+    }
+
     fn drain_events(&mut self) {
         while let Ok(event) = self.events.pop() {
             self.handle_event(event);

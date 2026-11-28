@@ -401,3 +401,106 @@ fn the_event_queue_is_bounded_and_reports_its_limit() {
         pe_destroy(engine);
     }
 }
+
+/// `pe_is_bypassed` is documented as callable from any thread, so querying it
+/// concurrently with `pe_render` on the audio thread must not alias or race on
+/// `Audio`.
+#[test]
+fn pe_is_bypassed_is_safe_concurrently_with_render() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    struct ConstEnginePtr(*const pe_engine);
+    // SAFETY: `pe_is_bypassed` is explicitly thread-safe (`Thread: any`), and
+    // the spawned thread is joined before `pe_destroy`.
+    unsafe impl Send for ConstEnginePtr {}
+
+    for &(rate, expected) in &[(48_000.0, true), (44_100.0, false)] {
+        unsafe {
+            let engine = pe_create(rate, 256);
+            assert!(!engine.is_null());
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_reader = Arc::clone(&stop);
+            let ptr = ConstEnginePtr(engine);
+
+            let reader = std::thread::spawn(move || {
+                let ptr = ptr;
+                while !stop_reader.load(Ordering::Relaxed) {
+                    assert_eq!(pe_is_bypassed(ptr.0), expected);
+                }
+            });
+
+            pe_event(engine, note_on(60, 90));
+            for _ in 0..64 {
+                render(engine, 256);
+            }
+
+            stop.store(true, Ordering::Relaxed);
+            reader.join().expect("reader thread panicked");
+            pe_destroy(engine);
+        }
+    }
+}
+
+/// Overlapping `left` and `right` render targets (which would create aliasing
+/// `&mut [f32]` slices) and oversized preset lengths are refused cleanly.
+#[test]
+fn overlapping_render_buffers_and_oversized_preset_len_are_refused() {
+    unsafe {
+        let engine = pe_create(48_000.0, 256);
+        assert!(!engine.is_null());
+        pe_event(engine, note_on(60, 90));
+
+        // Same pointer and partially overlapping ranges are refused and
+        // silenced rather than rendered into, or left holding stale audio.
+        let voices = pe_active_voices(engine);
+        let mut buf = vec![42.0f32; 256];
+        pe_render(engine, buf.as_mut_ptr(), buf.as_mut_ptr(), 128);
+        assert!(buf[..128].iter().all(|&v| v == 0.0), "same-pointer target not silenced");
+        assert!(buf[128..].iter().all(|&v| v == 42.0), "wrote past `frames`");
+        buf.fill(42.0);
+        pe_render(engine, buf.as_mut_ptr(), buf.as_mut_ptr().add(64), 128);
+        assert!(buf[..192].iter().all(|&v| v == 0.0), "overlapping target not silenced");
+        assert!(buf[192..].iter().all(|&v| v == 42.0), "wrote past `frames`");
+        assert_eq!(pe_active_voices(engine), voices, "a refused render advanced the engine");
+
+        // Oversized length in `pe_load_preset_toml` must return invalid arg,
+        // never constructing an invalid slice or panicking.
+        let dummy = b"x";
+        assert_eq!(
+            pe_load_preset_toml(engine, dummy.as_ptr() as *const i8, usize::MAX),
+            pe_status::PE_ERR_INVALID_ARGUMENT
+        );
+        pe_destroy(engine);
+    }
+}
+
+/// `pe_reset` must discard events already waiting in the SPSC queue instead of
+/// draining and playing them during its internal flush block.
+#[test]
+fn reset_discards_pending_queued_events() {
+    for &rate in &[48_000.0, 44_100.0] {
+        unsafe {
+            let engine = pe_create(rate, 256);
+            assert!(!engine.is_null());
+            // Leave a partial spill remainder before queueing a new note.
+            pe_event(engine, note_on(48, 90));
+            render(engine, 100);
+            assert!(pe_post_event(engine, note_on(60, 110)));
+
+            pe_reset(engine);
+            assert_eq!(
+                pe_active_voices(engine),
+                0,
+                "{rate} Hz: queued note fired during pe_reset"
+            );
+            let (l, r) = render(engine, 512);
+            assert_eq!(pe_active_voices(engine), 0);
+            assert!(
+                l.iter().chain(&r).all(|&v| v == 0.0),
+                "{rate} Hz: pe_reset left nonzero audio from a queued event"
+            );
+            pe_destroy(engine);
+        }
+    }
+}
