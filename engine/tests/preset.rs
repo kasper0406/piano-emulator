@@ -8,7 +8,7 @@
 
 use piano_emulator::preset::Preset;
 use piano_emulator::render::{demo_sequence, render_to_buffer, RenderEvent, DEMO_DURATION_S};
-use piano_emulator::types::Event;
+use piano_emulator::types::{Event, PedalEvent};
 use std::path::PathBuf;
 
 fn default_preset_path() -> PathBuf {
@@ -328,5 +328,118 @@ fn the_measured_presets_provenance_list_matches_its_own_tables() {
     assert_ne!(
         drawn_decay, drawn,
         "the two provenance lists are the same set and one of them is redundant"
+    );
+}
+
+/// Every shipped preset loads, validates, carries no inert fields, round-trips
+/// through TOML cleanly, and renders finite, non-silent, non-clipping stereo audio.
+#[test]
+fn all_shipped_presets_load_validate_and_render_cleanly() {
+    let probe: Vec<RenderEvent> = [
+        RenderEvent::new(0.0, Event::Pedal(PedalEvent::Sustain(1.0))),
+        RenderEvent::new(0.02, Event::NoteOn { key: 36, vel: 95 }),
+        RenderEvent::new(0.12, Event::NoteOn { key: 48, vel: 90 }),
+        RenderEvent::new(0.22, Event::NoteOn { key: 60, vel: 96 }),
+        RenderEvent::new(0.32, Event::NoteOn { key: 64, vel: 92 }),
+        RenderEvent::new(0.42, Event::NoteOn { key: 67, vel: 94 }),
+        RenderEvent::new(0.52, Event::NoteOn { key: 76, vel: 98 }),
+        RenderEvent::new(1.2, Event::Pedal(PedalEvent::Sustain(0.0))),
+    ]
+    .into_iter()
+    .collect();
+
+    let presets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../presets");
+    for name in [
+        "default.toml",
+        "concert-grand-d.toml",
+        "salamander-c5.toml",
+        "upright-parlour.toml",
+        "felt-intimate.toml",
+        "vintage-honkytonk.toml",
+        "bright-stage.toml",
+    ] {
+        let path = presets_dir.join(name);
+        let preset = Preset::load(&path).unwrap_or_else(|e| panic!("{name} loads: {e}"));
+        assert!(
+            preset.inert_fields().is_empty(),
+            "{name} carries inert fields: {:?}",
+            preset.inert_fields()
+        );
+        let round_trip = Preset::from_toml(&preset.to_toml())
+            .unwrap_or_else(|e| panic!("{name} round-trip parses: {e}"));
+        assert_eq!(preset, round_trip, "{name} did not round-trip identically");
+
+        let (l, r) = render_to_buffer(&preset, &probe, 2.0);
+        assert!(
+            l.iter().chain(&r).all(|v| v.is_finite()),
+            "{name} rendered non-finite audio"
+        );
+        let peak = l
+            .iter()
+            .chain(&r)
+            .fold(0.0f32, |m, &v| m.max(v.abs()));
+        assert!(
+            peak > 0.02 && peak < 1.0,
+            "{name} peak {peak} outside (0.02, 1.0)"
+        );
+        assert!(
+            rms_difference(&l, &r) > 1.0e-4,
+            "{name} rendered mono instead of stereo"
+        );
+    }
+}
+
+/// The three generalization presets occupy distinct acoustic regimes:
+/// dark soft-felt, wide-detuned vintage upright, and bright dynamically compressed stage.
+#[test]
+fn generalization_presets_have_distinct_physical_signatures() {
+    let presets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../presets");
+    let default = Preset::load(&presets_dir.join("default.toml")).unwrap();
+    let felt = Preset::load(&presets_dir.join("felt-intimate.toml")).unwrap();
+    let honky = Preset::load(&presets_dir.join("vintage-honkytonk.toml")).unwrap();
+    let bright = Preset::load(&presets_dir.join("bright-stage.toml")).unwrap();
+
+    // Felt is darker and softer-hammered than default; bright-stage is brighter.
+    assert!(felt.soundboard.shelf_gain_db < default.soundboard.shelf_gain_db - 4.0);
+    assert!(felt.hammer.felt_hysteresis > default.hammer.felt_hysteresis * 1.5);
+    assert!(bright.soundboard.shelf_gain_db > default.soundboard.shelf_gain_db + 6.0);
+
+    // Vintage honkytonk has wide multi-cent unison spread and bounded per-note tuning drift.
+    let c4 = usize::from(60u8 - piano_emulator::types::LOWEST_KEY);
+    assert!(honky.notes.detune_cents[c4] >= 10.0);
+    for (i, &f0) in honky.notes.f0_hz.iter().enumerate() {
+        let eq = piano_emulator::types::note_to_freq(piano_emulator::types::index_to_note(i));
+        let cents = 1200.0 * (f0 / eq).log2();
+        assert!(
+            cents.abs() <= 12.0,
+            "vintage-honkytonk key index {i} drifted {cents:.2} cents (beyond +-12 cents)"
+        );
+    }
+
+    // Bright-stage has a noticeably compressed dynamic range (vel=110 vs vel=35 dB delta).
+    let rms = |preset: &Preset, vel: u16| -> f32 {
+        let ev = vec![
+            RenderEvent::new(0.0, Event::NoteOn { key: 60, vel }),
+            RenderEvent::new(0.4, Event::NoteOff { key: 60, vel: 64 }),
+        ];
+        let (l, r) = render_to_buffer(preset, &ev, 0.5);
+        let energy: f32 = l
+            .iter()
+            .zip(&r)
+            .map(|(a, b)| {
+                let m = 0.5 * (a + b);
+                m * m
+            })
+            .sum();
+        (energy / l.len() as f32).sqrt()
+    };
+    let delta_db = |preset: &Preset| -> f32 {
+        20.0 * (rms(preset, 110) / rms(preset, 35).max(1e-9)).log10()
+    };
+    let default_dyn = delta_db(&default);
+    let bright_dyn = delta_db(&bright);
+    assert!(
+        bright_dyn < default_dyn - 6.0,
+        "expected bright-stage dynamic range ({bright_dyn:.2} dB) to be >6 dB more compressed than default ({default_dyn:.2} dB)"
     );
 }
