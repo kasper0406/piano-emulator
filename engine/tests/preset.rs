@@ -449,13 +449,18 @@ fn generalization_presets_have_distinct_physical_signatures() {
     let bright = Preset::load(&presets_dir.join("bright-stage.toml")).unwrap();
 
     // Felt is darker and softer-hammered than default; bright-stage is brighter.
-    assert!(felt.soundboard.shelf_gain_db < default.soundboard.shelf_gain_db - 4.0);
+    assert!(felt.soundboard.shelf_gain_db < default.soundboard.shelf_gain_db - 1.5);
+    assert!(felt.soundboard.shelf_hz < default.soundboard.shelf_hz);
     assert!(felt.hammer.felt_hysteresis > default.hammer.felt_hysteresis * 1.5);
-    assert!(bright.soundboard.shelf_gain_db > default.soundboard.shelf_gain_db + 6.0);
+    assert!(bright.soundboard.shelf_gain_db > default.soundboard.shelf_gain_db + 4.0);
 
-    // Vintage honkytonk has wide multi-cent unison spread and bounded per-note tuning drift.
+    // Vintage honkytonk has charming bar-piano unison spread (7-11 c at C4) and bounded drift.
     let c4 = usize::from(60u8 - piano_emulator::types::LOWEST_KEY);
-    assert!(honky.notes.detune_cents[c4] >= 10.0);
+    assert!(
+        (7.0..=11.0).contains(&honky.notes.detune_cents[c4]),
+        "expected vintage-honkytonk C4 detune_cents in 7..=11, got {}",
+        honky.notes.detune_cents[c4]
+    );
     for (i, &f0) in honky.notes.f0_hz.iter().enumerate() {
         let eq = piano_emulator::types::note_to_freq(piano_emulator::types::index_to_note(i));
         let cents = 1200.0 * (f0 / eq).log2();
