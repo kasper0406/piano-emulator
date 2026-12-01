@@ -118,11 +118,11 @@ sandbox_safe=$(plist_value sandboxSafe)
 [ "$sandbox_safe" = "true" ] || { echo "sandboxSafe is not true" >&2; exit 1; }
 echo "  sandboxSafe  true"
 
-for preset in default salamander-c5; do
+for preset in default salamander-c5 felt-intimate vintage-honkytonk bright-stage; do
     test -f "$root/presets/$preset.toml" ||
         { echo "presets/$preset.toml is missing — it is a factory preset" >&2; exit 1; }
 done
-echo "  presets  default.toml, salamander-c5.toml"
+echo "  presets  default.toml, salamander-c5.toml, felt-intimate.toml, vintage-honkytonk.toml, bright-stage.toml"
 
 # ---------------------------------------------------------------- the project
 
