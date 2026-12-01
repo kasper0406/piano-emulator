@@ -1,4 +1,4 @@
-//  PresetLibrary.swift — the two shipped instruments, read out of the bundle.
+//  PresetLibrary.swift — the shipped instruments, read out of the bundle.
 //
 //  `presets/*.toml` are copied into the appex (and into the container app, for
 //  the in-process fallback of `AudioHost`) by the Xcode target's resource
@@ -24,6 +24,9 @@ public enum PresetLibrary {
     public static let presets: [PianoFactoryPreset] = [
         PianoFactoryPreset(name: "Concert Grand", resource: "default"),
         PianoFactoryPreset(name: "Salamander C5 (measured)", resource: "salamander-c5"),
+        PianoFactoryPreset(name: "Felt Intimate", resource: "felt-intimate"),
+        PianoFactoryPreset(name: "Vintage Honkytonk", resource: "vintage-honkytonk"),
+        PianoFactoryPreset(name: "Bright Stage", resource: "bright-stage"),
     ]
 
     /// The bundle the AU implementation lives in — the appex when hosted, the

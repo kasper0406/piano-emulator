@@ -2,7 +2,7 @@ name = "vintage-honkytonk"
 description = "Aged detuned parlour upright: wide multi-cent unison chorus (+/-4 to +/-15 cents), realistic aged per-note tuning drift (+/-3 to +/-9.8 cents), stiff short-string inharmonicity, shorter woody decay, and boxy mid-focused cabinet resonance."
 
 [voicing]
-excitation_scale = 0.48
+excitation_scale = 0.43
 horizontal_gain_db = -14.0
 horizontal_decay_ratio = 0.26
 resonance_coupling = 0.01
@@ -1003,21 +1003,21 @@ unison = [
     3,
 ]
 detune_cents = [
-    11.8868,
-    12.5406,
-    13.1068,
-    12.526,
-    11.5092,
-    11.8853,
-    12.0488,
-    10.4178,
-    13.6137,
-    13.3199,
-    13.7674,
-    11.4166,
-    11.7209,
-    13.7466,
-    12.7739,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
     10.5982,
     13.5308,
     12.5503,

@@ -2,7 +2,7 @@ name = "felt-intimate"
 description = "Soft felt chamber piano: thick soft-voiced felt hammers (higher hysteresis, wide contact), warm dark soundboard roll-off, close-miked woody resonance, and gentle dynamic bloom."
 
 [voicing]
-excitation_scale = 0.68
+excitation_scale = 0.56
 horizontal_gain_db = -16.0
 horizontal_decay_ratio = 0.24
 resonance_coupling = 0.008
@@ -1008,21 +1008,21 @@ unison = [
     3,
 ]
 detune_cents = [
-    2.6,
-    2.588506,
-    2.577011,
-    2.565517,
-    2.554023,
-    2.542529,
-    2.531034,
-    2.51954,
-    2.508046,
-    2.496552,
-    2.485057,
-    2.473563,
-    2.462069,
-    2.450575,
-    2.43908,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
     2.427586,
     2.416092,
     2.404598,

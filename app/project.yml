@@ -83,6 +83,12 @@ targets:
         buildPhase: resources
       - path: ../presets/salamander-c5.toml
         buildPhase: resources
+      - path: ../presets/felt-intimate.toml
+        buildPhase: resources
+      - path: ../presets/vintage-honkytonk.toml
+        buildPhase: resources
+      - path: ../presets/bright-stage.toml
+        buildPhase: resources
       - path: Support/CPianoEmulator
         buildPhase: none
     settings:
@@ -106,6 +112,12 @@ targets:
       - path: ../presets/default.toml
         buildPhase: resources
       - path: ../presets/salamander-c5.toml
+        buildPhase: resources
+      - path: ../presets/felt-intimate.toml
+        buildPhase: resources
+      - path: ../presets/vintage-honkytonk.toml
+        buildPhase: resources
+      - path: ../presets/bright-stage.toml
         buildPhase: resources
       - path: Support/CPianoEmulator
         buildPhase: none

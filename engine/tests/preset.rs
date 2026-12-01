@@ -8,6 +8,7 @@
 
 use piano_emulator::preset::Preset;
 use piano_emulator::render::{demo_sequence, render_to_buffer, RenderEvent, DEMO_DURATION_S};
+use piano_emulator::soundboard::LIMIT_THRESHOLD;
 use piano_emulator::types::{Event, PedalEvent};
 use std::path::PathBuf;
 
@@ -379,12 +380,60 @@ fn all_shipped_presets_load_validate_and_render_cleanly() {
             .chain(&r)
             .fold(0.0f32, |m, &v| m.max(v.abs()));
         assert!(
-            peak > 0.02 && peak < 1.0,
-            "{name} peak {peak} outside (0.02, 1.0)"
+            peak > 0.02 && peak < LIMIT_THRESHOLD,
+            "{name} probe peak {peak} outside (0.02, {LIMIT_THRESHOLD})"
         );
         assert!(
             rms_difference(&l, &r) > 1.0e-4,
             "{name} rendered mono instead of stereo"
+        );
+    }
+
+    // The three generalization presets must serialize byte-for-byte identically,
+    // leave single-string bass detuning at 0.0, and stay strictly below the -1 dBFS
+    // safety limiter on the repo's reference ten-note velocity-127 fortissimo chord
+    // (`DECISIONS.md` 42, 277; `forensics/src/bin/limiter_probe.rs`).
+    let ff_chord: Vec<RenderEvent> = [36u8, 43, 48, 52, 55, 60, 64, 67, 72, 76]
+        .into_iter()
+        .map(|key| RenderEvent::new(0.0, Event::NoteOn { key, vel: 127 }))
+        .collect();
+    for name in [
+        "felt-intimate.toml",
+        "vintage-honkytonk.toml",
+        "bright-stage.toml",
+    ] {
+        let path = presets_dir.join(name);
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{name} reads: {e}"));
+        let preset = Preset::from_toml(&text).unwrap_or_else(|e| panic!("{name} parses: {e}"));
+        assert_eq!(
+            preset.to_toml(),
+            text,
+            "{name} is not byte-for-byte canonical; re-emit with `piano-emulator preset`"
+        );
+        for (i, (&u, &c)) in preset
+            .notes
+            .unison
+            .iter()
+            .zip(&preset.notes.detune_cents)
+            .enumerate()
+        {
+            if u == 1 {
+                assert_eq!(
+                    c, 0.0,
+                    "{name}: single-string key index {i} carries unused detune_cents = {c}"
+                );
+            }
+        }
+        let (l, r) = render_to_buffer(&preset, &ff_chord, 0.6);
+        let over = l
+            .iter()
+            .chain(&r)
+            .filter(|&&v| v.abs() > LIMIT_THRESHOLD)
+            .count();
+        let ff_peak = l.iter().chain(&r).fold(0.0f32, |m, &v| m.max(v.abs()));
+        assert!(
+            over == 0 && ff_peak < LIMIT_THRESHOLD,
+            "{name} engaged safety limiter on ten-note vel=127 chord: peak={ff_peak:.4} ({over} samples > {LIMIT_THRESHOLD})"
         );
     }
 }
