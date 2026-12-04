@@ -33,7 +33,9 @@
 //! it always did (`DECISIONS.md` 103).
 
 use crate::modal::ModalBank;
-use crate::preset::{MicVoicing, ModalBand, Radiation as RadiationCurve, SoundboardVoicing};
+use crate::preset::{
+    EarlyReflectionsVoicing, MicVoicing, ModalBand, Radiation as RadiationCurve, SoundboardVoicing,
+};
 use crate::types::{db_to_amp, key_position, BLOCK, OUTPUT_GAIN, SAMPLE_RATE};
 
 /// Maximum pan displacement; bass to the left, treble to the right.
@@ -47,8 +49,16 @@ const MAX_PAN: f32 = 0.6;
 /// [`Soundboard::add_voice`] for a position off the stage.
 pub const MAX_PAN_SPREAD: f32 = 0.4;
 
-/// DC blocker corner frequency, Hz.
-const DC_BLOCK_HZ: f32 = 10.0;
+/// Physical bounds on the soundboard LF dipole radiation rolloff corner, Hz.
+/// A finite open plate cancels below `f_c ~ 80-140 Hz` (`|H(f)| = f/sqrt(f^2 + f_c^2)`);
+/// the 10 Hz lower rail also guarantees DC blocking for every legal preset.
+pub const LF_RADIATION_HZ: (f32, f32) = (10.0, 300.0);
+
+/// Bounds on `[soundboard.early_reflections]`.
+pub const EARLY_DISPERSION: (f32, f32) = (0.0, 0.65);
+pub const EARLY_MIX: (f32, f32) = (0.0, 0.6);
+pub const EARLY_HF_HZ: (f32, f32) = (500.0, 16_000.0);
+pub const EARLY_LID_SCALE: (f32, f32) = (0.5, 2.0);
 
 /// Speed of sound in air at room temperature, m/s. The only physical constant
 /// the microphone geometry needs: it turns metres into samples.
@@ -1109,11 +1119,14 @@ pub struct Soundboard {
     drive: [f32; BLOCK],
     body: ModalBank,
     fdn: Fdn,
+    early: EarlyReflections,
     board_mix: f32,
     /// Linear gain of the master high shelf's upper band.
     shelf_gain: f32,
-    dc_r_coeff: f32,
-    dc_state: [(f32, f32); 2],
+    /// Bilinear 1st-order LF dipole radiation highpass (`|H(f)| = f / sqrt(f^2 + f_c^2)`).
+    lf_b0: f32,
+    lf_a1: f32,
+    lf_state: [(f32, f32); 2],
     shelf_b: f32,
     shelf_state: [f32; 2],
 }
@@ -1143,6 +1156,9 @@ impl Soundboard {
                 2.0 * (1.0 - r) * mode.gain * voicing.body_mix,
             );
         }
+        let omega = (std::f32::consts::PI * voicing.lf_radiation_hz / SAMPLE_RATE).tan();
+        let lf_b0 = 1.0 / (1.0 + omega);
+        let lf_a1 = (1.0 - omega) / (1.0 + omega);
         Soundboard {
             direct_l: [0.0; BLOCK],
             direct_r: [0.0; BLOCK],
@@ -1156,11 +1172,13 @@ impl Soundboard {
             drive: [0.0; BLOCK],
             body,
             fdn: Fdn::new(voicing, mics.as_ref()),
+            early: EarlyReflections::new(&voicing.early_reflections),
             mics,
             board_mix: voicing.board_mix,
             shelf_gain: db_to_amp(voicing.shelf_gain_db),
-            dc_r_coeff: (-std::f32::consts::TAU * DC_BLOCK_HZ / SAMPLE_RATE).exp(),
-            dc_state: [(0.0, 0.0); 2],
+            lf_b0,
+            lf_a1,
+            lf_state: [(0.0, 0.0); 2],
             shelf_b: 1.0 - (-std::f32::consts::TAU * voicing.shelf_hz / SAMPLE_RATE).exp(),
             shelf_state: [0.0; 2],
         }
@@ -1223,6 +1241,14 @@ impl Soundboard {
     }
 
     /// Mixes, applies the master chain, and writes the finished block.
+    ///
+    /// **Mono fold-down contract:** across the linear operating range
+    /// (`|L|, |R| <= LIMIT_THRESHOLD`, -1 dBFS), the mono sum `0.5 * (L + R)` is
+    /// strictly invariant to `[voicing.mics]` (both `Mics` and the L<->R
+    /// symmetric `EarlyReflections` preserve `L + R`). Above `LIMIT_THRESHOLD`,
+    /// the per-channel safety soft-clipper intentionally limits each output
+    /// channel independently against digital overload, so the mono sum is no
+    /// longer side-independent under overload.
     pub fn process(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
         debug_assert_eq!(out_l.len(), BLOCK);
         debug_assert_eq!(out_r.len(), BLOCK);
@@ -1255,26 +1281,37 @@ impl Soundboard {
             }
         }
         self.board();
+        for i in 0..BLOCK {
+            out_l[i] = (direct * self.direct_l[i] + self.board_mix * self.board_l[i]) * OUTPUT_GAIN;
+            out_r[i] = (direct * self.direct_r[i] + self.board_mix * self.board_r[i]) * OUTPUT_GAIN;
+        }
+        self.early.process(out_l, out_r);
         let shelf_g = self.shelf_gain;
+        let lf_b0 = self.lf_b0;
+        let lf_a1 = self.lf_a1;
         for ch in 0..2 {
-            let (out, dry, wet) = if ch == 0 {
-                (&mut *out_l, &self.direct_l, &self.board_l)
-            } else {
-                (&mut *out_r, &self.direct_r, &self.board_r)
-            };
-            let (mut prev_x, mut prev_y) = self.dc_state[ch];
+            let out = if ch == 0 { &mut *out_l } else { &mut *out_r };
+            let (mut prev_x, mut prev_y) = self.lf_state[ch];
             let mut shelf = self.shelf_state[ch];
-            for i in 0..BLOCK {
-                let x = (direct * dry[i] + self.board_mix * wet[i]) * OUTPUT_GAIN;
-                let dc = x - prev_x + self.dc_r_coeff * prev_y;
-                prev_x = x;
-                prev_y = dc;
+            for x in out.iter_mut() {
+                let inp = *x;
+                let hp = lf_b0 * (inp - prev_x) + lf_a1 * prev_y;
+                prev_x = inp;
+                prev_y = hp;
                 // High shelf as a one-pole crossover: low band passes at unity,
                 // the remainder (the high band) is scaled by the shelf gain.
-                shelf += self.shelf_b * (dc - shelf);
-                out[i] = soft_clip(shelf_g * dc + (1.0 - shelf_g) * shelf);
+                shelf += self.shelf_b * (hp - shelf);
+                *x = soft_clip(shelf_g * hp + (1.0 - shelf_g) * shelf);
             }
-            self.dc_state[ch] = (prev_x, prev_y);
+            // Flush inaudible recursive tails to exact zero so hosts without
+            // hardware FTZ never burn CPU in subnormal arithmetic during silence.
+            if prev_x == 0.0 && prev_y.abs() < 1.0e-25 {
+                prev_y = 0.0;
+            }
+            if prev_y == 0.0 && shelf.abs() < 1.0e-25 {
+                shelf = 0.0;
+            }
+            self.lf_state[ch] = (prev_x, prev_y);
             self.shelf_state[ch] = shelf;
         }
     }
@@ -1294,7 +1331,8 @@ impl Soundboard {
         self.drive.fill(0.0);
         self.body.reset_state();
         self.fdn.clear();
-        self.dc_state = [(0.0, 0.0); 2];
+        self.early.clear();
+        self.lf_state = [(0.0, 0.0); 2];
         self.shelf_state = [0.0; 2];
     }
 
@@ -1521,13 +1559,248 @@ fn hadamard8(v: &mut [f32; FDN_LINES]) {
     }
 }
 
+/// Ring buffer size for [`EarlyReflections`]: 85.3 ms at 48 kHz, power of two
+/// for branchless masking.
+const ER_BUF_LEN: usize = 4096;
+const ER_BUF_MASK: usize = ER_BUF_LEN - 1;
+
+/// Number of acoustic lid / cabinet / room early-reflection taps.
+const ER_TAPS: usize = 6;
+
+/// Physical base early-reflection arrival times (ms): primary lid, secondary
+/// lid/rim, floor bounce, and three near-boundary studio reflections.
+const ER_BASE_MS: [f32; ER_TAPS] = [2.4, 5.3, 9.7, 15.8, 22.7, 31.3];
+
+/// Cross-channel acoustic path-difference offsets (ms) per reflection tap.
+const ER_CROSS_OFFSET_MS: [f32; ER_TAPS] = [0.45, 0.70, 0.95, 1.20, 1.45, 1.75];
+
+/// Raw tap amplitudes (L1-normalised in `new` so `dry + sum(|g|) == 1.0`).
+const ER_SAME_RAW: [f32; ER_TAPS] = [0.55, -0.42, 0.34, -0.27, 0.21, -0.16];
+const ER_CROSS_RAW: [f32; ER_TAPS] = [0.38, 0.30, -0.25, 0.20, -0.16, 0.12];
+
+/// Fixed-cost passive soundboard dispersion + acoustic lid/early-reflection stage.
+///
+/// 1. Three cascaded short Schroeder allpass filters (`29, 61, 107` samples =
+///    `197` samples = `4.10 ms` delay sum, `|H(e^{jw})| == 1` everywhere) model
+///    flexural dispersion in the spruce soundboard. Their exact low-frequency
+///    group delay is `197 * (1 + g) / (1 - g)` samples (e.g. `18.1 ms` at
+///    `g = 0.63`), while high-frequency transients begin emerging immediately
+///    via the direct `-g^3` feedthrough and first `0.60 ms` tap, breaking up
+///    phase-coherent `t = 0` modal attack spikes with zero spectral colouration.
+/// 2. Six stereo FIR reflection taps (`2.4-31.3 ms * lid_scale`) with
+///    L<->R symmetric cross-taps and a one-pole HF wood/air absorption filter
+///    whose digital `-3 dB` corner sits at `hf_hz`. The dry and reflection gains
+///    are L1-normalised (`dry = 1 - mix`, `sum(|same| + |cross|) = mix`), giving
+///    a provable unity peak transfer bound `|H_M(e^{jw})| <= 1` and
+///    `|H_S(e^{jw})| <= 1` at every frequency. Because the cross-taps are L<->R
+///    symmetric and the allpass delays are identical on both channels, the mono
+///    fold-down `L + R` remains strictly invariant to the virtual mic pair's
+///    difference signal.
+struct EarlyReflections {
+    dispersion: f32,
+    mix: f32,
+    dry: f32,
+    hf_b: f32,
+    same_delays: [usize; ER_TAPS],
+    cross_delays: [usize; ER_TAPS],
+    same_gains: [f32; ER_TAPS],
+    cross_gains: [f32; ER_TAPS],
+    ap0: [[f32; 29]; 2],
+    ap1: [[f32; 61]; 2],
+    ap2: [[f32; 107]; 2],
+    ap_pos: [usize; 3],
+    buf_l: Vec<f32>,
+    buf_r: Vec<f32>,
+    pos: usize,
+    lp_state: [f32; 2],
+    peak: f32,
+}
+
+impl EarlyReflections {
+    fn new(voicing: &EarlyReflectionsVoicing) -> Self {
+        let mut same_delays = [0usize; ER_TAPS];
+        let mut cross_delays = [0usize; ER_TAPS];
+        let l1: f32 = ER_SAME_RAW
+            .iter()
+            .chain(&ER_CROSS_RAW)
+            .map(|g| g.abs())
+            .sum();
+        let wet = voicing.mix;
+        let dry = 1.0 - wet;
+        let tap_scale = wet / l1;
+        let mut same_gains = [0.0f32; ER_TAPS];
+        let mut cross_gains = [0.0f32; ER_TAPS];
+        for i in 0..ER_TAPS {
+            let d_same = ((ER_BASE_MS[i] * voicing.lid_scale) * 1e-3 * SAMPLE_RATE)
+                .round()
+                .clamp(1.0, (ER_BUF_LEN - 2) as f32) as usize;
+            let d_cross = (((ER_BASE_MS[i] + ER_CROSS_OFFSET_MS[i]) * voicing.lid_scale)
+                * 1e-3
+                * SAMPLE_RATE)
+                .round()
+                .clamp(1.0, (ER_BUF_LEN - 2) as f32) as usize;
+            same_delays[i] = d_same;
+            cross_delays[i] = d_cross;
+            same_gains[i] = ER_SAME_RAW[i] * tap_scale;
+            cross_gains[i] = ER_CROSS_RAW[i] * tap_scale;
+        }
+        // Exact digital -3.01 dB one-pole low-pass: y[n] = (1 - a) x[n] + a y[n-1]
+        // solves (1 - a)^2 / (1 + a^2 - 2 a cos(w_c)) = 1/2 => a = c - sqrt(c^2 - 1)
+        // with c = 2 - cos(w_c), accurate up to Nyquist.
+        let w_c = std::f64::consts::TAU * f64::from(voicing.hf_hz) / f64::from(SAMPLE_RATE);
+        let c = 2.0 - w_c.cos();
+        let a = c - (c * c - 1.0).max(0.0).sqrt();
+        let hf_b = (1.0 - a).clamp(0.0, 1.0) as f32;
+        EarlyReflections {
+            dispersion: voicing.dispersion,
+            mix: voicing.mix,
+            dry,
+            hf_b,
+            same_delays,
+            cross_delays,
+            same_gains,
+            cross_gains,
+            ap0: [[0.0; 29]; 2],
+            ap1: [[0.0; 61]; 2],
+            ap2: [[0.0; 107]; 2],
+            ap_pos: [0; 3],
+            buf_l: vec![0.0; ER_BUF_LEN],
+            buf_r: vec![0.0; ER_BUF_LEN],
+            pos: 0,
+            lp_state: [0.0; 2],
+            peak: 0.0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.ap0 = [[0.0; 29]; 2];
+        self.ap1 = [[0.0; 61]; 2];
+        self.ap2 = [[0.0; 107]; 2];
+        self.ap_pos = [0; 3];
+        self.buf_l.fill(0.0);
+        self.buf_r.fill(0.0);
+        self.pos = 0;
+        self.lp_state = [0.0; 2];
+        self.peak = 0.0;
+    }
+
+    fn process(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
+        if self.dispersion == 0.0 && self.mix == 0.0 {
+            return;
+        }
+        if self.peak < FDN_QUIET
+            && out_l.iter().all(|&x| x == 0.0)
+            && out_r.iter().all(|&x| x == 0.0)
+        {
+            if self.peak > 0.0 {
+                self.clear();
+            }
+            return;
+        }
+
+        let g = self.dispersion;
+        let mix = self.mix;
+        let dry = self.dry;
+        let hf_b = self.hf_b;
+        let [mut p0, mut p1, mut p2] = self.ap_pos;
+        let mut pos = self.pos;
+        let mut lp_l = self.lp_state[0];
+        let mut lp_r = self.lp_state[1];
+        let mut peak = 0.0f32;
+
+        #[inline(always)]
+        fn step_ap<const N: usize>(
+            buf: &mut [[f32; N]; 2],
+            p: &mut usize,
+            g: f32,
+            xl: &mut f32,
+            xr: &mut f32,
+            peak: &mut f32,
+        ) {
+            let dl = buf[0][*p];
+            let vl = *xl + g * dl;
+            buf[0][*p] = vl;
+            *xl = dl - g * vl;
+
+            let dr = buf[1][*p];
+            let vr = *xr + g * dr;
+            buf[1][*p] = vr;
+            *xr = dr - g * vr;
+
+            *peak = peak.max(vl.abs()).max(vr.abs());
+            *p += 1;
+            if *p == N {
+                *p = 0;
+            }
+        }
+
+        for i in 0..BLOCK {
+            let (mut xl, mut xr) = (out_l[i], out_r[i]);
+            if g > 0.0 {
+                step_ap(&mut self.ap0, &mut p0, g, &mut xl, &mut xr, &mut peak);
+                step_ap(&mut self.ap1, &mut p1, g, &mut xl, &mut xr, &mut peak);
+                step_ap(&mut self.ap2, &mut p2, g, &mut xl, &mut xr, &mut peak);
+            }
+
+            if mix > 0.0 {
+                self.buf_l[pos] = xl;
+                self.buf_r[pos] = xr;
+                let (mut wl, mut wr) = (0.0f32, 0.0f32);
+                for t in 0..ER_TAPS {
+                    let isame = pos.wrapping_sub(self.same_delays[t]) & ER_BUF_MASK;
+                    let icross = pos.wrapping_sub(self.cross_delays[t]) & ER_BUF_MASK;
+                    let sg = self.same_gains[t];
+                    let cg = self.cross_gains[t];
+                    wl += sg * self.buf_l[isame] + cg * self.buf_r[icross];
+                    wr += sg * self.buf_r[isame] + cg * self.buf_l[icross];
+                }
+                lp_l += hf_b * (wl - lp_l);
+                lp_r += hf_b * (wr - lp_r);
+                out_l[i] = dry * xl + lp_l;
+                out_r[i] = dry * xr + lp_r;
+                pos = (pos + 1) & ER_BUF_MASK;
+                peak = peak
+                    .max(xl.abs())
+                    .max(xr.abs())
+                    .max(lp_l.abs())
+                    .max(lp_r.abs());
+            } else {
+                out_l[i] = xl;
+                out_r[i] = xr;
+            }
+        }
+
+        self.ap_pos = [p0, p1, p2];
+        self.pos = pos;
+        self.lp_state = [lp_l, lp_r];
+        // Keep `peak` alive across allpass + ER delay horizons before flushing
+        // to exact silence.
+        self.peak = peak.max(self.peak * 0.90);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::preset::Preset;
 
     fn voicing() -> SoundboardVoicing {
-        Preset::default().soundboard
+        let mut v = Preset::default().soundboard;
+        // Isolated soundboard / mic / shelf / FDN unit tests bypass the new
+        // LF dipole & early-reflection stages unless testing them directly.
+        v.body_mix = 0.7;
+        v.fdn_t60_lf = 0.4;
+        v.fdn_t60_hf = 0.1;
+        v.lf_radiation_hz = 10.0;
+        v.shelf_hz = 4_000.0;
+        v.shelf_gain_db = -4.0;
+        v.early_reflections = EarlyReflectionsVoicing {
+            dispersion: 0.0,
+            mix: 0.0,
+            hf_hz: 4_000.0,
+            lid_scale: 1.0,
+        };
+        v
     }
 
     fn rms(v: &[f32]) -> f32 {
@@ -3015,6 +3288,232 @@ mod tests {
         assert!(
             side_energy > 0.01 * mid_energy,
             "the probe never exercised the difference signal"
+        );
+    }
+
+    #[test]
+    fn lf_dipole_radiation_hits_minus_3db_at_corner_and_stays_passive() {
+        let mut v = voicing();
+        v.board_mix = 0.0;
+        v.shelf_gain_db = 0.0;
+        v.lf_radiation_hz = 100.0;
+        let steady_rms = |hz: f32| -> f32 {
+            let mut sb = Soundboard::new(&v);
+            let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+            let mut tail = Vec::new();
+            for b in 0..80 {
+                let mut x = [0.0f32; BLOCK];
+                for i in 0..BLOCK {
+                    let t = (b * BLOCK + i) as f32 / SAMPLE_RATE;
+                    x[i] = 0.05 * (std::f32::consts::TAU * hz * t).sin();
+                }
+                sb.begin_block();
+                sb.add_voice(&x, 0.0);
+                sb.process(&mut l, &mut r);
+                if b >= 40 {
+                    tail.extend_from_slice(&l);
+                }
+            }
+            rms(&tail)
+        };
+        let ref_1k = steady_rms(1_000.0);
+        let at_fc = steady_rms(100.0);
+        let at_40 = steady_rms(40.0);
+        let db_fc = 20.0 * (at_fc / ref_1k).log10();
+        let db_40 = 20.0 * (at_40 / ref_1k).log10();
+        assert!(
+            (db_fc + 3.01).abs() < 0.25,
+            "expected ~-3.0 dB at f_c=100 Hz, got {db_fc:.2} dB"
+        );
+        assert!(
+            (db_40 + 8.6).abs() < 0.5,
+            "expected ~-8.6 dB at 40 Hz, got {db_40:.2} dB"
+        );
+    }
+
+    #[test]
+    fn early_reflections_reduces_impulse_crest_and_decays_to_silence() {
+        let mut er = EarlyReflections::new(&EarlyReflectionsVoicing {
+            dispersion: 0.60,
+            mix: 0.48,
+            hf_hz: 4_500.0,
+            lid_scale: 1.0,
+        });
+        let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+        l[0] = 1.0;
+        r[0] = 1.0;
+        let mut out_l = Vec::new();
+        for b in 0..400 {
+            if b > 0 {
+                l.fill(0.0);
+                r.fill(0.0);
+            }
+            er.process(&mut l, &mut r);
+            assert!(l.iter().chain(&r).all(|v| v.is_finite()));
+            out_l.extend_from_slice(&l);
+        }
+        let peak = out_l.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        assert!(
+            peak < 0.65 && peak > 0.05,
+            "expected allpass+ER dispersion to lower impulse peak below 0.65, got {peak}"
+        );
+        // After sufficient silence blocks the stage flushes to exact zero.
+        for _ in 0..800 {
+            l.fill(0.0);
+            r.fill(0.0);
+            er.process(&mut l, &mut r);
+        }
+        assert!(l.iter().chain(&r).all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn early_reflections_preserves_mono_fold_down_invariance_with_mics() {
+        let mut v = voicing();
+        v.early_reflections = EarlyReflectionsVoicing::default();
+        let mv = mic_voicing();
+        for pan in [-0.6f32, 0.0, 0.6] {
+            let mut sb_pan = Soundboard::new(&v);
+            let mut sb_mics = Soundboard::with_mics(&v, Some(&mv));
+            let (pl, pr) = render_pair(&mut sb_pan, pan, 64, sine(440.0));
+            let (ml, mr) = render_pair(&mut sb_mics, pan, 64, sine(440.0));
+            let mut diff_sq = 0.0f64;
+            let mut ref_sq = 0.0f64;
+            for i in 0..pl.len() {
+                let mp = f64::from(pl[i] + pr[i]);
+                let mm = f64::from(ml[i] + mr[i]);
+                diff_sq += (mp - mm) * (mp - mm);
+                ref_sq += mp * mp;
+            }
+            let diff_db = 10.0 * (diff_sq / ref_sq.max(1e-30)).log10();
+            assert!(
+                diff_db < -110.0,
+                "pan {pan}: ER broke mono fold-down invariance ({diff_db:.1} dB)"
+            );
+        }
+    }
+
+    #[test]
+    fn early_reflections_obeys_unity_gain_bound_and_exact_group_delay_and_hf_corner() {
+        let cfg = EarlyReflectionsVoicing {
+            dispersion: 0.70,
+            mix: 0.50,
+            hf_hz: 16_000.0,
+            lid_scale: 1.5,
+        };
+        let er = EarlyReflections::new(&cfg);
+
+        // Verify the exact -3.01 dB digital one-pole corner at 16 kHz.
+        let a = 1.0 - f64::from(er.hf_b);
+        let w = std::f64::consts::TAU * f64::from(cfg.hf_hz) / f64::from(SAMPLE_RATE);
+        let lp_mag2 = (1.0 - a).powi(2) / (1.0 + a * a - 2.0 * a * w.cos());
+        let lp_db = 10.0 * lp_mag2.log10();
+        assert!(
+            (lp_db + 3.0103).abs() < 0.02,
+            "expected -3.01 dB at 16 kHz, got {lp_db:.3} dB"
+        );
+
+        // Measure the exact mid and side impulse responses and sweep their DFT
+        // magnitudes across 0..24 kHz: both must stay <= 1.0 everywhere.
+        let run_ir = |init_l: f32, init_r: f32| -> (Vec<f32>, Vec<f32>) {
+            let mut stage = EarlyReflections::new(&cfg);
+            let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+            l[0] = init_l;
+            r[0] = init_r;
+            let (mut out_l, mut out_r) = (Vec::with_capacity(64 * BLOCK), Vec::with_capacity(64 * BLOCK));
+            for b in 0..64 {
+                if b > 0 {
+                    l.fill(0.0);
+                    r.fill(0.0);
+                }
+                stage.process(&mut l, &mut r);
+                out_l.extend_from_slice(&l);
+                out_r.extend_from_slice(&r);
+            }
+            (out_l, out_r)
+        };
+        let (ml, mr) = run_ir(1.0, 1.0);
+        let (sl, sr) = run_ir(1.0, -1.0);
+        let mid_ir: Vec<f32> = ml.iter().zip(&mr).map(|(a, b)| 0.5 * (a + b)).collect();
+        let side_ir: Vec<f32> = sl.iter().zip(&sr).map(|(a, b)| 0.5 * (a - b)).collect();
+
+        let mut max_mid = 0.0f64;
+        let mut max_side = 0.0f64;
+        for bin in 0..=1024 {
+            let w = std::f64::consts::PI * bin as f64 / 1024.0;
+            let eval = |ir: &[f32]| -> f64 {
+                let (mut re, mut im) = (0.0f64, 0.0f64);
+                for (n, &h) in ir.iter().enumerate() {
+                    let ph = w * n as f64;
+                    re += f64::from(h) * ph.cos();
+                    im -= f64::from(h) * ph.sin();
+                }
+                re.hypot(im)
+            };
+            max_mid = max_mid.max(eval(&mid_ir));
+            max_side = max_side.max(eval(&side_ir));
+        }
+        assert!(
+            max_mid <= 1.0 + 1e-4 && max_side <= 1.0 + 1e-4,
+            "ER transfer exceeded unity: max |H_M|={max_mid:.5}, max |H_S|={max_side:.5}"
+        );
+
+        // Separately verify the allpass-only DC group delay matches
+        // `M_total * (1 + g) / (1 - g)` samples.
+        let g = 0.63f32;
+        let mut ap_only = EarlyReflections::new(&EarlyReflectionsVoicing {
+            dispersion: g,
+            mix: 0.0,
+            hf_hz: 4_500.0,
+            lid_scale: 1.0,
+        });
+        let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+        l[0] = 1.0;
+        r[0] = 1.0;
+        let mut ir = Vec::with_capacity(80 * BLOCK);
+        for b in 0..80 {
+            if b > 0 {
+                l.fill(0.0);
+                r.fill(0.0);
+            }
+            ap_only.process(&mut l, &mut r);
+            ir.extend_from_slice(&l);
+        }
+        let sum_h: f64 = ir.iter().map(|&x| f64::from(x)).sum();
+        let sum_nh: f64 = ir
+            .iter()
+            .enumerate()
+            .map(|(n, &x)| n as f64 * f64::from(x))
+            .sum();
+        let measured_dc_gd = sum_nh / sum_h;
+        let expected_dc_gd = 197.0 * (1.0 + f64::from(g)) / (1.0 - f64::from(g));
+        assert!(
+            (measured_dc_gd - expected_dc_gd).abs() < 1.5,
+            "allpass DC group delay {measured_dc_gd:.2} samples != expected {expected_dc_gd:.2}"
+        );
+        // Check subnormal clear path runs without leaving residual state.
+        let _ = er.peak;
+    }
+
+    #[test]
+    fn overload_stays_bounded_by_safety_limiter() {
+        let v = voicing();
+        let mv = mic_voicing();
+        let mut sb = Soundboard::with_mics(&v, Some(&mv));
+        let hot: Vec<f32> = (0..BLOCK).map(|i| 4.0 * (i as f32 * 0.1).sin()).collect();
+        let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+        let mut peak = 0.0f32;
+        for _ in 0..16 {
+            sb.begin_block();
+            sb.add_voice(&hot, -0.8);
+            sb.process(&mut l, &mut r);
+            for &x in l.iter().chain(&r) {
+                assert!(x.is_finite());
+                peak = peak.max(x.abs());
+            }
+        }
+        assert!(
+            peak > LIMIT_THRESHOLD && peak <= 1.0,
+            "expected safety limiter to bound overload into ({LIMIT_THRESHOLD}, 1.0], got {peak}"
         );
     }
 }

@@ -45,16 +45,17 @@ impl Chunk {
     /// summed imaginary part, i.e. this chunk's contribution to `y[n]`.
     #[inline(always)]
     fn step(&mut self, x: f32) -> f32 {
-        let mut acc = 0.0;
+        let mut im_out = [0.0f32; LANES];
         for l in 0..LANES {
             let (re, im) = (self.re[l], self.im[l]);
             let next_re = self.a_re[l] * re - self.a_im[l] * im + self.g_re[l] * x;
             let next_im = self.a_re[l] * im + self.a_im[l] * re + self.g_im[l] * x;
             self.re[l] = next_re;
             self.im[l] = next_im;
-            acc += next_im;
+            im_out[l] = next_im;
         }
-        acc
+        ((im_out[0] + im_out[1]) + (im_out[2] + im_out[3]))
+            + ((im_out[4] + im_out[5]) + (im_out[6] + im_out[7]))
     }
 
     /// The same step with no input at all: `s <- a s`.
@@ -67,16 +68,17 @@ impl Chunk {
     /// terms are zero.
     #[inline(always)]
     fn step_free(&mut self) -> f32 {
-        let mut acc = 0.0;
+        let mut im_out = [0.0f32; LANES];
         for l in 0..LANES {
             let (re, im) = (self.re[l], self.im[l]);
             let next_re = self.a_re[l] * re - self.a_im[l] * im;
             let next_im = self.a_re[l] * im + self.a_im[l] * re;
             self.re[l] = next_re;
             self.im[l] = next_im;
-            acc += next_im;
+            im_out[l] = next_im;
         }
-        acc
+        ((im_out[0] + im_out[1]) + (im_out[2] + im_out[3]))
+            + ((im_out[4] + im_out[5]) + (im_out[6] + im_out[7]))
     }
 }
 
@@ -107,6 +109,9 @@ pub struct ModalBank {
     len: usize,
     /// Some mode's radius has not reached its target yet.
     ramping: bool,
+    /// Cached `self.energy() < IDLE_ENERGY` updated at the end of every block
+    /// so checking idle voices is O(1) instead of scanning all modes.
+    idle: bool,
 }
 
 impl ModalBank {
@@ -132,6 +137,7 @@ impl ModalBank {
             r_tgt: z(),
             len: 0,
             ramping: false,
+            idle: true,
         }
     }
 
@@ -154,6 +160,7 @@ impl ModalBank {
         }
         self.len = 0;
         self.ramping = false;
+        self.idle = true;
     }
 
     /// Appends a mode: `freq_hz` centre frequency, `sigma` decay rate in 1/s
@@ -241,6 +248,17 @@ impl ModalBank {
     pub fn reset_state(&mut self) {
         self.re.iter_mut().for_each(|v| *v = 0.0);
         self.im.iter_mut().for_each(|v| *v = 0.0);
+        self.idle = true;
+    }
+
+    /// Snaps every pole straight to its current target damping without ramping.
+    /// Used at construction and reset so an idle or reset voice carries no
+    /// pending damper ramp from a previous gesture.
+    pub fn snap_damping(&mut self) {
+        for k in 0..self.len {
+            self.snap_pole(k);
+        }
+        self.ramping = false;
     }
 
     /// Adds `extra_sigma` (1/s) to the base decay rate of the modes in
@@ -285,6 +303,7 @@ impl ModalBank {
         let silent_input = input.iter().all(|&x| x == 0.0);
         let ramping = self.ramping;
         let inv_n = 1.0 / n as f32;
+        let mut total_energy = 0.0f32;
 
         for base in (0..self.re.len()).step_by(LANES) {
             if silent_input && self.cull(base) {
@@ -330,10 +349,14 @@ impl ModalBank {
                 }
             }
 
+            for l in 0..LANES {
+                total_energy += c.re[l] * c.re[l] + c.im[l] * c.im[l];
+            }
             self.re[base..base + LANES].copy_from_slice(&c.re);
             self.im[base..base + LANES].copy_from_slice(&c.im);
         }
         self.ramping = false;
+        self.idle = total_energy < IDLE_ENERGY;
     }
 
     /// Sum of |s_k|^2 over the bank — a cheap proxy for stored energy.
@@ -347,18 +370,34 @@ impl ModalBank {
 
     /// True when the bank is too quiet to matter and can be skipped entirely.
     pub fn is_idle(&self) -> bool {
-        self.energy() < IDLE_ENERGY
+        self.idle
     }
 
     /// Zeroes a chunk whose every mode has decayed past audibility. Returns
     /// true when the chunk was dropped and needs no further processing.
     fn cull(&mut self, base: usize) -> bool {
         let mut peak = 0.0f32;
+        let mut any_nonzero = false;
+        let mut any_nonfinite = false;
         for k in base..base + LANES {
-            peak = peak.max(self.re[k] * self.re[k] + self.im[k] * self.im[k]);
+            let r = self.re[k];
+            let i = self.im[k];
+            if r != 0.0 || i != 0.0 {
+                any_nonzero = true;
+            }
+            if !r.is_finite() || !i.is_finite() {
+                any_nonfinite = true;
+            }
+            let e = r * r + i * i;
+            if e > peak {
+                peak = e;
+            }
         }
-        if peak >= CULL_AMPLITUDE * CULL_AMPLITUDE {
+        if !any_nonfinite && peak >= CULL_AMPLITUDE * CULL_AMPLITUDE {
             return false;
+        }
+        if !any_nonzero && !self.ramping {
+            return true;
         }
         for k in base..base + LANES {
             self.re[k] = 0.0;
@@ -659,5 +698,46 @@ mod tests {
             let want = (-u).exp();
             assert!((decay_factor(u) / want - 1.0).abs() < 1e-6, "u = {u}");
         }
+    }
+
+    #[test]
+    fn idle_cache_matches_energy_across_mutation_ramp_and_cull() {
+        let mut bank = ModalBank::with_capacity(4);
+        bank.push_mode(220.0, 2.0, 1.0);
+        bank.push_mode(440.0, 5.0, 0.8);
+        assert_eq!(bank.is_idle(), bank.energy() < IDLE_ENERGY);
+
+        let mut x = [0.0f32; BLOCK];
+        x[0] = 1.0;
+        let mut y = [0.0f32; BLOCK];
+        bank.process_add(&x, &mut y);
+        assert_eq!(bank.is_idle(), bank.energy() < IDLE_ENERGY);
+        assert!(!bank.is_idle());
+
+        // Ramp damping up strongly and decay through cull to silence.
+        bank.set_damping_scale(0..2, 180.0);
+        for _ in 0..80 {
+            y.fill(0.0);
+            bank.process_add(&[0.0; BLOCK], &mut y);
+            assert_eq!(bank.is_idle(), bank.energy() < IDLE_ENERGY);
+        }
+        assert!(bank.is_idle());
+        assert_eq!(bank.energy(), 0.0);
+
+        // Subnormal state whose square underflows to 0.0 must still be cleared by cull.
+        bank.re[0] = f32::MIN_POSITIVE * 0.5;
+        bank.im[0] = 0.0;
+        y.fill(0.0);
+        bank.process_add(&[0.0; BLOCK], &mut y);
+        assert_eq!(bank.re[0], 0.0);
+        assert_eq!(bank.im[0], 0.0);
+        assert!(bank.is_idle());
+        assert_eq!(bank.is_idle(), bank.energy() < IDLE_ENERGY);
+
+        // `snap_damping` clears pending ramp and preserves settled target.
+        bank.set_damping_scale(0..2, 25.0);
+        assert!(bank.ramping);
+        bank.snap_damping();
+        assert!(!bank.ramping);
     }
 }

@@ -504,3 +504,105 @@ fn reset_discards_pending_queued_events() {
         }
     }
 }
+
+/// Out-of-range hammer speeds (overflow or subnormal) must be rejected by
+/// `pe_load_preset_toml`, leaving the previously loaded instrument playable
+/// and finite.
+#[test]
+fn invalid_extreme_hammer_speed_is_refused_and_prior_instrument_stays_playable() {
+    unsafe {
+        let engine = pe_create(48_000.0, 256);
+        assert!(!engine.is_null());
+        let valid = piano_emulator::preset::Preset::default().to_toml();
+        for bad_max in ["3e38", "100.0"] {
+            let mut bad = valid.clone();
+            let pos = bad.find("speeds = [").expect("speeds array present");
+            let end = bad[pos..].find(']').expect("closing bracket") + pos;
+            bad.replace_range(pos..=end, &format!("speeds = [0.2, 0.6, 1.0, 2.0, {bad_max}]"));
+            let rc = pe_load_preset_toml(engine, bad.as_ptr().cast(), bad.len());
+            assert_ne!(
+                rc,
+                pe_status::PE_OK,
+                "expected load failure for max speed {bad_max}"
+            );
+        }
+        // Subnormal positive min speed is also refused.
+        let mut subnormal = valid.clone();
+        let pos = subnormal.find("speeds = [").expect("speeds array present");
+        let end = subnormal[pos..].find(']').expect("closing bracket") + pos;
+        subnormal.replace_range(pos..=end, "speeds = [1e-42, 0.6, 1.0, 2.0, 4.0]");
+        assert_ne!(
+            pe_load_preset_toml(engine, subnormal.as_ptr().cast(), subnormal.len()),
+            pe_status::PE_OK,
+            "expected load failure for subnormal hammer speed"
+        );
+
+        // The original instrument must still produce finite, audible sound.
+        pe_event(engine, note_on(36, 127));
+        let (l, r) = render(engine, 1024);
+        assert!(l.iter().chain(&r).all(|v| v.is_finite()));
+        assert!(l.iter().chain(&r).any(|v| v.abs() > 0.01));
+        pe_destroy(engine);
+    }
+}
+
+/// `pe_reset` during an active damper-lift block must leave the exact same
+/// settled pole state as resetting an idle engine, and a synchronous `AllOff`
+/// after a partial block must immediately silence the spill remainder.
+#[test]
+fn reset_during_damper_lift_matches_idle_reset_and_synchronous_all_off_clears_spill() {
+    unsafe {
+        let a = pe_create(48_000.0, 512);
+        let b = pe_create(48_000.0, 512);
+        assert!(!a.is_null() && !b.is_null());
+
+        // `b` is mid-damper-lift on C2 when reset; `a` is idle.
+        pe_event(b, note_on(36, 127));
+        render(a, 128);
+        render(b, 128);
+        pe_reset(a);
+        pe_reset(b);
+
+        // Both must be bit-exact silent after reset and produce bit-identical
+        // audio on the next strike.
+        let (sa_l, sa_r) = render(a, 512);
+        let (sb_l, sb_r) = render(b, 512);
+        assert!(sa_l.iter().chain(&sa_r).all(|&v| v == 0.0));
+        assert!(sb_l.iter().chain(&sb_r).all(|&v| v == 0.0));
+
+        pe_event(a, note_on(36, 90));
+        pe_event(b, note_on(36, 90));
+        let (la, ra) = render(a, 512);
+        let (lb, rb) = render(b, 512);
+        assert_eq!(la, lb, "reset during damper lift differed on left channel");
+        assert_eq!(ra, rb, "reset during damper lift differed on right channel");
+
+        // Synchronous `AllOff` after a partial block must immediately discard
+        // both the engine's spill remainder and any resampler filter/output
+        // history across native and resampled host rates.
+        for &rate in &[44_100.0, 48_000.0, 96_000.0] {
+            let h = pe_create(rate, 512);
+            assert!(!h.is_null());
+            pe_event(h, note_on(60, 127));
+            render(h, 4097);
+            pe_event(
+                h,
+                pe_event_t {
+                    kind: pe_event_kind::PE_EVENT_ALL_OFF as u32,
+                    key: 0,
+                    vel: 0,
+                    value: 0.0,
+                },
+            );
+            let (after_l, after_r) = render(h, 4096);
+            assert!(
+                after_l.iter().chain(&after_r).all(|&v| v == 0.0),
+                "{rate} Hz: synchronous AllOff leaked buffered audio"
+            );
+            pe_destroy(h);
+        }
+
+        pe_destroy(a);
+        pe_destroy(b);
+    }
+}

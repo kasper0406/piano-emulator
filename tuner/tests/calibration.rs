@@ -860,9 +860,10 @@ fn the_felt_and_the_velocity_map_come_back_from_a_velocity_ladder() {
         .zip(fit.velocities.iter().copied())
         .collect();
     let map = fit_velocity_map(&pairs).expect("a velocity map");
+    let hp = preset.hammer_params(60);
     println!(
         "velocity map: {:.3}..{:.3} m/s vs {:.3}..{:.3}",
-        map.velocity_min, map.velocity_max, preset.hammer.velocity_min, preset.hammer.velocity_max
+        map.velocity_min, map.velocity_max, hp.velocity_min(), hp.velocity_max()
     );
     assert!(map.velocity_min < map.velocity_max);
     assert!(

@@ -49,12 +49,13 @@ fn a_single_note_sounds_at_a_sane_level_and_decays() {
     ];
     let (l, _r) = render_to_buffer(&preset(), &events, 3.0);
 
-    // One channel of a centre-panned note, so ~3 dB below the mono peak the
+    // One channel of a centre-panned note through the L1-normalised passive
+    // dispersion + early-reflection stage, ~5-6 dB below the mono peak the
     // gain staging in `types::OUTPUT_GAIN` is calibrated against.
     let attack = peak(window(&l, 0.0, 0.5));
     assert!(
-        (0.025..=1.0).contains(&attack),
-        "mezzo-forte C4 peaked at {attack}, expected roughly -32..0 dBFS"
+        (0.018..=1.0).contains(&attack),
+        "mezzo-forte C4 peaked at {attack}, expected roughly -35..0 dBFS"
     );
     // Damper down at 1 s: 0.5 s later the note must be more than 40 dB gone.
     let damped = rms(window(&l, 1.5, 1.6));
@@ -209,6 +210,7 @@ fn spreading_the_polarizations_makes_a_held_notes_balance_drift() {
     // between the channels and drifts a little by itself — is furthest down.
     let drift = |key: u8, spread: f32| -> f32 {
         let mut preset = Preset::default();
+        preset.voicing.mics = None;
         preset.voicing.polarization_pan_spread = spread;
         preset
             .validate()

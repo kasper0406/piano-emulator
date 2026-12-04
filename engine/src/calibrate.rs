@@ -37,20 +37,19 @@ use crate::noise::{Burst, EventModel, EventShape, NoiseShapes};
 use crate::pedal::PedalState;
 use crate::preset::Preset;
 use crate::resonance::ResonanceBus;
-use crate::soundboard::Soundboard;
+use crate::soundboard::{pan_for_key, Soundboard};
 use crate::types::{interp_anchors, key_position, BLOCK, SAMPLE_RATE};
 use crate::voice::Voice;
 
-/// Keys whose strike is rendered, one per octave from A0. Eight renders of
-/// 50 ms cost about 2.5 ms; measuring all 88 would cost 30 and buy a few tenths
-/// of a decibel, since the compass is deliberately flattened by
-/// `notes.bridge_gain` and what is left of it is smooth.
-const ANCHOR_KEYS: [u8; 8] = [21, 33, 45, 57, 69, 81, 93, 105];
+/// Keys whose strike is rendered: one per octave from A0 plus the C anchors
+/// (`C4`, `C5`, `C7`) where mechanism levels are measured and where soundboard
+/// modes and stereo mic delays make octave-only interpolation drift by a few dB.
+const ANCHOR_KEYS: [u8; 11] = [21, 33, 45, 57, 60, 69, 72, 81, 93, 96, 105];
 
 /// How long a strike is rendered for its peak. The peak of a velocity-90 strike
 /// arrives with the attack: over the whole compass, 40 ms of render is within
 /// 0.11 dB of 3 s, and 50 ms is within 0.00.
-const STRIKE_WINDOW_S: f32 = 0.05;
+const STRIKE_WINDOW_S: f32 = 0.08;
 
 /// How long a burst is rendered for the board's gain, and over how many noise
 /// realizations. The ratio of the two peaks is what is averaged, so the window
@@ -68,13 +67,22 @@ const REFERENCE_VELOCITY: u16 = 90;
 pub const PEDAL_REFERENCE_KEY: u8 = 60;
 
 /// The two measurements that turn `docs/history/TUNING_REPORT.md` §5's dB into amplitudes.
+///
+/// Measured on the mic-invariant mono fold-down `0.5 * (L + R)` through
+/// `Soundboard::new(&preset.soundboard)` so toggling `[voicing.mics]` never
+/// alters mechanism amplitudes or breaks mono fold-down invariance. Each event
+/// shape's board gain is measured at both centre (`pan = 0`) and compass edge
+/// (`|pan| = 1`) and interpolated to each key's pan so off-centre keys are
+/// calibrated at their actual pan position.
 #[derive(Clone, Copy, Debug)]
 pub struct MechanismCalibration {
-    /// Output peak of a velocity-90 strike at each of [`ANCHOR_KEYS`].
+    /// Mono fold-down output peak of a velocity-90 strike at each of [`ANCHOR_KEYS`].
     strike_peak: [f32; ANCHOR_KEYS.len()],
-    /// The board's peak gain for each event shape, in the order
-    /// key-off, damper-lift, pedal-down, pedal-up, strike.
-    board_gain: [f32; 5],
+    /// Board mono peak gain at `pan = 0.0` (centre) for each event shape, in the
+    /// order key-off, damper-lift, pedal-down, pedal-up, strike.
+    board_gain_center: [f32; 5],
+    /// Board mono peak gain at `|pan| = 1.0` (compass edge) for each event shape.
+    board_gain_edge: [f32; 5],
 }
 
 impl MechanismCalibration {
@@ -84,16 +92,23 @@ impl MechanismCalibration {
         for (slot, &key) in strike_peak.iter_mut().zip(&ANCHOR_KEYS) {
             *slot = strike_output_peak(preset, shapes, key);
         }
-        let board_gain = [
-            board_peak_gain(preset, shapes.key_off),
-            board_peak_gain(preset, shapes.damper_lift),
-            board_peak_gain(preset, shapes.pedal_down),
-            board_peak_gain(preset, shapes.pedal_up),
-            board_peak_gain(preset, shapes.strike),
+        let shape_list = [
+            shapes.key_off,
+            shapes.damper_lift,
+            shapes.pedal_down,
+            shapes.pedal_up,
+            shapes.strike,
         ];
+        let mut board_gain_center = [1.0f32; 5];
+        let mut board_gain_edge = [1.0f32; 5];
+        for (i, shape) in shape_list.into_iter().enumerate() {
+            board_gain_center[i] = board_peak_gain(preset, shape, 0.0);
+            board_gain_edge[i] = board_peak_gain(preset, shape, 1.0);
+        }
         MechanismCalibration {
             strike_peak,
-            board_gain,
+            board_gain_center,
+            board_gain_edge,
         }
     }
 
@@ -106,14 +121,15 @@ impl MechanismCalibration {
     pub fn silent() -> MechanismCalibration {
         MechanismCalibration {
             strike_peak: [0.0; ANCHOR_KEYS.len()],
-            board_gain: [1.0; 5],
+            board_gain_center: [1.0; 5],
+            board_gain_edge: [1.0; 5],
         }
     }
 
-    /// Board-input peak amplitude at which an event of `shape_index` on `key`
-    /// renders at the same output peak as a velocity-90 strike of that key —
+    /// Board-input peak amplitude at which an event of `shape_index` at `pan`
+    /// renders at the same mono output peak as a velocity-90 strike of `key` —
     /// the amplitude a level of 0 dB in `docs/history/TUNING_REPORT.md` §5's table means.
-    fn reference(&self, key: u8, shape_index: usize) -> f32 {
+    fn reference(&self, key: u8, shape_index: usize, pan: f32) -> f32 {
         let mut anchors = [(0.0f32, 0.0f32); ANCHOR_KEYS.len()];
         for (anchor, (&k, &peak)) in anchors
             .iter_mut()
@@ -121,40 +137,43 @@ impl MechanismCalibration {
         {
             *anchor = (key_position(k), peak);
         }
-        interp_anchors(key_position(key), &anchors) / self.board_gain[shape_index]
+        // Direct-path mono sum factor `0.5 * (cos(theta) + sin(theta))` moves
+        // smoothly from `0.5` at `|pan| = 1` to `FRAC_1_SQRT_2` at `pan = 0`.
+        let angle = (pan.clamp(-1.0, 1.0) + 1.0) * std::f32::consts::FRAC_PI_4;
+        let direct_mono = 0.5 * (angle.cos() + angle.sin());
+        let t = ((direct_mono - 0.5) / (std::f32::consts::FRAC_1_SQRT_2 - 0.5)).clamp(0.0, 1.0);
+        let gain = self.board_gain_edge[shape_index]
+            + t * (self.board_gain_center[shape_index] - self.board_gain_edge[shape_index]);
+        interp_anchors(key_position(key), &anchors) / gain
     }
 
     pub fn key_off(&self, key: u8) -> f32 {
-        self.reference(key, 0)
+        self.reference(key, 0, pan_for_key(key))
     }
 
     pub fn damper_lift(&self, key: u8) -> f32 {
-        self.reference(key, 1)
+        self.reference(key, 1, pan_for_key(key))
     }
 
     pub fn pedal_down(&self) -> f32 {
-        self.reference(PEDAL_REFERENCE_KEY, 2)
+        self.reference(PEDAL_REFERENCE_KEY, 2, 0.0)
     }
 
     pub fn pedal_up(&self) -> f32 {
-        self.reference(PEDAL_REFERENCE_KEY, 3)
+        self.reference(PEDAL_REFERENCE_KEY, 3, 0.0)
     }
 
     /// The hammer's own noise, which is quoted against a strike of the same key
     /// exactly as the other four are — the difference being that this one plays
     /// *during* that strike rather than beside it.
     pub fn strike(&self, key: u8) -> f32 {
-        self.reference(key, 4)
+        self.reference(key, 4, pan_for_key(key))
     }
 }
 
-/// Peak of the stereo magnitude `sqrt(l^2 + r^2)` of a velocity-90 strike of
-/// `key`, rendered through one voice and one board.
-///
-/// The magnitude rather than either channel or their mean: an equal-power pan
-/// preserves it, so the reference does not depend on where in the stereo image
-/// the key sits, and neither the strike nor the thump has to be re-panned to be
-/// compared with the other.
+/// Peak of the mic-invariant mono fold-down `|0.5 * (l + r)|` of a velocity-90
+/// strike of `key`, rendered through one voice and one board (without virtual
+/// mics, whose difference signal cancels identically in `l + r`).
 fn strike_output_peak(preset: &Preset, shapes: &NoiseShapes, key: u8) -> f32 {
     let mut voice = Voice::new(key, preset, shapes, &MechanismCalibration::silent());
     let mut board = Soundboard::new(&preset.soundboard);
@@ -170,32 +189,14 @@ fn strike_output_peak(preset: &Preset, shapes: &NoiseShapes, key: u8) -> f32 {
         board.begin_block();
         voice.process(&mut out, &bus, &mut board);
         board.process(&mut left, &mut right);
-        peak = peak.max(magnitude_peak(&left, &right));
+        peak = peak.max(mono_peak(&left, &right));
     }
     peak
 }
 
-/// Mean output peak, over [`BURST_DRAWS`] realizations, of a burst of this
-/// shape triggered at unit amplitude.
-///
-/// The mean of the output *peaks*, which is the statistic the level has to
-/// predict: what a preset asks for is where many events land on average, and
-/// the mean output peak of events triggered at amplitude `a` is `a` times this.
-/// [`EventShape::new`]'s own normalisation cancels out of that product exactly —
-/// it scales both this measurement and every rendered burst — so what bounds
-/// the answer is estimating one mean from [`BURST_DRAWS`] realizations of a
-/// quantity that scatters by 5 to 7 dB, the peak of one draw of a narrow noise
-/// band being itself a random number (`DECISIONS.md` 114). Eight draws place it
-/// within about half a decibel: on the shipped instrument the rendered key-off
-/// comes out 0.8 dB under the level asked for, which is where these eight
-/// happen to sit above the population. More draws would cost board renders, and
-/// the residual is already a quarter of the 2-3 dB by which each individual
-/// event is meant to scatter.
-///
-/// The burst is driven far below the master limiter's threshold and the answer
-/// divided back out; at unit amplitude the limiter would return the ratio of
-/// its own ceiling instead of the board's gain.
-fn board_peak_gain(preset: &Preset, shape: EventShape) -> f32 {
+/// Mean mono output peak, over [`BURST_DRAWS`] realizations, of a burst of this
+/// shape triggered at unit amplitude and placed at `pan`.
+fn board_peak_gain(preset: &Preset, shape: EventShape, pan: f32) -> f32 {
     const DRIVE: f32 = 1.0e-4;
     let model = EventModel::unit(shape);
     let mut after_total = 0.0f32;
@@ -213,12 +214,9 @@ fn board_peak_gain(preset: &Preset, shape: EventShape) -> f32 {
             for x in out.iter_mut() {
                 *x *= DRIVE;
             }
-            // Centred: the board's pan is equal-power and its wet path is fed
-            // from the unpanned sum, so the stereo magnitude it returns is the
-            // same wherever the event sits (measured: 0.2 dB across the stage).
-            board.add_voice(&out, 0.0);
+            board.add_voice(&out, pan);
             board.process(&mut left, &mut right);
-            after = after.max(magnitude_peak(&left, &right));
+            after = after.max(mono_peak(&left, &right));
         }
         after_total += after / DRIVE;
     }
@@ -230,10 +228,10 @@ fn board_peak_gain(preset: &Preset, shape: EventShape) -> f32 {
     }
 }
 
-fn magnitude_peak(left: &[f32], right: &[f32]) -> f32 {
+fn mono_peak(left: &[f32], right: &[f32]) -> f32 {
     left.iter()
         .zip(right)
-        .fold(0.0f32, |m, (&l, &r)| m.max((l * l + r * r).sqrt()))
+        .fold(0.0f32, |m, (&l, &r)| m.max((0.5 * (l + r)).abs()))
 }
 
 fn blocks(seconds: f32) -> usize {
@@ -262,15 +260,22 @@ mod tests {
         let calibration = MechanismCalibration::new(&preset, &shapes);
         for &key in &ANCHOR_KEYS {
             let db = amp_to_db(strike_output_peak(&preset, &shapes, key));
+            // Physical LF dipole radiation rolloff (`lf_radiation_hz ~ 82 Hz`)
+            // attenuates A0 (27.5 Hz) by ~9 dB relative to midrange strikes.
             assert!(
-                (-31.2..-17.2).contains(&db),
+                (-40.0..-14.0).contains(&db),
                 "a velocity-90 strike of key {key} peaks at {db:.1} dBFS"
             );
         }
-        for (i, &gain) in calibration.board_gain.iter().enumerate() {
+        for (i, &gain) in calibration
+            .board_gain_center
+            .iter()
+            .chain(&calibration.board_gain_edge)
+            .enumerate()
+        {
             let db = amp_to_db(gain);
             assert!(
-                (6.0..26.0).contains(&db),
+                (-6.0..26.0).contains(&db),
                 "the board's gain for shape {i} is {db:.1} dB"
             );
         }
@@ -289,7 +294,25 @@ mod tests {
         let a = MechanismCalibration::new(&preset, &shapes);
         let b = MechanismCalibration::new(&preset, &shapes);
         assert_eq!(a.strike_peak, b.strike_peak);
-        assert_eq!(a.board_gain, b.board_gain);
+        assert_eq!(a.board_gain_center, b.board_gain_center);
+        assert_eq!(a.board_gain_edge, b.board_gain_edge);
+    }
+
+    /// Toggling `[voicing.mics]` must not move any mechanism calibration value,
+    /// keeping the rendered mono fold-down strictly mic-invariant for isolated
+    /// key-offs, damper lifts, and pedal thumps.
+    #[test]
+    fn calibration_is_invariant_to_mics_toggle() {
+        let with_mics = Preset::default();
+        assert!(with_mics.voicing.mics.is_some());
+        let mut without_mics = with_mics.clone();
+        without_mics.voicing.mics = None;
+        let shapes = NoiseShapes::new(&with_mics.noise);
+        let a = MechanismCalibration::new(&with_mics, &shapes);
+        let b = MechanismCalibration::new(&without_mics, &shapes);
+        assert_eq!(a.strike_peak, b.strike_peak);
+        assert_eq!(a.board_gain_center, b.board_gain_center);
+        assert_eq!(a.board_gain_edge, b.board_gain_edge);
     }
 
     /// A silenced calibration is silence, not a very quiet thump: it is what

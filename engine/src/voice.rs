@@ -9,6 +9,7 @@
 use crate::calibrate::MechanismCalibration;
 use crate::duplex::DuplexBank;
 use crate::hammer::Hammer;
+use crate::longitudinal::LongitudinalBank;
 use crate::noise::{self, Burst, EventModel, NoiseShapes};
 use crate::pedal::PedalState;
 use crate::preset::Preset;
@@ -147,6 +148,10 @@ pub struct Voice {
     /// it is only ever cleared and written on a block where a struck key
     /// actually has segments.
     duplex_burst: [f32; BLOCK],
+    /// Passive one-way bass longitudinal modes (`<= A3`, `PHYSICS.md` §1).
+    /// Empty above A3 or when `voicing.longitudinal_gain == 0`.
+    longitudinal: LongitudinalBank,
+    longitudinal_out: [f32; BLOCK],
     hammer: Hammer,
     held: bool,
     damper_current: f32,
@@ -233,6 +238,8 @@ impl Voice {
             ),
             duplex_out: [0.0; BLOCK],
             duplex_burst: [0.0; BLOCK],
+            longitudinal: LongitudinalBank::new(key, preset.voicing.longitudinal_gain),
+            longitudinal_out: [0.0; BLOCK],
             hammer,
             held: false,
             damper_current: 0.0,
@@ -270,10 +277,10 @@ impl Voice {
             previous_out: [0.0; BLOCK],
             previous_silent: true,
         };
-        // Idle keys below G6 rest with their dampers down.
+        // Idle keys below G6 rest with their dampers down, already settled.
         voice.damper_current = if crate::pedal::has_damper(key) { 1.0 } else { 0.0 };
         voice.damper_target = voice.damper_current;
-        voice.string.set_damper(voice.damper_current);
+        voice.string.snap_damper(voice.damper_current);
         voice
     }
 
@@ -302,7 +309,7 @@ impl Voice {
     /// A voice makes no sound when nothing is ringing, no hammer pulse is in
     /// flight, and its undamped segments have gone quiet too.
     pub fn is_idle(&self) -> bool {
-        self.strings_idle() && self.duplex.is_idle()
+        self.strings_idle() && self.duplex.is_idle() && self.longitudinal.is_idle()
     }
 
     /// The strings' own half of [`Voice::is_idle`].
@@ -350,13 +357,14 @@ impl Voice {
         // without a `[voicing.strike_direction]` ignores it.
         self.string.set_strike(pedals.una_corda(), vel);
         self.hammer.strike_midi(vel);
+        self.longitudinal.notify_strike();
         // A re-strike into a burst that is still ringing keeps its filter state
         // and restarts the envelope — the same "louder continuation" a trill
         // gets from the action's own events, and the reason a repeated note
         // cannot click.
         self.strike_noise.trigger(
             &self.strike_noise_model,
-            velocity_from_midi(vel) / 127.0,
+            velocity_from_midi(vel).clamp(1.0, 127.0) / 127.0,
             noise::seed_of(self.key, frame ^ STRIKE_SEED_SALT),
         );
     }
@@ -447,7 +455,8 @@ impl Voice {
         // it was.
         let duplex_live = !self.duplex.is_empty()
             && (strings_live || bus.is_active() || !self.duplex.is_idle());
-        if !strings_live && !duplex_live {
+        let long_live = !self.longitudinal.is_empty() && !self.longitudinal.is_idle();
+        if !strings_live && !duplex_live && !long_live {
             // A key released long after its note died still thumps, and a
             // silently prepared key still lifts its damper audibly. Neither
             // wakes the strings: the noise reaches the board directly, so a
@@ -545,6 +554,15 @@ impl Voice {
             // Before the segments are added: what the felt limits against is
             // the speaking length's own swing, and the felt never touches them.
             self.track_felt_reference(out, felt);
+        }
+
+        if long_live {
+            // One-way transverse->longitudinal coupling (`PHYSICS.md` §1):
+            // driven by the transverse bridge force `out` and routed directly
+            // to the soundboard (never back into the strings or resonance bus).
+            self.longitudinal_out.fill(0.0);
+            self.longitudinal.process_add(out, &mut self.longitudinal_out);
+            board.add_voice(&self.longitudinal_out, self.pan);
         }
 
         if duplex_live {
@@ -796,6 +814,8 @@ impl Voice {
         self.duplex.reset();
         self.duplex_out.fill(0.0);
         self.duplex_burst.fill(0.0);
+        self.longitudinal.reset();
+        self.longitudinal_out.fill(0.0);
         self.noise.reset();
         self.strike_noise.reset();
         self.noise_out.fill(0.0);
@@ -808,7 +828,7 @@ impl Voice {
         self.damper_step = damper_step(DEFAULT_RELEASE_VELOCITY);
         self.damper_current = if crate::pedal::has_damper(self.key) { 1.0 } else { 0.0 };
         self.damper_target = self.damper_current;
-        self.string.set_damper(self.damper_current);
+        self.string.snap_damper(self.damper_current);
     }
 }
 

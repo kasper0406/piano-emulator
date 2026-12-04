@@ -570,7 +570,11 @@ pub unsafe extern "C" fn pe_event(engine: *mut pe_engine, event: pe_event_t) {
         let Some(event) = event.to_event() else {
             return;
         };
-        state.audio().engine.handle_event(event);
+        let audio = state.audio();
+        audio.engine.handle_event(event);
+        if matches!(event, Event::AllOff) {
+            audio.boundary.reset();
+        }
     });
 }
 
