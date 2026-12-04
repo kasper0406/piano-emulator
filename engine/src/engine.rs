@@ -165,6 +165,9 @@ impl Engine {
                 self.pedal_down.1.reset();
                 self.pedal_up.1.reset();
                 self.pedal_out.fill(0.0);
+                self.spill_l.fill(0.0);
+                self.spill_r.fill(0.0);
+                self.spill_pos = BLOCK;
                 for v in &mut self.voices {
                     v.reset();
                 }

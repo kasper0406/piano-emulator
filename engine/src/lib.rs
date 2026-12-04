@@ -42,6 +42,7 @@ pub mod calibrate;
 pub mod duplex;
 pub mod engine;
 pub mod hammer;
+pub mod longitudinal;
 pub mod midi;
 pub mod modal;
 pub mod noise;

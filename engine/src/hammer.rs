@@ -39,6 +39,13 @@ pub const MAX_PULSE_SAMPLES: usize = 960;
 /// Longest per-unison-string timing skew, 0.3 ms.
 pub const MAX_SKEW_SAMPLES: usize = 15;
 
+/// Physical hammer speed rails (m/s) supported by the contact integrator,
+/// including under una corda. Real pianos span ~0.15 m/s (ppp) to ~6-8 m/s (fff);
+/// these bounds leave ample room for character presets while preventing
+/// subnormal silent strikes or integrator overflow.
+pub const MIN_HAMMER_SPEED: f32 = 0.05;
+pub const MAX_HAMMER_SPEED: f32 = 25.0;
+
 /// Substeps per audio sample used when integrating the collision. The felt
 /// spring is the fastest thing in the instrument (~20 krad/s at a fortissimo
 /// C8) and needs several steps per cycle; it also sets the resolution of the
@@ -88,9 +95,69 @@ pub struct HammerParams {
     /// length. Below one because the termination is not perfectly rigid and,
     /// more importantly, string stiffness disperses the returning pulse.
     pub reflection_gain: f32,
-    /// Hammer speed at MIDI velocity 1 and at 127, m/s.
-    pub velocity_min: f32,
-    pub velocity_max: f32,
+    /// Precomputed per-key monotone hammer velocity table, m/s, indexed by
+    /// integer MIDI velocity `1..=127` (`velocity_lut[0] = 0.0`). Built from
+    /// the preset's register-anchored monotone cubic curve in log-speed.
+    pub velocity_lut: [f32; 128],
+}
+
+/// Builds a strictly monotone 128-entry hammer-speed LUT (m/s) over MIDI
+/// velocities `1..=127` using Fritsch–Carlson monotone cubic Hermite
+/// interpolation (PCHIP) in `(velocity, ln(speed))`.
+///
+/// Precondition: `velocities.len() == speeds.len() >= 2`, `velocities` is
+/// strictly ascending with `velocities[0] == 1.0` and
+/// `*velocities.last() == 127.0`, and `speeds` is strictly ascending and
+/// positive.
+pub fn build_velocity_lut(velocities: &[f32], speeds: &[f32]) -> [f32; 128] {
+    let m = velocities.len();
+    assert!(m >= 2 && m == speeds.len());
+    let xs: Vec<f64> = velocities.iter().map(|&v| f64::from(v)).collect();
+    let ys: Vec<f64> = speeds.iter().map(|&s| f64::from(s).ln()).collect();
+
+    let mut h = vec![0.0f64; m - 1];
+    let mut delta = vec![0.0f64; m - 1];
+    for i in 0..m - 1 {
+        h[i] = xs[i + 1] - xs[i];
+        delta[i] = (ys[i + 1] - ys[i]) / h[i];
+    }
+
+    let mut d = vec![0.0f64; m];
+    if m == 2 {
+        d[0] = delta[0];
+        d[1] = delta[0];
+    } else {
+        for i in 1..m - 1 {
+            let w1 = 2.0 * h[i] + h[i - 1];
+            let w2 = h[i] + 2.0 * h[i - 1];
+            d[i] = (w1 + w2) / (w1 / delta[i - 1] + w2 / delta[i]);
+        }
+        let d0 = ((2.0 * h[0] + h[1]) * delta[0] - h[0] * delta[1]) / (h[0] + h[1]);
+        d[0] = d0.clamp(0.05 * delta[0], 3.0 * delta[0]);
+        let dm = ((2.0 * h[m - 2] + h[m - 3]) * delta[m - 2] - h[m - 2] * delta[m - 3])
+            / (h[m - 2] + h[m - 3]);
+        d[m - 1] = dm.clamp(0.05 * delta[m - 2], 3.0 * delta[m - 2]);
+    }
+
+    let mut lut = [0.0f32; 128];
+    let mut seg = 0usize;
+    for vel in 1..=127usize {
+        let x = vel as f64;
+        while seg + 1 < m - 1 && x > xs[seg + 1] {
+            seg += 1;
+        }
+        let t = ((x - xs[seg]) / h[seg]).clamp(0.0, 1.0);
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+        let h10 = t3 - 2.0 * t2 + t;
+        let h01 = -2.0 * t3 + 3.0 * t2;
+        let h11 = t3 - t2;
+        let log_s = h00 * ys[seg] + h10 * h[seg] * d[seg] + h01 * ys[seg + 1]
+            + h11 * h[seg] * d[seg + 1];
+        lut[vel] = log_s.exp() as f32;
+    }
+    lut
 }
 
 impl HammerParams {
@@ -100,11 +167,23 @@ impl HammerParams {
         steps.clamp(1, MAX_PULSE_SAMPLES * OVERSAMPLE)
     }
 
-    /// MIDI velocity 1..127 to hammer velocity in m/s. Exponential, so each
-    /// MIDI step is a constant ratio — the mapping the ear reads as even.
+    pub fn velocity_min(&self) -> f32 {
+        self.velocity_lut[1]
+    }
+
+    pub fn velocity_max(&self) -> f32 {
+        self.velocity_lut[127]
+    }
+
+    /// MIDI velocity `1..=127` (including fine 16-bit MIDI 2.0 steps) to
+    /// hammer velocity in m/s via the precomputed per-key monotone cubic LUT.
     pub fn hammer_velocity(&self, vel: u16) -> f32 {
         let v = velocity_from_midi(vel).clamp(1.0, 127.0);
-        self.velocity_min * (self.velocity_max / self.velocity_min).powf((v - 1.0) / 126.0)
+        let lo = (v.floor() as usize).clamp(1, 126);
+        let frac = v - lo as f32;
+        let a = self.velocity_lut[lo];
+        let b = self.velocity_lut[lo + 1];
+        a + frac * (b - a)
     }
 }
 
@@ -144,8 +223,13 @@ impl Hammer {
     }
 
     /// Integrates a strike at MIDI velocity `vel` through this hammer's own
-    /// velocity mapping.
+    /// velocity mapping. Velocity 0 is a silent press (matching engine dispatch)
+    /// and clears any active pulse without exciting the string.
     pub fn strike_midi(&mut self, vel: u16) {
+        if vel == 0 {
+            self.reset();
+            return;
+        }
         self.strike(self.params.hammer_velocity(vel));
     }
 
@@ -154,7 +238,7 @@ impl Hammer {
     pub fn strike(&mut self, velocity: f32) {
         self.len = 0;
         self.cursor = 0;
-        if velocity <= 0.0 {
+        if !velocity.is_finite() || velocity <= 0.0 {
             return;
         }
         let k = if self.una_corda {
@@ -173,6 +257,9 @@ impl Hammer {
         let c_max = ((p + 1.0) * m * velocity * velocity / (2.0 * k)).powf(1.0 / (p + 1.0));
         let felt_stiffness_max = p * k * c_max.powf(p - 1.0);
         let loop_gain = felt_stiffness_max * self.params.reflection_seconds / two_z;
+        if !c_max.is_finite() || !felt_stiffness_max.is_finite() || !loop_gain.is_finite() {
+            return;
+        }
         // Fraction of the reflection the delay line may carry; the rest goes to
         // the spring it is equivalent to once several round trips have passed.
         let carried = (MAX_REFLECTION_GAIN_MARGIN / loop_gain).min(1.0);
@@ -225,10 +312,21 @@ impl Hammer {
                 v -= f / m * dt;
                 x += v * dt;
                 y += contact_velocity * dt;
+                if !f.is_finite() || !x.is_finite() || !y.is_finite() || !v.is_finite() {
+                    self.len = 0;
+                    self.cursor = 0;
+                    return;
+                }
                 separated |= touched && x - y <= 0.0;
             }
             // The banks are driven per string, so the force is shared out.
-            self.pulse[n] = acc / (OVERSAMPLE as f32 * self.params.strings);
+            let sample = acc / (OVERSAMPLE as f32 * self.params.strings);
+            if !sample.is_finite() {
+                self.len = 0;
+                self.cursor = 0;
+                return;
+            }
+            self.pulse[n] = sample;
             self.len = n + 1;
             if separated {
                 break;
@@ -326,13 +424,23 @@ mod tests {
     #[test]
     fn velocity_mapping_is_monotonic_and_bounded() {
         let params = Preset::default().hammer_params(60);
-        assert!((params.hammer_velocity(1) - params.velocity_min).abs() < 1e-6);
-        assert!((params.hammer_velocity(127) - params.velocity_max).abs() < 1e-4);
+        assert!((params.hammer_velocity(1) - params.velocity_min()).abs() < 1e-6);
+        assert!((params.hammer_velocity(127) - params.velocity_max()).abs() < 1e-4);
         let mut prev = 0.0;
         for vel in 1..=127u16 {
             let v = params.hammer_velocity(vel);
-            assert!(v > prev);
+            assert!(v > prev, "non-monotone at vel {vel}: {v} <= {prev}");
             prev = v;
+        }
+        // PCHIP in log-speed on a 2-knot curve reproduces exact exponential.
+        let exp_lut = build_velocity_lut(&[1.0, 127.0], &[0.2, 6.0]);
+        for vel in 1..=127usize {
+            let want = 0.2f32 * (6.0f32 / 0.2f32).powf((vel as f32 - 1.0) / 126.0);
+            assert!(
+                (exp_lut[vel] / want - 1.0).abs() < 1e-5,
+                "vel {vel}: got {}, want {want}",
+                exp_lut[vel]
+            );
         }
     }
 
@@ -439,6 +547,55 @@ mod tests {
             assert!(h.is_active());
         }
         assert_eq!(h.pulse.as_ptr(), pulse_ptr);
+    }
+
+    #[test]
+    fn fortissimo_encodings_and_zero_silent_press_and_nonfinite_guard() {
+        let mut h = hammer_for(60);
+        // Velocity 0 is a silent press, matching engine dispatch.
+        h.strike_midi(90);
+        assert!(h.is_active());
+        h.strike_midi(0);
+        assert!(!h.is_active());
+        assert!(h.pulse().is_empty());
+
+        // All fortissimo encodings (MIDI 1 127, MIDI 2 65024/65535, legacy 255)
+        // must map to the exact same hammer speed and pulse, una corda up/down.
+        for una in [false, true] {
+            h.set_una_corda(una);
+            h.strike_midi(127);
+            let expected = h.pulse().to_vec();
+            for vel in [255u16, 65_024, 65_535] {
+                assert_eq!(h.params().hammer_velocity(vel), h.params().hammer_velocity(127));
+                h.strike_midi(vel);
+                assert_eq!(h.pulse(), expected.as_slice(), "una={una} vel={vel}");
+            }
+        }
+
+        // Non-finite or absurd direct velocity never publishes non-finite samples.
+        for bad in [f32::NAN, f32::INFINITY, -1.0, 3.0e38] {
+            h.strike(bad);
+            assert!(
+                h.pulse().iter().all(|v| v.is_finite()),
+                "bad velocity {bad} published non-finite pulse"
+            );
+        }
+
+        // Fractional knots, register interpolation/clamping, and fine MIDI 2.0 lane.
+        let lut = build_velocity_lut(&[1.0, 32.5, 96.5, 127.0], &[0.2, 0.8, 2.5, 5.0]);
+        assert!((lut[1] - 0.2).abs() < 1e-5);
+        assert!((lut[127] - 5.0).abs() < 1e-5);
+        for v in 2..=127 {
+            assert!(lut[v] >= lut[v - 1], "LUT decreased at {v}");
+        }
+        let p = Preset::default();
+        let params_lo = p.hammer_params(LOWEST_KEY);
+        let params_hi = p.hammer_params(HIGHEST_KEY);
+        let fine_a = params_lo.hammer_velocity(64 * 512);
+        let fine_b = params_lo.hammer_velocity(64 * 512 + 256);
+        let fine_c = params_lo.hammer_velocity(65 * 512);
+        assert!(fine_b > fine_a && fine_b < fine_c);
+        assert!(params_hi.hammer_velocity(127) > params_hi.hammer_velocity(1));
     }
 }
 

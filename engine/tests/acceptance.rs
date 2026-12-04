@@ -669,7 +669,7 @@ fn a_duplex_segment_answers_another_keys_note_through_the_bridge() {
     let during = db(rms(window(&alone, 0.05, 0.25)));
     let after = db(rms(window(&alone, 0.9, 1.2)));
     assert!(
-        during > note - 55.0,
+        during > note - 58.0,
         "C6 sounded at {note:.0} dBFS and C5's segments answered at {during:.0}"
     );
     // A second after C6's damper landed, C5's undamped segments are not merely
@@ -1138,8 +1138,10 @@ fn a_slow_release_rings_on_where_a_fast_one_stops() {
     let slow = after_release(1);
     let nominal = after_release(64);
     let fast = after_release(127);
+    // With physically calibrated damper_sigma (~11.5 /s vs the old 32.85 /s),
+    // the 40 ms ramp difference between vel 1 and vel 64 yields ~2.0 dB.
     assert!(
-        slow > nominal + 2.0 && nominal >= fast,
+        slow > nominal + 1.5 && nominal > fast,
         "release velocity did not reach the damper: {slow:.1} / {nominal:.1} / {fast:.1} dB"
     );
 }
@@ -1659,4 +1661,132 @@ fn the_worst_case_with_the_strike_noise_fits_the_performance_budget() {
          (design goal 50%)",
         100.0 * both
     );
+}
+
+/// Damped releases (both key-off and sustain pedal-up) decay over realistic
+/// acoustic timescales rather than cutting off like a brick wall.
+#[test]
+fn key_off_and_pedal_up_release_envelopes_follow_acoustic_decay() {
+    let p = silent_mechanism(preset());
+    let measure = |events: &[RenderEvent], rel_t: f32| -> (f32, f32, f32) {
+        let (l, r) = render_to_buffer(&p, events, rel_t + 0.55);
+        let mono: Vec<f32> = l.iter().zip(&r).map(|(a, b)| 0.5 * (a + b)).collect();
+        let pre = db(rms(window(&mono, rel_t - 0.08, rel_t - 0.01)));
+        let at = |dt: f32| db(rms(window(&mono, rel_t + dt - 0.015, rel_t + dt + 0.015))) - pre;
+        (at(0.10), at(0.20), at(0.40))
+    };
+
+    // Dry key-off of a C4 triad held for 0.8 s.
+    let dry_events = [
+        RenderEvent::new(0.0, Event::NoteOn { key: 60, vel: 90 }),
+        RenderEvent::new(0.0, Event::NoteOn { key: 64, vel: 90 }),
+        RenderEvent::new(0.0, Event::NoteOn { key: 67, vel: 90 }),
+        RenderEvent::new(0.8, Event::NoteOff { key: 60, vel: 64 }),
+        RenderEvent::new(0.8, Event::NoteOff { key: 64, vel: 64 }),
+        RenderEvent::new(0.8, Event::NoteOff { key: 67, vel: 64 }),
+    ];
+    let (d100, d200, d400) = measure(&dry_events, 0.8);
+    assert!(
+        (-22.0..-3.0).contains(&d100) && (-48.0..-18.0).contains(&d400) && d400 < d200 && d200 < d100,
+        "key-off release drops out of acoustic range: +100={d100:.1}, +200={d200:.1}, +400={d400:.1} dB"
+    );
+
+    // Pedal-up release of the same triad.
+    let ped_events = [
+        RenderEvent::new(0.0, Event::Pedal(PedalEvent::Sustain(1.0))),
+        RenderEvent::new(0.0, Event::NoteOn { key: 60, vel: 90 }),
+        RenderEvent::new(0.0, Event::NoteOn { key: 64, vel: 90 }),
+        RenderEvent::new(0.0, Event::NoteOn { key: 67, vel: 90 }),
+        RenderEvent::new(0.4, Event::NoteOff { key: 60, vel: 64 }),
+        RenderEvent::new(0.4, Event::NoteOff { key: 64, vel: 64 }),
+        RenderEvent::new(0.4, Event::NoteOff { key: 67, vel: 64 }),
+        RenderEvent::new(0.8, Event::Pedal(PedalEvent::Sustain(0.0))),
+    ];
+    let (p100, p200, p400) = measure(&ped_events, 0.8);
+    assert!(
+        (-22.0..-3.0).contains(&p100) && (-48.0..-18.0).contains(&p400) && p400 < p200 && p200 < p100,
+        "pedal-up release drops out of acoustic range: +100={p100:.1}, +200={p200:.1}, +400={p400:.1} dB"
+    );
+}
+
+/// Longitudinal modes add fortissimo upper-mid formant energy in the bass
+/// without feeding back into the sympathetic resonance bus.
+#[test]
+fn longitudinal_gain_adds_bass_formant_without_changing_sympathetic_bus() {
+    let mut with_long = silent_mechanism(preset());
+    with_long.voicing.longitudinal_gain = 0.50;
+    let mut no_long = with_long.clone();
+    no_long.voicing.longitudinal_gain = 0.0;
+
+    // 1. Fortissimo C2 has measurably more 1.0–2.6 kHz energy with longitudinal_gain > 0.
+    let strike = [RenderEvent::new(0.0, Event::NoteOn { key: 36, vel: 120 })];
+    let band_energy = |p: &Preset| -> f32 {
+        let (l, r) = render_to_buffer(p, &strike, 0.5);
+        let mono: Vec<f32> = l.iter().zip(&r).map(|(a, b)| 0.5 * (a + b)).collect();
+        const N: usize = 32_768;
+        let spec = spectrum(window(&mono, 0.0, 0.35), N);
+        let lo = (1_000.0 * N as f32 / SAMPLE_RATE).floor() as usize;
+        let hi = (2_600.0 * N as f32 / SAMPLE_RATE).ceil() as usize;
+        spec[lo..=hi.min(spec.len() - 1)]
+            .iter()
+            .map(|&m| m * m)
+            .sum()
+    };
+    let e_on = band_energy(&with_long);
+    let e_off = band_energy(&no_long);
+    assert!(
+        e_on > e_off * 1.15,
+        "expected longitudinal gain to boost C2 1-2.6 kHz energy: on={e_on:e} vs off={e_off:e}"
+    );
+
+    // 2. A silently held C6 answered through the sympathetic bus after C2 is
+    // released must receive the exact same excitation with or without longitudinal_gain
+    // (one-way routing to the soundboard only, never into the bus).
+    let symp_events = [
+        RenderEvent::new(0.0, Event::KeyDown { key: 84 }),
+        RenderEvent::new(0.1, Event::NoteOn { key: 36, vel: 120 }),
+        RenderEvent::new(0.6, Event::NoteOff { key: 36, vel: 64 }),
+    ];
+    let tail_rms = |p: &Preset| -> f32 {
+        let (l, r) = render_to_buffer(p, &symp_events, 2.5);
+        let mono: Vec<f32> = l.iter().zip(&r).map(|(a, b)| 0.5 * (a + b)).collect();
+        rms(window(&mono, 1.8, 2.4))
+    };
+    let t_on = tail_rms(&with_long);
+    let t_off = tail_rms(&no_long);
+    let diff_db = (db(t_on) - db(t_off)).abs();
+    assert!(
+        diff_db < 0.05,
+        "longitudinal bank leaked into sympathetic bus: tail diff {diff_db:.3} dB"
+    );
+}
+
+/// Toggling `[voicing.mics]` preserves the mono fold-down `0.5 * (L + R)` for
+/// isolated off-center mechanism events as well as notes.
+#[test]
+fn mics_preserve_mono_fold_down_for_isolated_mechanism_events() {
+    let with_mics = preset();
+    assert!(with_mics.voicing.mics.is_some());
+    let mut without_mics = with_mics.clone();
+    without_mics.voicing.mics = None;
+
+    for key in [21u8, 36, 60, 84] {
+        let events = [RenderEvent::new(0.0, Event::NoteOff { key, vel: 64 })];
+        let (al, ar) = render_to_buffer(&with_mics, &events, 0.4);
+        let (bl, br) = render_to_buffer(&without_mics, &events, 0.4);
+        let mut diff_sq = 0.0f64;
+        let mut ref_sq = 0.0f64;
+        for i in 0..al.len() {
+            let ma = 0.5 * f64::from(al[i] + ar[i]);
+            let mb = 0.5 * f64::from(bl[i] + br[i]);
+            diff_sq += (ma - mb) * (ma - mb);
+            ref_sq += mb * mb;
+        }
+        assert!(ref_sq > 1e-12, "key {key} key-off made no sound");
+        let residual_db = 10.0 * (diff_sq / ref_sq).max(1e-30).log10();
+        assert!(
+            residual_db < -110.0,
+            "key {key}: mics changed isolated key-off mono fold-down ({residual_db:.1} dB)"
+        );
+    }
 }

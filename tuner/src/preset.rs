@@ -170,6 +170,15 @@ pub const MAX_NOISE_DECAY_S: f32 = 10.0;
 /// The spread multiplies the *top* of the partial series, so it spends the band
 /// between the partial cap and Nyquist; a whole semitone is also not one note.
 pub const MAX_DETUNE_CENTS: f32 = 100.0;
+
+/// Mirrors `engine::preset::{MAX_DAMPER_SIGMA, MAX_DAMPER_WEIGHT, MIN_DAMPER_HZ, MAX_DAMPER_HZ}`
+/// and `engine::hammer::{MIN_HAMMER_SPEED, MAX_HAMMER_SPEED}`.
+pub const MAX_DAMPER_SIGMA: f32 = 500.0;
+pub const MAX_DAMPER_WEIGHT: f32 = 100.0;
+pub const MIN_DAMPER_HZ: f32 = 1.0;
+pub const MAX_DAMPER_HZ: f32 = 48_000.0;
+pub const MIN_HAMMER_SPEED: f32 = 0.05;
+pub const MAX_HAMMER_SPEED: f32 = 25.0;
 /// Slowest decay rate a mode may be given, 1/s (`engine::string::MIN_MODE_SIGMA`)
 /// and therefore the floor on `notes.sigma0`.
 ///
@@ -295,6 +304,12 @@ pub struct Voicing {
     /// orthogonal output taps, bit for bit; see `engine::soundboard::Mics`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mics: Option<MicVoicing>,
+    #[serde(
+        default,
+        skip_serializing_if = "is_zero",
+        serialize_with = "short::scalar"
+    )]
+    pub longitudinal_gain: f32,
 }
 
 /// Two virtual capsules above the string band. See `engine::preset::MicVoicing`
@@ -536,21 +551,57 @@ pub struct DamperAnchor {
     pub weight: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VelocityCurve {
+    #[serde(serialize_with = "short::list")]
+    pub velocities: Vec<f32>,
+    pub registers: Vec<RegisterVelocityCurve>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterVelocityCurve {
+    pub key: u8,
+    #[serde(serialize_with = "short::list")]
+    pub speeds: Vec<f32>,
+}
+
+impl VelocityCurve {
+    pub fn uniform(v_min: f32, v_max: f32) -> Self {
+        VelocityCurve {
+            velocities: vec![1.0, 127.0],
+            registers: vec![RegisterVelocityCurve {
+                key: 60,
+                speeds: vec![v_min, v_max],
+            }],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HammerVoicing {
-    /// Hammer speed at MIDI velocity 1 and 127, m/s. Estimated jointly with
-    /// the felt, from the excitation spectra of a note's velocity layers.
-    #[serde(serialize_with = "short::scalar")]
-    pub velocity_min: f32,
-    #[serde(serialize_with = "short::scalar")]
-    pub velocity_max: f32,
+    pub velocity_curve: VelocityCurve,
     #[serde(serialize_with = "short::scalar")]
     pub felt_hysteresis: f32,
     #[serde(serialize_with = "short::scalar")]
     pub una_corda_stiffness: f32,
     #[serde(serialize_with = "short::scalar")]
     pub reflection_gain: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EarlyReflectionsVoicing {
+    #[serde(serialize_with = "short::scalar")]
+    pub dispersion: f32,
+    #[serde(serialize_with = "short::scalar")]
+    pub mix: f32,
+    #[serde(serialize_with = "short::scalar")]
+    pub hf_hz: f32,
+    #[serde(serialize_with = "short::scalar")]
+    pub lid_scale: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -563,6 +614,8 @@ pub struct SoundboardVoicing {
     #[serde(serialize_with = "short::scalar")]
     pub board_level: f32,
     #[serde(serialize_with = "short::scalar")]
+    pub lf_radiation_hz: f32,
+    #[serde(serialize_with = "short::scalar")]
     pub shelf_hz: f32,
     #[serde(serialize_with = "short::scalar")]
     pub shelf_gain_db: f32,
@@ -572,6 +625,7 @@ pub struct SoundboardVoicing {
     pub fdn_t60_hf: f32,
     #[serde(serialize_with = "short::scalar")]
     pub fdn_hf_hz: f32,
+    pub early_reflections: EarlyReflectionsVoicing,
     pub body_modes: Vec<BodyMode>,
     /// The strings' radiated response between their partials; absent is the
     /// uncoloured drive every preset before `DECISIONS.md` 412 has. See
@@ -1058,6 +1112,14 @@ impl Preset {
                 )));
             }
         }
+        for (i, &ds) in n.damper_sigma.iter().enumerate() {
+            within(
+                &format!("notes.damper_sigma[{i}]"),
+                ds,
+                0.0,
+                MAX_DAMPER_SIGMA,
+            )?;
+        }
         // The fourth-order inharmonicity is the one signed table — the sign is
         // the finding (`docs/history/TUNING_REPORT.md` §1) — so entry by entry only
         // finiteness can be checked. What the value has to *do* is checked
@@ -1366,14 +1428,28 @@ impl Preset {
         if v.damper_weight.is_empty() {
             return Err(Error::Preset("voicing.damper_weight is empty".into()));
         }
-        for anchor in &v.damper_weight {
-            positive("voicing.damper_weight.hz", anchor.hz)?;
-            finite("voicing.damper_weight.weight", anchor.weight)?;
+        for (i, anchor) in v.damper_weight.iter().enumerate() {
+            within(
+                &format!("voicing.damper_weight[{i}].hz"),
+                anchor.hz,
+                MIN_DAMPER_HZ,
+                MAX_DAMPER_HZ,
+            )?;
+            within(
+                &format!("voicing.damper_weight[{i}].weight"),
+                anchor.weight,
+                0.0,
+                MAX_DAMPER_WEIGHT,
+            )?;
         }
-        // The engine walks these anchors in order and interpolates between
-        // neighbours: out of order it reads the wrong pair, and two anchors at
-        // one frequency divide by a zero span.
-        if let Some(i) = v.damper_weight.windows(2).position(|w| w[0].hz >= w[1].hz) {
+        // The engine walks these anchors in order and interpolates on the f64
+        // log-frequency axis: out of order it reads the wrong pair, and two
+        // anchors whose f64 logarithms collide divide by a zero span.
+        if let Some(i) = v
+            .damper_weight
+            .windows(2)
+            .position(|w| f64::from(w[0].hz).ln() >= f64::from(w[1].hz).ln())
+        {
             return Err(Error::Preset(format!(
                 "voicing.damper_weight[{}] is at {} Hz, not above the {} Hz before it",
                 i + 1,
@@ -1382,9 +1458,10 @@ impl Preset {
             )));
         }
 
+        within("voicing.longitudinal_gain", v.longitudinal_gain, 0.0, 1.0)?;
+
         let h = &self.hammer;
-        positive("hammer.velocity_min", h.velocity_min)?;
-        positive("hammer.velocity_max", h.velocity_max)?;
+        validate_velocity_curve(&h.velocity_curve)?;
         finite("hammer.felt_hysteresis", h.felt_hysteresis)?;
         positive("hammer.una_corda_stiffness", h.una_corda_stiffness)?;
         positive("hammer.reflection_gain", h.reflection_gain)?;
@@ -1393,6 +1470,31 @@ impl Preset {
         positive("soundboard.fdn_t60_lf", s.fdn_t60_lf)?;
         positive("soundboard.fdn_t60_hf", s.fdn_t60_hf)?;
         positive("soundboard.fdn_hf_hz", s.fdn_hf_hz)?;
+        within("soundboard.lf_radiation_hz", s.lf_radiation_hz, 10.0, 300.0)?;
+        within(
+            "soundboard.early_reflections.dispersion",
+            s.early_reflections.dispersion,
+            0.0,
+            0.65,
+        )?;
+        within(
+            "soundboard.early_reflections.mix",
+            s.early_reflections.mix,
+            0.0,
+            0.6,
+        )?;
+        within(
+            "soundboard.early_reflections.hf_hz",
+            s.early_reflections.hf_hz,
+            500.0,
+            16_000.0,
+        )?;
+        within(
+            "soundboard.early_reflections.lid_scale",
+            s.early_reflections.lid_scale,
+            0.5,
+            2.0,
+        )?;
         positive("soundboard.shelf_hz", s.shelf_hz)?;
         finite("soundboard.shelf_gain_db", s.shelf_gain_db)?;
         finite("soundboard.board_mix", s.board_mix)?;
@@ -2038,6 +2140,75 @@ fn finite(name: &str, value: f32) -> Result<()> {
     }
 }
 
+fn validate_velocity_curve(curve: &VelocityCurve) -> Result<()> {
+    let m = curve.velocities.len();
+    if m < 2 {
+        return Err(Error::Preset(
+            "hammer.velocity_curve.velocities needs at least 2 knots".into(),
+        ));
+    }
+    for (i, &v) in curve.velocities.iter().enumerate() {
+        within(
+            &format!("hammer.velocity_curve.velocities[{i}]"),
+            v,
+            1.0,
+            127.0,
+        )?;
+        if i > 0 && v <= curve.velocities[i - 1] {
+            return Err(Error::Preset(format!(
+                "hammer.velocity_curve.velocities[{i}] is {v}, not above {}",
+                curve.velocities[i - 1]
+            )));
+        }
+    }
+    if curve.velocities[0] != 1.0 || curve.velocities[m - 1] != 127.0 {
+        return Err(Error::Preset(
+            "hammer.velocity_curve.velocities must span 1.0..=127.0 exactly".into(),
+        ));
+    }
+    if curve.registers.is_empty() {
+        return Err(Error::Preset(
+            "hammer.velocity_curve.registers is empty".into(),
+        ));
+    }
+    for (r, reg) in curve.registers.iter().enumerate() {
+        if !(LOWEST_KEY..=HIGHEST_KEY).contains(&reg.key) {
+            return Err(Error::Preset(format!(
+                "hammer.velocity_curve.registers[{r}].key is {}, outside {LOWEST_KEY}..={HIGHEST_KEY}",
+                reg.key
+            )));
+        }
+        if r > 0 && reg.key <= curve.registers[r - 1].key {
+            return Err(Error::Preset(format!(
+                "hammer.velocity_curve.registers[{r}].key is {}, not above {}",
+                reg.key,
+                curve.registers[r - 1].key
+            )));
+        }
+        if reg.speeds.len() != m {
+            return Err(Error::Preset(format!(
+                "hammer.velocity_curve.registers[{r}].speeds has {} entries, expected {m}",
+                reg.speeds.len()
+            )));
+        }
+        for (i, &s) in reg.speeds.iter().enumerate() {
+            within(
+                &format!("hammer.velocity_curve.registers[{r}].speeds[{i}]"),
+                s,
+                MIN_HAMMER_SPEED,
+                MAX_HAMMER_SPEED,
+            )?;
+            if i > 0 && s <= reg.speeds[i - 1] {
+                return Err(Error::Preset(format!(
+                    "hammer.velocity_curve.registers[{r}].speeds[{i}] is {s}, not above {}",
+                    reg.speeds[i - 1]
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn positive(name: &str, value: f32) -> Result<()> {
     if value.is_finite() && value > 0.0 {
         Ok(())
@@ -2393,8 +2564,8 @@ impl PresetBuilder {
             preset.voicing.horizontal_decay_ratio = split.decay_ratio as f32;
         }
         if let Some(map) = self.velocity_map {
-            preset.hammer.velocity_min = map.velocity_min as f32;
-            preset.hammer.velocity_max = map.velocity_max as f32;
+            preset.hammer.velocity_curve =
+                VelocityCurve::uniform(map.velocity_min as f32, map.velocity_max as f32);
         }
         if let Some(spread) = self.pan_spread {
             preset.voicing.polarization_pan_spread = spread;
@@ -2608,10 +2779,17 @@ mod tests {
         // is the file this crate's own factory rewrites, and it is the one that
         // would silently re-acquire a stripped field (`DECISIONS.md` 324) if a
         // `skip_serializing_if` were ever dropped on this side.
-        for path in [
-            default_preset_path(),
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../presets/salamander-c5.toml"),
+        let presets_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../presets");
+        for name in [
+            "default.toml",
+            "concert-grand-d.toml",
+            "salamander-c5.toml",
+            "upright-parlour.toml",
+            "felt-intimate.toml",
+            "vintage-honkytonk.toml",
+            "bright-stage.toml",
         ] {
+            let path = presets_dir.join(name);
             let text = std::fs::read_to_string(&path).expect("read");
             let preset = Preset::from_toml(&text).expect("parse");
             assert_eq!(
@@ -2925,7 +3103,7 @@ mod tests {
 
     #[test]
     fn both_crates_refuse_the_same_broken_voicing() {
-        let breakages: [fn(&mut Preset); 134] = [
+        let breakages: [fn(&mut Preset); 147] = [
             // The two motion mechanisms, on the same bounds the engine states.
             |p| p.notes.false_beat = vec![Vec::new(); NUM_KEYS - 1],
             // The provenance list: real keys, in order, once each.
@@ -3263,6 +3441,23 @@ mod tests {
             |p| p.notes.detune_cents[0] = MAX_DETUNE_CENTS + 0.1,
             |p| p.notes.sigma0[3] = 1.0e-44,
             |p| p.notes.sigma0[3] = MIN_MODE_SIGMA * 0.5,
+            // v2 damper, hammer velocity curve, LF dipole, ER, and longitudinal rails.
+            |p| p.notes.damper_sigma[0] = MAX_DAMPER_SIGMA + 1.0,
+            |p| p.voicing.damper_weight[0].weight = -0.1,
+            |p| p.voicing.damper_weight[0].weight = MAX_DAMPER_WEIGHT + 1.0,
+            |p| p.voicing.damper_weight[0].hz = 0.5,
+            |p| p.voicing.longitudinal_gain = -0.01,
+            |p| p.voicing.longitudinal_gain = 1.01,
+            |p| p.hammer.velocity_curve.velocities[0] = 1.00005,
+            |p| {
+                let last = p.hammer.velocity_curve.registers[0].speeds.len() - 1;
+                p.hammer.velocity_curve.registers[0].speeds[last] = 3.0e38;
+            },
+            |p| p.hammer.velocity_curve.registers[0].speeds[0] = 1.0e-42,
+            |p| p.soundboard.lf_radiation_hz = 5.0,
+            |p| p.soundboard.lf_radiation_hz = 350.0,
+            |p| p.soundboard.early_reflections.mix = 0.65,
+            |p| p.soundboard.early_reflections.dispersion = 0.75,
         ];
         for (i, break_it) in breakages.into_iter().enumerate() {
             let mut preset = default_preset();
@@ -3481,8 +3676,10 @@ mod tests {
             .unwrap();
         assert_eq!(preset.voicing.horizontal_gain_db, -10.5);
         assert_eq!(preset.voicing.horizontal_decay_ratio, 0.31);
-        assert_eq!(preset.hammer.velocity_min, 0.25);
-        assert_eq!(preset.hammer.velocity_max, 5.5);
+        assert_eq!(
+            preset.hammer.velocity_curve,
+            VelocityCurve::uniform(0.25, 5.5)
+        );
     }
 
     #[test]

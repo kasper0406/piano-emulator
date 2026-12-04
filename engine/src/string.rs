@@ -477,8 +477,10 @@ fn horizontal_leak(voicing: &Voicing) -> f64 {
 ///
 /// Velocity 0 is a note-off in the protocol and never reaches a string, so the
 /// span is 1 to 127 and both ends of a [`StrikeDirection`] are really reached.
+/// Upper values above 127 (such as raw 16-bit 65535 or legacy 255) clamp to
+/// 127 so strike direction agrees with the hammer LUT's fortissimo rail.
 fn strike_position_in_velocity(vel: u16) -> f32 {
-    (velocity_from_midi(vel).max(1.0) - 1.0) / 126.0
+    (velocity_from_midi(vel).clamp(1.0, 127.0) - 1.0) / 126.0
 }
 
 /// What one velocity does to the *direction* of the strike vector: a scale on
@@ -1567,14 +1569,17 @@ impl PianoString {
                     ]);
                 }
             }
-            // The damper's grip follows the same per-partial scale: it is a
-            // decay rate on the same pole, and a partial the preset says is more
-            // lossy than the fitted law is more lossy with the felt on it too.
+            // Decoupled from `shaping.sigma_scale_at(k)` so sustain calibration
+            // cannot corrupt damped release envelopes: Δσ_k = d · σ_D(n) · w_D(f_k).
             // Every mode of one partial gets the same entry — the felt is one
             // piece of cloth across the whole group.
-            let extra = params.damper_sigma
-                * voicing.damper_weight_at(params.partial_freq(k))
-                * shaping.sigma_scale_at(k);
+            let raw_extra =
+                params.damper_sigma * voicing.damper_weight_at(params.partial_freq(k)).max(0.0);
+            let extra = if raw_extra.is_finite() {
+                raw_extra.max(0.0)
+            } else {
+                0.0
+            };
             for _ in 0..n {
                 damper_profile.push(extra);
             }
@@ -1830,10 +1835,19 @@ impl PianoString {
         }
         self.damper = amount;
         for (extra, &profile) in self.damper_extra.iter_mut().zip(&self.damper_profile) {
-            *extra = amount * profile;
+            *extra = if amount == 0.0 { 0.0 } else { amount * profile };
         }
         self.vertical.set_damping_profile(&self.damper_extra);
         self.horizontal.set_damping_profile(&self.damper_extra);
+    }
+
+    /// Sets damper engagement and immediately snaps every resonator pole to
+    /// the settled target without a block ramp. Used at voice construction and
+    /// reset so an idle or reset voice carries identical settled coefficients.
+    pub fn snap_damper(&mut self, amount: f32) {
+        self.set_damper(amount);
+        self.vertical.snap_damping();
+        self.horizontal.snap_damping();
     }
 
     pub fn damper(&self) -> f32 {
@@ -1920,7 +1934,11 @@ mod tests {
     };
 
     fn preset() -> Preset {
-        Preset::default()
+        let mut p = Preset::default();
+        // Isolated string unit tests exercise velocity-independent T60/false-beat
+        // anchors unless a test explicitly installs `[voicing.strike_direction]`.
+        p.voicing.strike_direction = None;
+        p
     }
 
     /// Strikes a key for real — the hammer's pulse into the group's excitation —
@@ -2991,11 +3009,12 @@ mod tests {
                     k + 1
                 );
             }
-            // The damper is a decay rate on the same pole and follows too.
-            assert!(
-                (scaled.damper_profile[k * n] / (plain.damper_profile[k * n] * want) - 1.0).abs()
-                    < 1e-6,
-                "damper profile of partial {}",
+            // The damper profile is decoupled from per-partial sustain scaling
+            // (`partial_sigma_scale`) so sustain refits never warp damped releases.
+            assert_eq!(
+                scaled.damper_profile[k * n],
+                plain.damper_profile[k * n],
+                "damper profile of partial {} should stay decoupled from partial_sigma_scale",
                 k + 1
             );
         }
@@ -3123,7 +3142,7 @@ mod tests {
         }
         assert!(preset.validate().is_ok());
         let key = 96u8; // C7, where the contact is the largest fraction of a string
-        let stock = Preset::default();
+        let stock = self::preset();
         let plain = PianoString::new(
             stock.string_params(key),
             &stock.voicing,
@@ -3506,5 +3525,38 @@ mod tests {
             }
         }
         assert!(checked > 10_000, "the fuzz only reached {checked} modes");
+    }
+
+    #[test]
+    fn fortissimo_velocity_encodings_agree_on_strike_direction() {
+        let preset = Preset::default();
+        assert!(preset.voicing.strike_direction.is_some());
+        for una in [false, true] {
+            let mut reference = PianoString::new(
+                preset.string_params(60),
+                &preset.voicing,
+                preset.partial_shaping(60),
+            );
+            reference.set_strike(una, 127);
+            for vel in [255u16, 65_024, 65_535] {
+                let mut candidate = PianoString::new(
+                    preset.string_params(60),
+                    &preset.voicing,
+                    preset.partial_shaping(60),
+                );
+                candidate.set_strike(una, vel);
+                assert_eq!(
+                    strike_position_in_velocity(vel),
+                    strike_position_in_velocity(127),
+                    "una={una} vel={vel}"
+                );
+                for k in 0..reference.vertical.len() {
+                    assert_eq!(
+                        candidate.vertical.mode_gain_im(k).to_bits(),
+                        reference.vertical.mode_gain_im(k).to_bits()
+                    );
+                }
+            }
+        }
     }
 }

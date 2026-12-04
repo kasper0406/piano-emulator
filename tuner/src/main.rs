@@ -151,7 +151,8 @@ survey only:
   --name <name>      name of the written preset
   --credit <text>    attribution, written as a comment at the head of the
                      preset and into its description
-  --velocity-map     write the fitted hammer velocity map into the preset
+  --velocity-map     replace the preset's hammer velocity curve with the
+                     pooled (uniform across registers) fitted velocity map
 ";
 
 fn main() -> ExitCode {

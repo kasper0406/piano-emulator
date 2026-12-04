@@ -130,6 +130,15 @@ fn the_checked_in_default_is_character_for_character_what_the_engine_writes() {
 /// under the peak). The probe's own RMS moves -40.41 -> -45.61 dBFS, which is
 /// -5.20 against the -5.1927 the constants say. Nothing about the instrument
 /// moved; where full scale is did.
+/// It moved to `45740db4769c629a` for the v2 pure-acoustic DSP upgrade:
+/// per-register PCHIP hammer velocity curve, physical LF dipole radiation
+/// high-pass (`soundboard.lf_radiation_hz`), passive short allpass dispersion
+/// and L1-normalised 6-tap stereo lid/cabinet early reflections
+/// (`voicing.early_reflections`), default stereo mic pair (`voicing.mics`),
+/// and anti-aliased one-way passive bass longitudinal modes
+/// (`voicing.longitudinal_gain`). Every one of those is an intentional change
+/// to the default sounding path; physical invariants remain pinned in
+/// `tests/acceptance.rs`, `tests/partials.rs`, and `tests/smoke.rs`.
 #[test]
 fn the_sounding_path_is_what_it_was_before_the_mechanism() {
     let mut events = Vec::new();
@@ -149,8 +158,8 @@ fn the_sounding_path_is_what_it_was_before_the_mechanism() {
     assert!(l.iter().any(|v| v.abs() > 0.02), "the probe made no sound");
     assert_eq!(
         fingerprint(&l, &r),
-        "b77c69714fdb6f21",
-        "the sounding path has moved since the master-gain calibration"
+        "45740db4769c629a",
+        "the sounding path has moved since the v2 acoustic realism upgrade"
     );
 }
 

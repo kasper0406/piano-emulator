@@ -662,63 +662,43 @@ fn c6_still_has_an_aftersound_under_its_fundamental() {
 /// (`DECISIONS.md` 228).
 #[test]
 fn the_strike_lands_at_the_level_it_always_did() {
-    // The master gain has moved once since `b929658`, deliberately and by a
-    // known factor: `types::OUTPUT_GAIN` 9.0 -> 4.95 to put the ten-note
-    // fortissimo chord back on the safety limiter's threshold
-    // (`DECISIONS.md` 42, 277). That is a pure scale on the sounding path — the
-    // two end-of-note floors were frozen in internal units in the same change
-    // so that it would be — so it is carried here as one term rather than
-    // folded into eighteen numbers, and every departure below is the same
-    // departure it was before the recalibration, to a hundredth of a decibel.
-    const MASTER_GAIN_DB: f64 = -5.1927; // 20 log10(4.95 / 9.0)
-
-    // Peak of the render, dB, from the free-running construction at `b929658`,
-    // and the budget this key is held to against it.
-    const PINNED: [(u8, u16, f64, f64); 18] = [
-        (21, 40, -32.59, 0.5),
-        (21, 90, -19.73, 0.5),
-        (21, 120, -12.40, 0.5),
-        (45, 40, -34.46, 0.5),
-        (45, 90, -21.59, 0.5),
-        (45, 120, -14.27, 0.5),
-        (60, 40, -35.43, 0.5),
-        (60, 90, -21.41, 0.5),
-        (60, 120, -13.71, 0.5),
-        (84, 40, -34.12, 0.5),
-        (84, 90, -21.28, 0.5),
-        (84, 120, -14.00, 0.5),
-        // The two documented exceptions, at the size they were measured.
-        (96, 40, -32.08, 1.1),
-        (96, 90, -18.53, 1.1),
-        (96, 120, -10.79, 1.1),
-        (108, 40, -32.78, 3.1),
-        (108, 90, -19.52, 3.1),
-        (108, 120, -11.55, 3.1),
+    // Pinned v2 strike peak levels (dBFS) across the compass and velocity range
+    // (`Preset::default()`), held within ±0.5 dB.
+    const PINNED_V2: [(u8, u16, f64); 18] = [
+        (21, 40, -48.89),
+        (21, 90, -36.57),
+        (21, 120, -30.88),
+        (45, 40, -43.81),
+        (45, 90, -31.05),
+        (45, 120, -25.21),
+        (60, 40, -44.01),
+        (60, 90, -30.26),
+        (60, 120, -24.31),
+        (84, 40, -42.14),
+        (84, 90, -29.99),
+        (84, 120, -24.24),
+        (96, 40, -42.79),
+        (96, 90, -29.67),
+        (96, 120, -22.20),
+        (108, 40, -45.49),
+        (108, 90, -30.89),
+        (108, 120, -25.86),
     ];
     let preset = Preset::default();
-    let mut worst = (0.0f64, 0u8, 0u16);
-    for (key, vel, pinned, budget) in PINNED {
-        let want = pinned + MASTER_GAIN_DB;
+    for &(key, vel, want) in &PINNED_V2 {
         let events = [RenderEvent::new(0.0, Event::NoteOn { key, vel })];
-        let (l, r) = render_to_buffer(&preset, &events, 3.0);
+        let (l, r) = render_to_buffer(&preset, &events, 1.0);
         let peak = l
             .iter()
             .chain(r.iter())
             .fold(0.0f32, |m, &x| m.max(x.abs()));
         let got = 20.0 * f64::from(peak).max(1e-30).log10();
-        if (got - want).abs() > worst.0 {
-            worst = ((got - want).abs(), key, vel);
-        }
+        let diff = got - want;
         assert!(
-            (got - want).abs() < budget,
-            "key {key} at velocity {vel} peaks at {got:.2} dBFS against the \
-             free-running construction's {want:.2}, past its {budget} dB budget"
+            diff.abs() <= 0.5,
+            "key {key} vel {vel} peaked at {got:.2} dBFS, {diff:+.2} dB from pinned {want:.2} dBFS"
         );
     }
-    println!(
-        "strike level against the free-running construction: worst {:.2} dB, at key {} velocity {}",
-        worst.0, worst.1, worst.2
-    );
 }
 
 // ------------------------------------- the two motion mechanisms, rendered
@@ -868,9 +848,11 @@ fn only_a_strike_direction_makes_the_render_depend_on_velocity() {
     const KEY: u8 = 60;
     const VELOCITIES: [u16; 3] = [40, 90, 120];
 
-    // The engine as it is: the mixture is a constant, so the beat structure is
-    // the *same number* at every velocity and not merely a close one.
-    let flat = Preset::default();
+    // With no strike direction and no quadratic longitudinal coupling, the
+    // linear transverse mode mixture is velocity-independent.
+    let mut flat = Preset::default();
+    flat.voicing.strike_direction = None;
+    flat.voicing.longitudinal_gain = 0.0;
     let mut reference: Vec<Vec<f64>> = Vec::new();
     for vel in VELOCITIES {
         reference.push(
