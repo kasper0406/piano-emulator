@@ -493,7 +493,9 @@ do {
         // "Exactly that gain" is the right expectation only where the limiter
         // leaves the phrase alone; a phrase loud enough to reach it is covered
         // by the chord below instead.
-        guard referencePeak * gain < 0.89 else {
+        // Both ends: the reference itself must be unlimited too, or a
+        // negative trim would be compared against a limited signal.
+        guard referencePeak < 0.89, referencePeak * gain < 0.89 else {
             print(String(format: "  skip  trim %+.0f dB: the phrase reaches the limiter", trim))
             continue
         }

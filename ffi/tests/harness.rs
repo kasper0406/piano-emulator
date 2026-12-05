@@ -43,9 +43,10 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// The dynamic library the harness links against, built if this build did not
-/// produce it — `cargo test` builds the rlib for its own use and has no reason
-/// to produce a cdylib, so more often than not it has to be asked.
+/// The dynamic library the harness links against, brought up to date by cargo
+/// — `cargo test` builds the rlib for its own use and has no reason to produce
+/// a cdylib, and one left over from an earlier build may be of older code, so
+/// cargo is always asked (a no-op when it is current).
 fn dylib() -> PathBuf {
     // Once per test binary: the two tests here run on their own threads, and
     // two `cargo build`s on one target directory would only queue behind each
@@ -57,9 +58,6 @@ fn dylib() -> PathBuf {
 fn build_dylib() -> PathBuf {
     let dir = target_dir();
     let lib = dir.join("libpiano_emulator_ffi.dylib");
-    if lib.exists() {
-        return lib;
-    }
     let mut cargo = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     cargo.arg("build").arg("-p").arg("piano-emulator-ffi");
     if dir.file_name().is_some_and(|n| n == "release") {

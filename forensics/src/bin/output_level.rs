@@ -10,7 +10,7 @@
 //! This instrument measures what each candidate level costs.
 //!
 //! **Moderate material** is every piece of music in the repository — the
-//! built-in demo, the C harness's `ffi/harness/phrase.mid` and the six
+//! built-in demo and halo phrase, the C harness's `ffi/harness/phrase.mid` and the six
 //! benchmark phrases of `realism::phrase_set` — with its note-on velocities
 //! scaled so the piece's median is **65**, the median of a transcription (the
 //! scaling is exact and continuous, through the velocity's fine lane). **Loud
@@ -42,7 +42,8 @@ use std::path::{Path, PathBuf};
 
 use piano_emulator::preset::Preset;
 use piano_emulator::render::{
-    demo_sequence, render_to_buffer_at_level, RenderEvent, DEMO_DURATION_S,
+    demo_sequence, halo_sequence, render_to_buffer_at_level, RenderEvent, DEMO_DURATION_S,
+    HALO_DURATION_S,
 };
 use piano_emulator::repl::RenderSource;
 use piano_emulator::soundboard::LIMIT_THRESHOLD;
@@ -170,15 +171,9 @@ fn dense_playing() -> Vec<RenderEvent> {
     for i in 0..1200 {
         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         let key = 21 + (state >> 16) as u8 % 88;
-        let vel = 20 + (state >> 8) as u8 % 107;
+        let vel = 20 + (state >> 8) as u16 % 107;
         let t = i as f32 * 0.024;
-        events.push(RenderEvent::new(
-            t,
-            Event::NoteOn {
-                key,
-                vel: u16::from(vel),
-            },
-        ));
+        events.push(RenderEvent::new(t, Event::NoteOn { key, vel }));
         events.push(RenderEvent::new(t + 0.35, Event::NoteOff { key, vel: 64 }));
         if i % 100 == 0 {
             let pedal = if (i / 100) % 2 == 0 { 1.0 } else { 0.0 };
@@ -224,6 +219,7 @@ fn fortissimo_chords(top: u16) -> Vec<RenderEvent> {
 fn materials(root: &Path) -> Vec<Material> {
     let mut out = Vec::new();
     out.push(material("demo", true, demo_sequence(), DEMO_DURATION_S));
+    out.push(material("halo", true, halo_sequence(), HALO_DURATION_S));
     let (phrase, seconds) = RenderSource::Midi(root.join("ffi/harness/phrase.mid"))
         .resolve()
         .expect("ffi/harness/phrase.mid");
@@ -250,7 +246,7 @@ fn materials(root: &Path) -> Vec<Material> {
         engine_events::to_render_events(&arpeggio.events),
         arpeggio.duration_s as f32,
     ));
-    out.push(material("dense random, 30 s", false, dense_playing(), 31.0));
+    out.push(material("dense random, 30 s", false, dense_playing(), 30.0));
     // The loud end of a transcription (velocities "mostly 30-100") and the
     // loud end of a pianist, on the same two gestures.
     // The same chord an octave up as well: the treble's brighter, less damped

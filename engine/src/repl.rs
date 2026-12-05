@@ -295,9 +295,16 @@ fn bool_arg(arg: &str) -> Result<bool, String> {
 ///
 /// `input` is shared rather than owned: with `--midi-in` running, a hardware
 /// keyboard is writing to the same queue from Core MIDI's thread, and the two
-/// simply merge (`midi::EventInput`). `level_db` is the session's output level
-/// (`--level`), which `render` exports at so a file matches what was heard.
-pub fn run(input: &EventInput, preset: &Preset, level_db: f32) -> io::Result<()> {
+/// simply merge (`midi::EventInput`). `render` exports at the default output
+/// level; see [`run_at_level`].
+pub fn run(input: &EventInput, preset: &Preset) -> io::Result<()> {
+    run_at_level(input, preset, 0.0)
+}
+
+/// [`run`] for a session playing at an output level other than 0 dB
+/// (`--level`): `render` exports at `level_db` so a file matches what was
+/// heard.
+pub fn run_at_level(input: &EventInput, preset: &Preset, level_db: f32) -> io::Result<()> {
     println!("piano-emulator — physical model piano");
     println!("{}", help_text());
 

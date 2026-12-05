@@ -744,8 +744,9 @@ mean something now. It is **3** since `pe_set_output_level` and
 `pe_output_level` were added (`DECISIONS.md` 533).
 
 **The output level.** The instrument's own level is calibrated, not chosen:
-`OUTPUT_GAIN` puts the loudest thing a pianist can do at the safety limiter's
-threshold, so ordinary playing sits far under full scale, and material played
+`OUTPUT_GAIN` was set to put the loudest thing a pianist can do at the safety
+limiter's threshold (today it lands about 9 dB under it; `DECISIONS.md` 534),
+so ordinary playing sits far under full scale, and material played
 at moderate velocities — a transcribed performance, median velocity around 65
 — peaks 15-34 dB under full scale. `pe_set_output_level(engine, dB)` is the host's answer:
 a gain on the finished signal **ahead of the limiter**, so a chord it pushes

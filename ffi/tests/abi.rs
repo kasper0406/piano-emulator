@@ -842,6 +842,7 @@ fn the_output_level_can_move_while_another_thread_renders() {
             let engine = pe_create(rate, 256);
             let handle = Handle(engine);
             let done = std::sync::atomic::AtomicBool::new(false);
+            let stores = std::sync::atomic::AtomicU32::new(0);
             let mut peak = 0.0f32;
             std::thread::scope(|scope| {
                 scope.spawn(|| {
@@ -849,11 +850,18 @@ fn the_output_level_can_move_while_another_thread_renders() {
                     while !done.load(std::sync::atomic::Ordering::Relaxed) {
                         let level = [0.0, 24.0, -12.0, 9.0][(i % 4) as usize];
                         assert_eq!(pe_set_output_level(handle.get(), level), pe_status::PE_OK);
+                        stores.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         i = i.wrapping_add(1);
                         std::thread::yield_now();
                     }
                 });
                 let _stop = Stop(&done);
+                // Start rendering only once the setter is running, so the two
+                // really do overlap.
+                while stores.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                    std::thread::yield_now();
+                }
+                let before = stores.load(std::sync::atomic::Ordering::Relaxed);
                 for block in 0..200 {
                     if block % 20 == 0 {
                         for key in [36, 43, 48, 52, 55, 60, 64, 67, 72, 76] {
@@ -863,7 +871,15 @@ fn the_output_level_can_move_while_another_thread_renders() {
                     let (l, r) = render(handle.get(), 256);
                     assert!(l.iter().chain(&r).all(|v| v.is_finite()), "block {block}: not finite");
                     peak = l.iter().chain(&r).fold(peak, |m, &v| m.max(v.abs()));
+                    // Never a torn value: always one of the four set.
+                    let read = pe_output_level(handle.get());
+                    assert!(
+                        [0.0, 24.0, -12.0, 9.0].contains(&read),
+                        "block {block}: read {read}"
+                    );
                 }
+                let during = stores.load(std::sync::atomic::Ordering::Relaxed) - before;
+                assert!(during >= 4, "only {during} level changes landed during the renders");
             });
             println!("{rate} Hz: peak {peak:.4} ({:+.2} dBFS)", 20.0 * peak.log10());
             if rate == 48_000.0 {

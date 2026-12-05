@@ -456,11 +456,16 @@ int main(int argc, char **argv) {
 
     int positional = 0;
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--rate") == 0 && i + 1 < argc) {
+        if ((strcmp(argv[i], "--rate") == 0 || strcmp(argv[i], "--level") == 0) &&
+            i + 1 >= argc) {
+            /* Not a positional argument: without this a trailing `--level`
+             * would become the output file's name. */
+            die("--rate and --level each want a value");
+        } else if (strcmp(argv[i], "--rate") == 0) {
             rate = atof(argv[++i]);
         } else if (strcmp(argv[i], "--queue") == 0) {
             use_queue = 1;
-        } else if (strcmp(argv[i], "--level") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--level") == 0) {
             /* Refused, as the CLI refuses it, rather than read as 0 or
              * clamped: a harness that silently rendered at another level
              * would compare the wrong thing. */

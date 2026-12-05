@@ -402,16 +402,21 @@ bool pe_post_event(struct pe_engine *engine, struct pe_event_t event);
  *
  * Each `pe_render` reads the level once, on entry. A change is ramped over
  * 20 ms, so it may move while notes sound — except at the first render after
- * `pe_create`, `pe_load_preset_toml`, `pe_reset` or an all-off event, where
- * there is nothing sounding and it applies from the first sample. The ramp
- * runs on the frames the engine synthesizes from then on; the engine works in
- * 128-frame blocks, so a host that renders in other sizes, or at a rate other
- * than 48 kHz, can have up to 127 frames already synthesized at the previous
- * gain waiting from an earlier call, and those come out first.
+ * `pe_create`, `pe_load_preset_toml` or `pe_reset`, or the first block after
+ * an all-off event, where there is nothing sounding and it applies from the
+ * first sample synthesized. The ramp starts on the next block the engine
+ * synthesizes; audio synthesized before that still comes out first, at the
+ * gain it was made with. That is up to 127 engine frames when the host renders
+ * in other than whole 128-frame blocks, and at a rate other than 48 kHz also
+ * the resampler's buffered output (up to `max_frames` host frames) and its
+ * filter delay. So a change reaches the host's output within about one
+ * `max_frames` buffer plus the 20 ms ramp, not on the frame it was set; an
+ * all-off through the queue likewise takes effect at the engine's next block,
+ * after any audio already synthesized, as it always has.
  *
  * The limiter bounds the engine's own 48 kHz samples by full scale. At any
  * other host rate the resampler reconstructs between those samples and can
- * overshoot one the limiter held near the ceiling: by under 0.01 dB on a
+ * overshoot one the limiter held near the ceiling: by about 0.01 dB on a
  * dense fortissimo passage at +12 dB, by a few tenths of a dB with the level
  * at the top of the range (`DECISIONS.md` 534). A host that needs a hard
  * ceiling at its own rate clips after this.
