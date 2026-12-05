@@ -6,10 +6,11 @@
 //!
 //! * **the gate** — level by register and the strike's share above 4 kHz, each
 //!   register mean inside its bar ([`Board::verdicts`]);
-//! * **its falsification** — the same board on the shipped preset with PR 7's
-//!   hammer speed law, LF corner and board LF decay put back (`bf6ccb7`), which
-//!   must fail it, because a gate nobody has seen fail is not a gate
-//!   (`tuner/tests/melody.rs`'s own rule);
+//! * **its falsification** — the same board on the shipped preset with the
+//!   hammer speed law, LF corner and board LF decay `ab057c7` shipped put back
+//!   (PR 7's, `bf6ccb7`, and the 0.4 s it kept), which must fail it, because a
+//!   gate nobody has seen fail is not a gate (`tuner/tests/melody.rs`'s own
+//!   rule);
 //! * **the known gap** — the body band at 200-500 ms, `#[ignore]`d with its
 //!   distance in the reason, as `melody.rs` carries D488's — plus the guard that
 //!   *is* asserted on it: the recalibration must sit closer to the recording
@@ -42,12 +43,13 @@ fn shipped_preset() -> Preset {
     Preset::load(&repo().join("presets/salamander-c5.toml")).expect("the measured preset loads")
 }
 
-/// The shipped preset with the three PR 7 values that are scalars or short
-/// knot lists put back exactly as `bf6ccb7` wrote them: the per-register
-/// velocity curve, `lf_radiation_hz` 92 and `fdn_t60_lf` 0.4. PR 7's fourth
-/// change, the bridge-gain ramp, is an 88-entry table and is left restored:
-/// the falsification does not need it, and leaving it out makes the variant
-/// fail on the hammer and the board alone.
+/// The shipped preset with the three values that are scalars or short knot
+/// lists put back exactly as `ab057c7` shipped them: PR 7's per-register
+/// velocity curve and `lf_radiation_hz` 92 (`bf6ccb7`), and `fdn_t60_lf` 0.4,
+/// hand-set long before PR 7 and kept by it. PR 7's other change that this
+/// recalibration undoes, the bridge-gain ramp, is an 88-entry table and is
+/// left restored: the falsification does not need it, and leaving it out
+/// makes the variant fail on the hammer and the board alone.
 fn with_pr7s_values(mut preset: Preset) -> Preset {
     let knots = |key, speeds: [f32; 5]| RegisterVelocityCurve {
         key,
@@ -63,7 +65,7 @@ fn with_pr7s_values(mut preset: Preset) -> Preset {
     };
     preset.soundboard.lf_radiation_hz = 92.0;
     preset.soundboard.fdn_t60_lf = 0.4;
-    preset.validate().expect("PR 7's values are a legal preset");
+    preset.validate().expect("ab057c7's values are legal");
     preset
 }
 
