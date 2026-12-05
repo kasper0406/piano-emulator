@@ -5,7 +5,7 @@
 //! `tail`, `noise`, `mics`, alongside `survey`, which is old enough to still live in
 //! `main.rs`), the standing boards that write a document into `renders/`
 //! (`bench`, `compass`, `melody`, `chain`, `stereo`), and the audits that print
-//! (`score`, `brilliance`, `residuals`) or render (`ab`).
+//! (`score`, `brilliance`, `register`, `residuals`) or render (`ab`).
 //!
 //! They are modules of the **binary** target and not of the library, which is
 //! what lets them depend on the engine, on a thread pool and on a PNG encoder
@@ -30,6 +30,7 @@ pub mod melody;
 pub mod mics;
 pub mod noise;
 pub mod radiation;
+pub mod register;
 pub mod residuals;
 pub mod score;
 pub mod stereo;

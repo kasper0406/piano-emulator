@@ -1,0 +1,769 @@
+//! **The register board**: engine against recording, by register and by
+//! velocity, in the three places the recalibration of `DECISIONS.md` 535-542
+//! found the instrument wrong and nothing in this crate was looking.
+//!
+//! Every board before this one reads one loud velocity (the melody's 88, the
+//! level stage's 88, the compass's 90), starts its spectral windows at 100 ms
+//! or later (`brilliance`) or reads the whole note (`level`'s 450 ms), and none
+//! of them looks under a note's fundamental once it is sounding. PR 7
+//! (`bf6ccb7`) moved all three of the quantities below by several decibels on
+//! every measured preset and every standing gate stayed green, because each of
+//! them is exactly what no gate measured:
+//!
+//! * **level by register, across velocities** — the mono energy of the first
+//!   [`LEVEL_S`] of the note, engine minus recording, with each velocity's
+//!   common offset (the two instruments' master gains *and* velocity laws,
+//!   nobody's error — [`Board::dynamics`] reports it) taken out as the median
+//!   over that velocity's cells. A register that reads −5 dB here is a
+//!   register the player hears as weak at *every* dynamic, which a per-key
+//!   level fit at one velocity can also see but a level *tilt* across the
+//!   compass is what the bridge table moved;
+//! * **the strike's share above [`STRIKE_SPLIT_HZ`] in its first 50 ms**
+//!   ([`STRIKE_S`]): the energy above 4 kHz as a share of the whole band, in dB,
+//!   engine minus recording. A share, so the level cancels and the velocity law
+//!   of the reference player cancels with it; at soft velocities as well as
+//!   loud, because the hammer's speed law is a function of velocity and a
+//!   board that reads one velocity cannot see its *shape*;
+//! * **the body band under the note while it sounds**: the share of
+//!   [`BODY_BAND`] (50-250 Hz) in the [`BODY_S`] window (200-500 ms), engine
+//!   minus recording. Under a tenor or treble note that band holds no partial
+//!   of the struck string at all; what is in it on the recording is the board
+//!   and the case ringing, and on the engine it is the soundboard's FDN and
+//!   its body modes — `soundboard.fdn_t60_lf`, which was hand-set at 0.4 s and
+//!   never fitted.
+//!
+//! # The floor
+//!
+//! Every column carries the reference's own **take-to-take** distance: the
+//! same statistic read off the neighbouring velocity layer of the same key
+//! ([`VelocityLayers::alternate`]), which is a second recording of the same
+//! piano playing very nearly the same note — the floor every bar on `bench`,
+//! `compass` and `melody` is built from (`DECISIONS.md` 527). For the level
+//! column the take is treated exactly like the engine — its own common offset
+//! out first — so the floor says how far the piano's own neighbouring layer
+//! sits from it *by register*, not by how much louder the next layer is.
+//!
+//! # What gates and what reports
+//!
+//! [`Board::verdicts`] is what `tuner/tests/register.rs` asserts. It gates the
+//! register means over all velocities, because that is the quantity the
+//! complaint was about and the one that is stable: a single velocity of a
+//! single register is 5-9 keys, and a strike share read off them moves by a
+//! decibel or two with the take. Each bar is [`BAR_FACTOR`] times the
+//! register's own floor, with [`MIN_BAR_DB`] under it. The per-velocity rows
+//! are printed by `piano-tuner register` and not gated. Which registers each
+//! column gates is [`GATED`]; the body band is a [`KNOWN_GAP`], measured
+//! against the same bars and reported, because no preset field closes it.
+
+use std::path::Path;
+
+use piano_emulator::preset::Preset;
+use rustfft::{num_complex::Complex, FftPlanner};
+
+use crate::audio::Audio;
+use crate::cache::{self, Fingerprint};
+use crate::realism::VelocityLayers;
+use crate::renders::{EngineRenders, NoteSpec};
+use crate::sampler::{Sampler, SamplerEvent, TimedEvent, SAMPLER_VERSION};
+use crate::{detect_onset, Result, SampleLibrary, SAMPLE_RATE};
+
+/// The velocities every recorded key is read at: two soft ones, the middle,
+/// and the two the transcription material lives at most. `DECISIONS.md` 534's
+/// "transcribed material has a median velocity near 65" is the reason the
+/// middle of this list is where it is.
+pub const VELOCITIES: [u8; 5] = [30, 45, 60, 75, 90];
+
+/// The level window, from the note's own onset.
+pub const LEVEL_S: (f64, f64) = (0.0, 0.5);
+/// The strike window.
+pub const STRIKE_S: (f64, f64) = (0.0, 0.05);
+/// The sustain window the body band is read in.
+pub const BODY_S: (f64, f64) = (0.2, 0.5);
+/// Where the strike's "high" share starts.
+pub const STRIKE_SPLIT_HZ: f64 = 4_000.0;
+/// The band under a tenor or treble note's fundamental.
+pub const BODY_BAND: (f64, f64) = (50.0, 250.0);
+/// The bottom of "the whole band" a share is taken of: under it is room rumble
+/// on the recording and nothing at all on the engine.
+pub const FLOOR_HZ: f64 = 30.0;
+
+/// Seconds of note rendered and read on each side, after the onset; the
+/// longest window ends at 0.5 s and the rest is slack for the onset search.
+pub const RENDER_S: f64 = 0.8;
+/// Silence in front of the engine's strike, dropped from what is read.
+const PREROLL: usize = 2_400;
+/// Seconds of the reference player's output kept: the recordings carry a
+/// lead-in of their own before the hammer, which the onset search removes.
+const REFERENCE_S: f64 = RENDER_S + 0.3;
+
+/// The bar is this many times the register's own take-to-take distance — the
+/// melody board's factor (`tuner/tests/melody.rs`), for the same reason: a
+/// finding has to beat the piano's disagreement with itself, by a margin.
+pub const BAR_FACTOR: f64 = 1.25;
+/// No bar is tighter than this, dB. It binds only on the level column, whose
+/// take floor is 0.4-0.5 dB on Salamander, and it is this log's own oldest
+/// level criterion: `DECISIONS.md` 44 voiced the compass flat by asking that
+/// its registers "peak within 1.0 dB of each other". A register-mean level
+/// inside a decibel of the recording's is that criterion met against a piano
+/// rather than against the engine itself.
+pub const MIN_BAR_DB: f64 = 1.0;
+
+/// The four registers, by MIDI key, as `DECISIONS.md` 292 and the brilliance
+/// audit already divide the compass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Register {
+    Bass,
+    Tenor,
+    Treble,
+    Top,
+}
+
+impl Register {
+    pub const ALL: [Register; 4] = [
+        Register::Bass,
+        Register::Tenor,
+        Register::Treble,
+        Register::Top,
+    ];
+
+    pub fn of(key: u8) -> Register {
+        match key {
+            0..=47 => Register::Bass,
+            48..=71 => Register::Tenor,
+            72..=95 => Register::Treble,
+            _ => Register::Top,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Register::Bass => "bass A0-B2",
+            Register::Tenor => "tenor C3-B4",
+            Register::Treble => "treble C5-B6",
+            Register::Top => "top C7-C8",
+        }
+    }
+}
+
+/// The three columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Statistic {
+    /// Mono energy over [`LEVEL_S`], dB, common offset removed.
+    Level,
+    /// Share of the band above [`STRIKE_SPLIT_HZ`] over [`STRIKE_S`], dB.
+    StrikeHf,
+    /// Share of [`BODY_BAND`] over [`BODY_S`], dB.
+    Body,
+}
+
+impl Statistic {
+    pub const ALL: [Statistic; 3] = [Statistic::Level, Statistic::StrikeHf, Statistic::Body];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Statistic::Level => "level 0-500 ms",
+            Statistic::StrikeHf => ">4 kHz share 0-50 ms",
+            Statistic::Body => "50-250 Hz share 200-500 ms",
+        }
+    }
+
+    fn of(self, r: &Reading) -> f64 {
+        match self {
+            Statistic::Level => r.level_db,
+            Statistic::StrikeHf => r.strike_hf_db,
+            Statistic::Body => r.body_db,
+        }
+    }
+}
+
+/// Which registers each column is *gated* on; every register is reported.
+///
+/// * **Level**: bass, tenor and treble. The top octave is five recorded keys,
+///   two of which (A7, C8) measured nothing (`DECISIONS.md` 275-276), and its
+///   level is the treble partial envelope's question, which this board does not
+///   answer (item 542).
+/// * **Strike share**: tenor and treble. In the bass the band above 4 kHz is
+///   strike noise and longitudinal modes rather than string, both fitted or
+///   voiced elsewhere; the top octave is again the envelope's.
+///
+/// The body band is in [`KNOWN_GAP`] instead, and why is a measurement.
+pub const GATED: [(Statistic, &[Register]); 2] = [
+    (
+        Statistic::Level,
+        &[Register::Bass, Register::Tenor, Register::Treble],
+    ),
+    (Statistic::StrikeHf, &[Register::Tenor, Register::Treble]),
+];
+
+/// The columns that are measured against the same bars and reported, but that
+/// the shipped instrument does not pass and no preset field can make it pass.
+///
+/// **The body band, tenor and treble.** Under those notes the recording keeps
+/// 50-250 Hz ringing for a second and more, and the engine's only lever on it
+/// is `soundboard.fdn_t60_lf`, one decay time for the whole low band of the
+/// board's FDN. Lengthening it far enough to close the treble's 200-500 ms
+/// column puts 250-630 Hz 5-8 dB *over* the recording from 100 ms on
+/// (`DECISIONS.md` 538's grid), so the shipped value is the one that minimises
+/// the error over four octave bands and three windows, and the treble column
+/// stays about 6 dB short of a 1.6 dB bar. Closing it needs a board whose low
+/// band decays in more than one band — an engine change, not a calibration.
+/// `tuner/tests/register.rs` asserts the gap as an `#[ignore]`d known gap, the
+/// convention of `tuner/tests/melody.rs`'s D488 gate, and guards the
+/// recalibration itself with a comparison instead: the shipped board must sit
+/// closer to the recording than PR 7's did by more than its own floor.
+pub const KNOWN_GAP: [(Statistic, &[Register]); 1] =
+    [(Statistic::Body, &[Register::Tenor, Register::Treble])];
+
+/// What one note reads.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reading {
+    pub level_db: f64,
+    pub strike_hf_db: f64,
+    pub body_db: f64,
+}
+
+fn db(x: f64) -> f64 {
+    10.0 * x.max(1e-30).log10()
+}
+
+fn slice(mono: &[f32], sample_rate: f64, (a, b): (f64, f64)) -> &[f32] {
+    let lo = ((a * sample_rate) as usize).min(mono.len());
+    let hi = ((b * sample_rate) as usize).min(mono.len());
+    &mono[lo..hi]
+}
+
+/// The Hann-windowed power spectrum of `x`, DC first, with the bin spacing.
+fn power(x: &[f32], sample_rate: f64) -> (Vec<f64>, f64) {
+    let n = x.len().max(2);
+    let mut buf: Vec<Complex<f64>> = (0..n)
+        .map(|i| {
+            let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos();
+            Complex::new(f64::from(x.get(i).copied().unwrap_or(0.0)) * w, 0.0)
+        })
+        .collect();
+    FftPlanner::new().plan_fft_forward(n).process(&mut buf);
+    let half = n / 2 + 1;
+    (
+        buf[..half].iter().map(|c| c.norm_sqr()).collect(),
+        sample_rate / n as f64,
+    )
+}
+
+fn band(p: &[f64], spacing: f64, lo: f64, hi: f64) -> f64 {
+    p.iter()
+        .enumerate()
+        .filter(|(i, _)| {
+            let f = *i as f64 * spacing;
+            f >= lo && f < hi
+        })
+        .map(|(_, v)| v)
+        .sum()
+}
+
+/// Reads one note whose onset is the first sample of `mono`.
+pub fn read(mono: &[f32], sample_rate: f64) -> Reading {
+    let head = slice(mono, sample_rate, LEVEL_S);
+    let level = head
+        .iter()
+        .map(|&x| f64::from(x) * f64::from(x))
+        .sum::<f64>()
+        / head.len().max(1) as f64;
+    let (strike, ds) = power(slice(mono, sample_rate, STRIKE_S), sample_rate);
+    let (body, db_) = power(slice(mono, sample_rate, BODY_S), sample_rate);
+    let nyquist = sample_rate / 2.0 + 1.0;
+    Reading {
+        level_db: db(level),
+        strike_hf_db: db(band(&strike, ds, STRIKE_SPLIT_HZ, nyquist)
+            / band(&strike, ds, FLOOR_HZ, nyquist).max(1e-30)),
+        body_db: db(band(&body, db_, BODY_BAND.0, BODY_BAND.1)
+            / band(&body, db_, FLOOR_HZ, nyquist).max(1e-30)),
+    }
+}
+
+/// Reads one note from wherever its onset is, by the crate's own detector
+/// ([`detect_onset`]), applied the same way to both sides.
+pub fn read_from_onset(mono: &[f32], sample_rate: f64) -> Reading {
+    let onset = detect_onset(mono, sample_rate);
+    let skip = ((onset * sample_rate).round() as usize).min(mono.len());
+    read(&mono[skip..], sample_rate)
+}
+
+/// One recorded key at one velocity: the engine, the recording, and the
+/// recording's neighbouring layer.
+#[derive(Clone, Copy, Debug)]
+pub struct Cell {
+    pub key: u8,
+    pub velocity: u8,
+    pub engine: Reading,
+    pub recording: Reading,
+    pub take: Reading,
+}
+
+/// One gated number and its bar.
+#[derive(Clone, Copy, Debug)]
+pub struct Verdict {
+    pub statistic: Statistic,
+    pub register: Register,
+    /// Register mean over every velocity, engine minus recording, dB.
+    pub value: f64,
+    /// The register's own mean take-to-take distance, dB.
+    pub floor: f64,
+    pub bar: f64,
+    pub pass: bool,
+}
+
+/// Every cell of a run, with the arithmetic the report and the gate share.
+#[derive(Clone, Debug)]
+pub struct Board {
+    pub cells: Vec<Cell>,
+    /// The common level offset at each velocity, engine minus recording: the
+    /// median over that velocity's cells, `(velocity, dB)`.
+    pub offset_db: Vec<(u8, f64)>,
+    /// The same for the neighbouring layer against the recording.
+    pub take_offset_db: Vec<(u8, f64)>,
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    if v.is_empty() {
+        return f64::NAN;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).expect("finite readings"));
+    let n = v.len();
+    if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        0.5 * (v[n / 2 - 1] + v[n / 2])
+    }
+}
+
+fn mean(v: impl Iterator<Item = f64>) -> Option<f64> {
+    let (s, n) = v.fold((0.0, 0usize), |(s, n), x| (s + x, n + 1));
+    (n > 0).then(|| s / n as f64)
+}
+
+impl Board {
+    pub fn new(cells: Vec<Cell>) -> Board {
+        let mut velocities: Vec<u8> = cells.iter().map(|c| c.velocity).collect();
+        velocities.sort_unstable();
+        velocities.dedup();
+        let per_velocity = |side: fn(&Cell) -> f64| -> Vec<(u8, f64)> {
+            velocities
+                .iter()
+                .map(|&v| {
+                    let at: Vec<f64> = cells
+                        .iter()
+                        .filter(|c| c.velocity == v)
+                        .map(|c| side(c) - c.recording.level_db)
+                        .collect();
+                    (v, median(at))
+                })
+                .collect()
+        };
+        let offset_db = per_velocity(|c| c.engine.level_db);
+        let take_offset_db = per_velocity(|c| c.take.level_db);
+        Board {
+            cells,
+            offset_db,
+            take_offset_db,
+        }
+    }
+
+    fn offset_at(table: &[(u8, f64)], velocity: u8) -> f64 {
+        table
+            .iter()
+            .find(|(v, _)| *v == velocity)
+            .map_or(f64::NAN, |(_, o)| *o)
+    }
+
+    /// Engine minus recording for one cell; the level with its velocity's
+    /// common offset out, so that what is left is the register's tilt against
+    /// the rest of the compass at that dynamic and not the two instruments'
+    /// velocity laws (see [`Board::dynamics`]).
+    pub fn error(&self, cell: &Cell, statistic: Statistic) -> f64 {
+        let d = statistic.of(&cell.engine) - statistic.of(&cell.recording);
+        if statistic == Statistic::Level {
+            d - Self::offset_at(&self.offset_db, cell.velocity)
+        } else {
+            d
+        }
+    }
+
+    /// The neighbouring layer minus the recording for one cell, treated the
+    /// same way as the engine.
+    pub fn take_error(&self, cell: &Cell, statistic: Statistic) -> f64 {
+        let d = statistic.of(&cell.take) - statistic.of(&cell.recording);
+        if statistic == Statistic::Level {
+            d - Self::offset_at(&self.take_offset_db, cell.velocity)
+        } else {
+            d
+        }
+    }
+
+    /// The common offset at each velocity relative to their mean, dB: how much
+    /// louder the engine gets from one velocity to the next than **the
+    /// reference player** does. Reported and never gated, because the player's
+    /// side of it is a convention and not the piano — the repo's sampler reads
+    /// Salamander's `amp_veltrack=73` as `(v/127)^1.46` (`sampler.rs`), sfizz
+    /// reads the same opcode as `1 - 0.73 (1 - (v/127)^2)`, and between
+    /// velocity 30 and 90 the two disagree by 7.7 dB.
+    pub fn dynamics(&self) -> Vec<(u8, f64)> {
+        let m = mean(self.offset_db.iter().map(|(_, o)| *o)).unwrap_or(0.0);
+        self.offset_db.iter().map(|&(v, o)| (v, o - m)).collect()
+    }
+
+    fn of(&self, register: Register, velocity: Option<u8>) -> impl Iterator<Item = &Cell> {
+        self.cells.iter().filter(move |c| {
+            Register::of(c.key) == register && velocity.map_or(true, |v| c.velocity == v)
+        })
+    }
+
+    /// Register mean, engine minus recording, at one velocity or over all.
+    pub fn mean(
+        &self,
+        register: Register,
+        velocity: Option<u8>,
+        statistic: Statistic,
+    ) -> Option<f64> {
+        mean(
+            self.of(register, velocity)
+                .map(|c| self.error(c, statistic)),
+        )
+    }
+
+    /// The register's mean take-to-take distance for a statistic.
+    pub fn floor(&self, register: Register, statistic: Statistic) -> Option<f64> {
+        mean(
+            self.of(register, None)
+                .map(|c| self.take_error(c, statistic).abs()),
+        )
+    }
+
+    pub fn velocities(&self) -> Vec<u8> {
+        let mut v: Vec<u8> = self.cells.iter().map(|c| c.velocity).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    fn judge(&self, columns: &[(Statistic, &[Register])]) -> Vec<Verdict> {
+        let mut out = Vec::new();
+        for &(statistic, registers) in columns {
+            for &register in registers {
+                let (Some(value), Some(floor)) = (
+                    self.mean(register, None, statistic),
+                    self.floor(register, statistic),
+                ) else {
+                    continue;
+                };
+                let bar = (BAR_FACTOR * floor).max(MIN_BAR_DB);
+                out.push(Verdict {
+                    statistic,
+                    register,
+                    value,
+                    floor,
+                    bar,
+                    pass: value.abs() <= bar,
+                });
+            }
+        }
+        out
+    }
+
+    /// The gate: every (column, register) of [`GATED`] that has cells.
+    pub fn verdicts(&self) -> Vec<Verdict> {
+        self.judge(&GATED)
+    }
+
+    /// The same bars on [`KNOWN_GAP`]'s columns, reported and not gated.
+    pub fn known_gaps(&self) -> Vec<Verdict> {
+        self.judge(&KNOWN_GAP)
+    }
+
+    /// The whole board as text: per-velocity rows, register means, floors and
+    /// the verdicts.
+    pub fn report(&self) -> String {
+        use std::fmt::Write;
+        let vels = self.velocities();
+        let mut s = String::new();
+        let _ = writeln!(
+            s,
+            "engine minus recording, dB; the level column has each velocity's common offset \
+             removed (the two instruments' gains and velocity laws, nobody's error)"
+        );
+        let _ = write!(
+            s,
+            "common level offset by velocity, re its mean (not gated):"
+        );
+        for (v, o) in self.dynamics() {
+            let _ = write!(s, "  v{v} {o:+.2}");
+        }
+        let _ = writeln!(s);
+        for statistic in Statistic::ALL {
+            let _ = writeln!(s, "\n{}", statistic.name());
+            let _ = write!(s, "{:>14}", "register");
+            for v in &vels {
+                let _ = write!(s, "{:>8}", format!("v{v}"));
+            }
+            let _ = writeln!(s, "{:>8}{:>8}{:>8}", "all", "floor", "keys");
+            for register in Register::ALL {
+                let keys = {
+                    let mut k: Vec<u8> = self.of(register, None).map(|c| c.key).collect();
+                    k.dedup();
+                    k.len()
+                };
+                if keys == 0 {
+                    continue;
+                }
+                let _ = write!(s, "{:>14}", register.name());
+                for &v in &vels {
+                    match self.mean(register, Some(v), statistic) {
+                        Some(x) => {
+                            let _ = write!(s, "{x:>+8.2}");
+                        }
+                        None => {
+                            let _ = write!(s, "{:>8}", "-");
+                        }
+                    }
+                }
+                let all = self.mean(register, None, statistic).unwrap_or(f64::NAN);
+                let floor = self.floor(register, statistic).unwrap_or(f64::NAN);
+                let _ = writeln!(s, "{all:>+8.2}{floor:>8.2}{keys:>8}");
+            }
+        }
+        let _ = writeln!(
+            s,
+            "\nverdicts (register mean over all velocities, bar = {BAR_FACTOR} x floor, at least {MIN_BAR_DB} dB):"
+        );
+        let line = |s: &mut String, v: &Verdict, fail: &str| {
+            let _ = writeln!(
+                s,
+                "  {:<28} {:<14} {:>+7.2}  bar {:>5.2} (floor {:>4.2})  {}",
+                v.statistic.name(),
+                v.register.name(),
+                v.value,
+                v.bar,
+                v.floor,
+                if v.pass { "pass" } else { fail }
+            );
+        };
+        for v in self.verdicts() {
+            line(&mut s, &v, "FAIL");
+        }
+        let _ = writeln!(
+            s,
+            "known gaps (same bars, reported and not gated; see register::KNOWN_GAP):"
+        );
+        for v in self.known_gaps() {
+            line(&mut s, &v, "over");
+        }
+        s
+    }
+}
+
+/// Renders and reads every recorded key of `sfz` at every one of `velocities`,
+/// on the engine with `preset` and on the reference player, and returns the
+/// board.
+///
+/// Reference renders are cached under [`cache::reference_dir`] of the
+/// library's own directory, keyed like `piano-tuner level`'s; engine renders
+/// through [`EngineRenders`] when `engine_cache` is given. Both are optional
+/// speed: a miss renders, and the board is the same bytes either way.
+pub fn measure(
+    preset: &Preset,
+    sfz: &Path,
+    velocities: &[u8],
+    engine_cache: &EngineRenders,
+) -> Result<Board> {
+    let library = SampleLibrary::from_sfz(sfz)?;
+    let layers = VelocityLayers::from_library(&library)?;
+    let mut keys: Vec<u8> = library.keys().collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let data = sfz.parent().unwrap_or_else(|| Path::new("data/salamander"));
+    let reference_cache = cache::reference_dir(data);
+    let mut base = Fingerprint::new();
+    base.str("register/reference")
+        .u64(u64::from(SAMPLER_VERSION))
+        .file(sfz)?
+        .u64(u64::from(SAMPLE_RATE))
+        .f64(REFERENCE_S);
+
+    let jobs: Vec<(u8, u8)> = keys
+        .iter()
+        .flat_map(|&k| velocities.iter().map(move |&v| (k, v)))
+        .collect();
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(jobs.len().max(1));
+    let chunk = jobs.len().div_ceil(threads).max(1);
+    let sr = f64::from(SAMPLE_RATE);
+
+    let results: Vec<Result<Vec<Cell>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = jobs
+            .chunks(chunk)
+            .map(|part| {
+                let base = base;
+                let reference_cache = &reference_cache;
+                let layers = &layers;
+                scope.spawn(move || -> Result<Vec<Cell>> {
+                    let mut sampler = Sampler::new(sfz)?;
+                    let mut out = Vec::with_capacity(part.len());
+                    for &(key, velocity) in part {
+                        let mut reference = |vel: u8| -> Result<Reading> {
+                            let mut print = base;
+                            print.u64(u64::from(key)).u64(u64::from(vel));
+                            let path = reference_cache.join(format!(
+                                "register-key{key:03}-v{vel:03}-{}.wav",
+                                print.hex()
+                            ));
+                            let audio = cache::audio(&path, || {
+                                sampler.render(
+                                    &[TimedEvent::new(0.0, SamplerEvent::NoteOn { key, vel })],
+                                    REFERENCE_S,
+                                )
+                            })?;
+                            if sampler.cached_buffers() > 8 {
+                                sampler.clear_cache();
+                            }
+                            Ok(read_from_onset(&audio.mono(), sr))
+                        };
+                        let recording = reference(velocity)?;
+                        let take = reference(layers.alternate(velocity))?;
+                        let engine: Audio = engine_cache
+                            .note(preset, NoteSpec::new(key, velocity, RENDER_S, PREROLL));
+                        out.push(Cell {
+                            key,
+                            velocity,
+                            engine: read_from_onset(&engine.mono(), sr),
+                            recording,
+                            take,
+                        });
+                    }
+                    Ok(out)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("a register worker panicked"))
+            .collect()
+    });
+    let mut cells = Vec::with_capacity(jobs.len());
+    for r in results {
+        cells.extend(r?);
+    }
+    Ok(Board::new(cells))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SR: f64 = 48_000.0;
+
+    fn tone(hz: &[(f64, f64)], seconds: f64) -> Vec<f32> {
+        (0..(seconds * SR) as usize)
+            .map(|n| {
+                let t = n as f64 / SR;
+                hz.iter()
+                    .map(|&(f, a)| a * (2.0 * std::f64::consts::PI * f * t).sin())
+                    .sum::<f64>() as f32
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_strike_share_is_the_energy_above_the_split() {
+        // Equal amplitudes at 1 kHz and 8 kHz: half the energy is above 4 kHz.
+        let r = read(&tone(&[(1_000.0, 0.5), (8_000.0, 0.5)], 0.6), SR);
+        assert!((r.strike_hf_db - db(0.5)).abs() < 0.1, "{r:?}");
+        // Nothing above the split reads as a very small share, not as zero.
+        let r = read(&tone(&[(1_000.0, 0.5)], 0.6), SR);
+        assert!(r.strike_hf_db < -60.0, "{r:?}");
+    }
+
+    #[test]
+    fn the_body_share_is_the_band_under_the_note() {
+        // 100 Hz at a tenth of the amplitude of 500 Hz: -20 dB of the energy.
+        let r = read(&tone(&[(100.0, 0.05), (500.0, 0.5)], 0.6), SR);
+        assert!((r.body_db - (db(0.01) - db(1.01))).abs() < 0.1, "{r:?}");
+    }
+
+    #[test]
+    fn the_level_is_scale_equivariant_and_the_shares_are_scale_invariant() {
+        let x = tone(&[(220.0, 0.3), (5_000.0, 0.05), (120.0, 0.02)], 0.6);
+        let y: Vec<f32> = x.iter().map(|v| v * 0.5).collect();
+        let (a, b) = (read(&x, SR), read(&y, SR));
+        assert!((a.level_db - b.level_db - db(4.0)).abs() < 1e-6);
+        assert!((a.strike_hf_db - b.strike_hf_db).abs() < 1e-9);
+        assert!((a.body_db - b.body_db).abs() < 1e-9);
+    }
+
+    fn cell(key: u8, velocity: u8, e: (f64, f64, f64), r: (f64, f64, f64)) -> Cell {
+        let reading = |(level_db, strike_hf_db, body_db)| Reading {
+            level_db,
+            strike_hf_db,
+            body_db,
+        };
+        Cell {
+            key,
+            velocity,
+            engine: reading(e),
+            recording: reading(r),
+            take: reading((r.0 - 1.0, r.1 + 0.4, r.2 - 0.4)),
+        }
+    }
+
+    #[test]
+    fn the_common_offset_is_nobodys_error_and_a_tilt_is() {
+        // The engine is 15 dB hotter everywhere, plus a bass deficit of 5 dB.
+        let mut cells = Vec::new();
+        for key in [36u8, 60, 61, 62, 84, 85] {
+            let tilt = if key < 48 { -5.0 } else { 0.0 };
+            cells.push(cell(
+                key,
+                60,
+                (-10.0 + tilt, -20.0, -30.0),
+                (-25.0, -20.0, -30.0),
+            ));
+        }
+        let board = Board::new(cells);
+        assert!((board.offset_db[0].1 - 15.0).abs() < 1e-9);
+        assert!((board.mean(Register::Bass, None, Statistic::Level).unwrap() + 5.0).abs() < 1e-9);
+        assert!(
+            board
+                .mean(Register::Tenor, None, Statistic::Level)
+                .unwrap()
+                .abs()
+                < 1e-9
+        );
+        // The take's own offset is removed the same way, so its floor is the
+        // take's scatter and not the next layer's loudness.
+        assert!((board.take_offset_db[0].1 + 1.0).abs() < 1e-9);
+        assert!(board.floor(Register::Tenor, Statistic::Level).unwrap() < 1e-9);
+    }
+
+    #[test]
+    fn a_register_past_its_bar_fails_and_one_inside_passes() {
+        let mut cells = Vec::new();
+        for key in [60u8, 62, 64, 84, 86, 88] {
+            let hf = if key < 72 { -14.0 } else { -20.0 + 0.5 };
+            cells.push(cell(key, 45, (-20.0, hf, -30.0), (-20.0, -20.0, -30.0)));
+        }
+        let board = Board::new(cells);
+        let v = board.verdicts();
+        let find = |s, r| {
+            *v.iter()
+                .find(|x| x.statistic == s && x.register == r)
+                .unwrap()
+        };
+        // Floor 0.4 -> bar max(0.5, 1.0) = 1.0.
+        let tenor = find(Statistic::StrikeHf, Register::Tenor);
+        assert!(
+            (tenor.bar - MIN_BAR_DB).abs() < 1e-9 && !tenor.pass,
+            "{tenor:?}"
+        );
+        assert!(find(Statistic::StrikeHf, Register::Treble).pass);
+    }
+}
