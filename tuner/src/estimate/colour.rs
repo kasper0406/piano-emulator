@@ -39,12 +39,15 @@
 //! and the correction is drawn **smoothly** through them in log frequency,
 //! from zero at [`ANCHOR_HZ`] ([`correction_db`]): the row is a vector of
 //! multipliers on the engine's own excitation, so a cell scaled by
-//! `10^(-e/20)` moves its partial's share by `-e` to first order, and a smooth
-//! curve leaves the texture draw's partial-to-partial roughness where that
-//! stage closed it, where a step per group would add to it at every edge. The
-//! row is extended to the highest partial a correction reaches, but never past
-//! the key's bank or [`MAX_ROW_CELLS`](crate::estimate::shaping::MAX_ROW_CELLS),
-//! and nothing under [`ANCHOR_HZ`] is touched.
+//! `10^(-e/20)` moves its partial's share by `-e` to first order, and a
+//! continuous curve adds no step at a group's edge, where a step per group
+//! would add one to the texture draw's partial-to-partial roughness at every
+//! edge. Continuous is not small: between two partials an octave apart the
+//! curve moves them as differently as their groups' targets ask, and the
+//! roughness of a closed row can rise (`DECISIONS.md` 544). The row is extended
+//! to every partial of the key's bank, but never past
+//! [`MAX_ROW_CELLS`](crate::estimate::shaping::MAX_ROW_CELLS), and nothing
+//! under [`ANCHOR_HZ`] is touched.
 
 use rustfft::{num_complex::Complex64, FftPlanner};
 
@@ -212,8 +215,8 @@ pub fn group_errors(
     std::array::from_fn(|g| Some(group_db(rendered_db, &groups[g])? - target[g]?))
 }
 
-/// Where the correction is anchored at zero, Hz: half an octave under the
-/// lowest band edge. Below it no cell is touched.
+/// Where the correction is anchored at zero, Hz: an octave under the lowest
+/// band edge. Below it no cell is touched.
 pub const ANCHOR_HZ: f64 = 500.0;
 
 /// The correction each partial gets, dB (already damped, sign to apply):

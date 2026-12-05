@@ -1048,15 +1048,20 @@ impl UpperBoard {
             for &register in registers {
                 for &band in bands {
                     for &window in windows {
-                        let (Some(value), Some(floor)) = (
-                            self.mean(register, None, Keys::All, band, window),
-                            self.floor(register, None, band, window),
-                        ) else {
-                            continue;
-                        };
-                        let bar = (BAR_FACTOR * floor).max(MIN_BAR_DB);
-                        let read = self.count(register, None, Keys::All, band, window);
                         let cells = self.select(register, None, Keys::All).count();
+                        if cells == 0 {
+                            // Not on this board (a library that starts above
+                            // the register): nothing to judge.
+                            continue;
+                        }
+                        let read = self.count(register, None, Keys::All, band, window);
+                        // A register on the board that read nothing is a
+                        // failing verdict, not a missing one.
+                        let value = self
+                            .mean(register, None, Keys::All, band, window)
+                            .unwrap_or(f64::NAN);
+                        let floor = self.floor(register, None, band, window).unwrap_or(f64::NAN);
+                        let bar = (BAR_FACTOR * floor).max(MIN_BAR_DB);
                         out.push(UpperVerdict {
                             register,
                             band,
@@ -1066,7 +1071,7 @@ impl UpperBoard {
                             bar,
                             read,
                             cells,
-                            pass: value.abs() <= bar && read == cells,
+                            pass: read == cells && value.abs() <= bar,
                         });
                     }
                 }
@@ -1482,5 +1487,11 @@ mod tests {
             assert_eq!((v.read, v.cells), (1, 2));
             assert!(!v.pass);
         }
+        // A register that read nothing at all still gets its verdicts, failing.
+        let mut dark = upper_cell(73, false, -10.0, -20.0, -19.0);
+        dark.engine.share_db = [[f64::NAN; 3]; 3];
+        let v = UpperBoard { cells: vec![dark] }.verdicts();
+        assert_eq!(v.len(), 4);
+        assert!(v.iter().all(|v| !v.pass && v.read == 0 && v.cells == 1));
     }
 }

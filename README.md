@@ -414,7 +414,9 @@ keys either side, interpolated in key, with a correction that is continuous in l
 covers every partial of the key's bank — continuous, not small: where neighbouring partials are an
 octave apart the closure can move them very differently (G5's partial 2 by −34 dB, its partial 1 by
 +1), and A#6's row reads rougher than it did; the key's level is put back where the level stage left it,
-read the way that stage reads it. Recorded keys are not touched. Through the piece the 4-8 kHz share
+read the way that stage reads it. Recorded keys are not touched. Unlike the other motion stages it
+does not clear its field first — it corrects the row it finds — so running it again continues the
+closure rather than repeating it; the shipped preset is one run on the finished parent. Through the piece the 4-8 kHz share
 goes from +12.5 to −0.9 dB of the sampled library's; 2-4 kHz goes from −1.0 to −2.8 and 8-16 kHz
 from +14.3 to +11.7, the top octave's decay, which no stage fits yet. A key the draw left with no row and
 this stage writes one for is added to `notes.synthesized_texture`, because the texture stage clears
