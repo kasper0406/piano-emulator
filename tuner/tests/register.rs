@@ -268,7 +268,7 @@ fn the_body_band_under_the_note_is_inside_its_bar() {
 /// drawn row with no tilt of its own leaves standing (`DECISIONS.md` 286), and
 /// it is the instrument the texture stage shipped before the colour stage:
 /// the parent of this change read +4.74 dB in the treble's 4-8 kHz over
-/// 0-30 ms on this board, and this one reads +3.89.
+/// 0-30 ms on this board, and this one reads +3.86.
 fn without_unmeasured_rows(mut preset: Preset) -> Preset {
     let drawn = preset.notes.synthesized_texture.clone();
     assert!(

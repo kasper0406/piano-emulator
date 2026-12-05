@@ -48,7 +48,11 @@
 //! 6. **The unsampled keys' colour** — the drawn rows' octave balance over the
 //!    first 100 ms, closed on the render against the recorded keys either side
 //!    (`super::colour`, `DECISIONS.md` 544). After the texture, because the
-//!    texture stage redraws the rows it corrects.
+//!    texture stage redraws the rows it corrects. **Opt-in**: it runs only
+//!    when `--stage colour` names it, because whether a library's unsampled
+//!    keys should be closed on recorded neighbours that are themselves wrong is
+//!    a per-preset decision (`DECISIONS.md` 546: not on concert-grand-d or
+//!    upright-parlour).
 //!
 //! Without `--out` it measures and prints and writes nothing.
 //! `--draw-over-measured` is item 290's control and not a way to build an
@@ -614,8 +618,9 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // ---- 6. the unsampled keys' colour, closed on the render ----------------
-    // Not under item 290's control, which leaves the unsampled keys bare.
-    if wants("colour") && !draw_over_measured {
+    // Opt-in (named, never by default), and not under item 290's control,
+    // which leaves the unsampled keys bare.
+    if stages.iter().any(|s| s == "colour") && !draw_over_measured {
         super::colour::close_colour(&mut preset, &library, &only);
     }
 

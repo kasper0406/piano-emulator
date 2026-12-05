@@ -941,6 +941,11 @@ pub struct UpperVerdict {
     /// The mean absolute take-to-take distance over the same cells.
     pub floor: f64,
     pub bar: f64,
+    /// How many of the register's cells the mean read, and how many there are:
+    /// a verdict that did not read every one of them does not pass, so a key
+    /// that rendered or recorded nothing cannot drop out of a passing mean.
+    pub read: usize,
+    pub cells: usize,
     pub pass: bool,
 }
 
@@ -1050,6 +1055,8 @@ impl UpperBoard {
                             continue;
                         };
                         let bar = (BAR_FACTOR * floor).max(MIN_BAR_DB);
+                        let read = self.count(register, None, Keys::All, band, window);
+                        let cells = self.select(register, None, Keys::All).count();
                         out.push(UpperVerdict {
                             register,
                             band,
@@ -1057,7 +1064,9 @@ impl UpperBoard {
                             value,
                             floor,
                             bar,
-                            pass: value.abs() <= bar,
+                            read,
+                            cells,
+                            pass: value.abs() <= bar && read == cells,
                         });
                     }
                 }
@@ -1145,14 +1154,19 @@ impl UpperBoard {
         let line = |s: &mut String, v: &UpperVerdict, fail: &str| {
             let _ = writeln!(
                 s,
-                "  {:<14} {:<10} {:<10} {:>+7.2}  bar {:>5.2} (floor {:>4.2})  {}",
+                "  {:<14} {:<10} {:<10} {:>+7.2}  bar {:>5.2} (floor {:>4.2})  {}{}",
                 v.register.name(),
                 band_name(v.band),
                 window_name(v.window),
                 v.value,
                 v.bar,
                 v.floor,
-                if v.pass { "pass" } else { fail }
+                if v.pass { "pass" } else { fail },
+                if v.read < v.cells {
+                    format!("  (read {} of {} cells)", v.read, v.cells)
+                } else {
+                    String::new()
+                }
             );
         };
         let _ = writeln!(
@@ -1449,5 +1463,24 @@ mod tests {
             .iter()
             .all(|v| v.register == Register::Treble && !v.pass && (v.bar - 1.25).abs() < 1e-12));
         assert!(board.mean(Register::Tenor, None, Keys::All, 1, 0).is_none());
+    }
+
+    #[test]
+    fn an_upper_verdict_that_did_not_read_every_cell_does_not_pass() {
+        // The recorded key is on its recording; the unsampled one rendered
+        // nothing. The mean over what was read is 0 dB, inside any bar, and the
+        // verdict must still not pass.
+        let mut silent = upper_cell(73, false, f64::NEG_INFINITY, -20.0, -19.0);
+        silent.engine.share_db = [[f64::NAN; 3]; 3];
+        let board = UpperBoard {
+            cells: vec![upper_cell(72, true, -20.0, -20.0, -21.0), silent],
+        };
+        let v = board.verdicts();
+        assert_eq!(v.len(), 4);
+        for v in &v {
+            assert!(v.value.abs() < 1e-12 && v.value.abs() <= v.bar);
+            assert_eq!((v.read, v.cells), (1, 2));
+            assert!(!v.pass);
+        }
     }
 }

@@ -14,8 +14,10 @@
 //! piano-tuner fit <instrument.sfz> --preset <base.toml> [--out <file>]
 //! ```
 //!
-//! With no `--stage`, the six **motion** stages run in order, which is the
-//! re-entrant path and the one that builds `presets/salamander-c5.toml`:
+//! With no `--stage`, the first five **motion** stages run in order, which is
+//! the re-entrant path; the sixth, `colour`, runs only when named (it is a
+//! per-preset decision, `DECISIONS.md` 546), and `presets/salamander-c5.toml`
+//! is built with it:
 //!
 //! | stage | field |
 //! |---|---|

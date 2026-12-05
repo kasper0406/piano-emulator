@@ -19,18 +19,23 @@
 //! (`DECISIONS.md` 457) is not this stage's to move. [`PASSES`] closures.
 //!
 //! **What it leaves alone.** Recorded keys: their rows are measurements of
-//! themselves. Keys under C5. Everything under 1 kHz in every row except the
-//! one scalar the level pin multiplies by.
+//! themselves. Keys under C5. Everything under `ANCHOR_HZ` (500 Hz) in every
+//! row except the one scalar the level pin multiplies by; between 500 Hz and
+//! the first group's centre the correction ramps up from zero.
 //!
-//! **Order.** After `texture`, because the texture stage clears and redraws
-//! every row named in `notes.synthesized_texture` — this stage's corrections to
-//! those rows included — and before `tail`, `noise`, `mics` and `level`, which
-//! are separate commands that run after `fit` in the README's sequence.
+//! **Order, and opt-in.** It runs only when `--stage colour` names it (a
+//! per-preset decision, `DECISIONS.md` 546). After `texture`, because the
+//! texture stage clears and redraws every row named in
+//! `notes.synthesized_texture` — this stage's corrections to those rows
+//! included. In the README's sequence it runs last, on the finished preset,
+//! after `level`: it pins each key's level the way that stage reads it.
 //! Re-running it on its own output is **not** a no-op: it continues the
 //! closure, and a key whose groups had not converged moves further (a second
 //! run on the shipped preset moves D7's partial 3 by 5.5 dB). The shipped
-//! preset is one run from the texture stage's output, and `--stage texture
-//! --stage colour` is the re-entrant path.
+//! preset is one run on the parent's finished preset. `--stage texture
+//! --stage colour` redraws the texture first and so lands on a different
+//! closure (G5 reads +6.1 / +4.5 dB at 1-2 / 8-16 kHz that way, against the
+//! shipped +2.1 / +2.5).
 //!
 //! **Which keys.** A key is protected if the library declares it at all, at
 //! any velocity, whether or not its recording could be read: a measured row is

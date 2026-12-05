@@ -62,10 +62,11 @@ the preset factory, in the order the stages run:
         stage 1: everything an isolated recorded note identifies, over a
         whole sample library
   fit <instrument.sfz> --preset <base.toml> [--out <f>] [--stage <name>]...
-        stage 2, the per-note fits. Stages, in order, and all six run when
-        --stage is not given: false_beat, strike_direction, detune,
-        partial_gains, texture, colour. --stage partials is the seventh and
-        runs alone: it is not re-entrant and is fitted from the survey base.
+        stage 2, the per-note fits. Stages, in order, and the first five run
+        when --stage is not given: false_beat, strike_direction, detune,
+        partial_gains, texture, colour (opt-in: only when named).
+        --stage partials is the seventh and runs alone: it is not
+        re-entrant and is fitted from the survey base.
         Also: --key <n>, --draw-over-measured (motion stages);
         --keys <a,b,..>, --cache <dir> (partials).
   sympathetic <instrument.sfz> --preset <base.toml> [--out <f>]
