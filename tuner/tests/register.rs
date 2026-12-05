@@ -27,6 +27,14 @@
 //!   is what a draw that carries no colour leaves standing); and its two known
 //!   gaps, the top octave's 8-16 kHz and the tenor's 2-4 kHz.
 //!
+//! * **the presence board** (`DECISIONS.md` 564) — every recorded key from A1
+//!   up, read **per channel** (each channel's power summed, never the
+//!   fold-down): the 2-5 kHz share of the strike, tenor and treble, as the
+//!   mean over keys and velocities of |engine - recording|, inside a bar from
+//!   the same take-to-take floor; its falsification, the same instrument with
+//!   every row from A1 up taken back out (the engine's own colour and decay);
+//!   and the sustain as a known gap.
+//!
 //! Every test skips when `data/salamander` is not in the tree, like every other
 //! test that needs the library, and is `#[cfg_attr(debug_assertions, ignore)]`
 //! like `tuner/tests/calibration.rs`'s gates: a board of 150 engine notes is a
@@ -37,8 +45,9 @@ use std::sync::OnceLock;
 
 use piano_emulator::preset::{Preset, RegisterVelocityCurve, VelocityCurve};
 use piano_tuner::register::{
-    body_band, measure_uncached, measure_upper_uncached, Board, Keys, Register, Statistic,
-    UpperBoard, UPPER_BANDS_HZ, UPPER_LOWEST_KEY, UPPER_WINDOWS_S, VELOCITIES,
+    body_band, measure_presence_uncached, measure_uncached, measure_upper_uncached,
+    presence_column_name, Board, Keys, PresenceBoard, PresenceVerdict, Register, Statistic,
+    UpperBoard, PRESENCE_LOWEST_KEY, UPPER_BANDS_HZ, UPPER_LOWEST_KEY, UPPER_WINDOWS_S, VELOCITIES,
 };
 
 fn repo() -> PathBuf {
@@ -441,4 +450,132 @@ fn known_gap(register: Register) {
     for v in gaps {
         assert!(v.pass, "{}\n{report}", verdict_line(&v));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Each recorded key's presence, per channel (`DECISIONS.md` 564)
+// ---------------------------------------------------------------------------
+
+/// The shipped preset with every key's `partial_gains` and
+/// `partial_sigma_scale` row from [`PRESENCE_LOWEST_KEY`] up taken back out:
+/// the engine's own colour and decay at every key the presence stage closes.
+fn without_presence_rows(mut preset: Preset) -> Preset {
+    for key in PRESENCE_LOWEST_KEY..=piano_emulator::types::HIGHEST_KEY {
+        let i = usize::from(key - 21);
+        for table in [&mut preset.notes.partial_gains, &mut preset.notes.partial_sigma_scale] {
+            if let Some(row) = table.get_mut(i) {
+                row.clear();
+            }
+        }
+    }
+    preset.validate().expect("taking rows out is still legal");
+    preset
+}
+
+fn presence(preset: &Preset) -> PresenceBoard {
+    let sfz = sfz().expect("checked by the caller");
+    measure_presence_uncached(preset, &sfz, &VELOCITIES).expect("the presence board measures")
+}
+
+fn shipped_presence() -> Option<&'static PresenceBoard> {
+    static BOARD: OnceLock<Option<PresenceBoard>> = OnceLock::new();
+    BOARD
+        .get_or_init(|| sfz().map(|_| presence(&shipped_preset())))
+        .as_ref()
+}
+
+fn bare_presence() -> Option<&'static PresenceBoard> {
+    static BOARD: OnceLock<Option<PresenceBoard>> = OnceLock::new();
+    BOARD
+        .get_or_init(|| sfz().map(|_| presence(&without_presence_rows(shipped_preset()))))
+        .as_ref()
+}
+
+fn presence_line(v: &PresenceVerdict) -> String {
+    format!(
+        "{} {}: mean |engine - recording| {:.2} dB (signed {:+.2}) over {} cells against a bar of {:.2}",
+        v.register.name(),
+        presence_column_name(v.column),
+        v.value,
+        v.signed,
+        v.read,
+        v.bar
+    )
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+fn every_recorded_keys_strike_presence_is_inside_its_bar() {
+    let Some(board) = shipped_presence() else {
+        eprintln!("no data/salamander in this tree; skipping the presence gate");
+        return;
+    };
+    let report = board.report();
+    println!("{report}");
+    // Every recorded key from A1 up at every velocity: Salamander records
+    // every third key, 26 of them from A1.
+    assert_eq!(board.cells.len(), 26 * VELOCITIES.len(), "{report}");
+    let verdicts = board.verdicts();
+    assert_eq!(verdicts.len(), 2, "{report}");
+    for v in &verdicts {
+        // every key of the register at every velocity is read
+        let cells = board
+            .cells
+            .iter()
+            .filter(|c| Register::of(c.key) == v.register)
+            .count();
+        assert_eq!(v.read, cells, "{}\n{report}", presence_line(v));
+    }
+    let failed: Vec<String> = verdicts.iter().filter(|v| !v.pass).map(presence_line).collect();
+    assert!(failed.is_empty(), "{}\n{report}", failed.join("\n"));
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+fn the_presence_gate_fails_on_the_engines_own_colour() {
+    let Some(board) = bare_presence() else {
+        eprintln!("no data/salamander in this tree; skipping the presence falsification");
+        return;
+    };
+    let report = board.report();
+    println!("{report}");
+    let verdicts = board.verdicts();
+    assert_eq!(verdicts.len(), 2, "{report}");
+    for v in verdicts {
+        // read, and over the bar: a register that read nothing also fails, and
+        // would show nothing about the rows
+        let cells = board
+            .cells
+            .iter()
+            .filter(|c| Register::of(c.key) == v.register)
+            .count();
+        assert_eq!(v.read, cells, "{}\n{report}", presence_line(&v));
+        assert!(
+            v.value > v.bar,
+            "the engine's own colour passes the presence gate at {}, so the board does \
+             not test what it was written for\n{report}",
+            presence_line(&v)
+        );
+    }
+}
+
+#[test]
+#[ignore = "DECISIONS.md 564 known gap: the 2-5 kHz share of the sustain (200-1000 ms) reads a mean |engine - recording| of 5.87 dB in the tenor and 4.39 in the treble against bars of 2.25 and 1.76 (signed -4.86 and -0.21): one gain and one rate per partial cannot follow the recordings' decay shape, and one row cannot follow the engine's velocity law of colour (darker than the recording at soft velocities, brighter at loud). Run with --ignored --release to read the current distance"]
+fn every_recorded_keys_sustain_presence_is_inside_its_bar() {
+    let Some(board) = shipped_presence() else {
+        eprintln!("no data/salamander in this tree; skipping the known gap");
+        return;
+    };
+    let report = board.report();
+    let sustain_2_5k = piano_tuner::register::PRESENCE_PER_WINDOW + 1;
+    let failed: Vec<String> = board
+        .all()
+        .into_iter()
+        .filter(|v| {
+            v.column == sustain_2_5k && matches!(v.register, Register::Tenor | Register::Treble)
+        })
+        .filter(|v| !v.pass)
+        .map(|v| presence_line(&v))
+        .collect();
+    assert!(failed.is_empty(), "{}\n{report}", failed.join("\n"));
 }

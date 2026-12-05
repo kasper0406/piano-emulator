@@ -693,7 +693,8 @@ fn measure_with(
         velocities,
         engine_cache,
         reference_cached,
-        read_from_onset,
+        (RENDER_S, REFERENCE_S),
+        |audio, sr, key| read_from_onset(&audio.mono(), sr, key),
     )?
     .into_iter()
     .map(|(key, velocity, [engine, recording, take])| Cell {
@@ -731,7 +732,8 @@ fn render_cells<R: Send>(
     velocities: &[u8],
     engine_cache: &EngineRenders,
     reference_cached: bool,
-    reader: fn(&[f32], f64, u8) -> R,
+    (engine_s, reference_s): (f64, f64),
+    reader: fn(&Audio, f64, u8) -> R,
 ) -> Result<Vec<(u8, u8, [R; 3])>> {
     check_velocities(velocities)?;
     let mut velocities = velocities.to_vec();
@@ -748,7 +750,7 @@ fn render_cells<R: Send>(
         .u64(u64::from(SAMPLER_VERSION))
         .file(sfz)?
         .u64(u64::from(SAMPLE_RATE))
-        .f64(REFERENCE_S);
+        .f64(reference_s);
 
     let jobs: Vec<(u8, u8)> = keys
         .iter()
@@ -782,7 +784,7 @@ fn render_cells<R: Send>(
                             let mut render = || {
                                 sampler.render(
                                     &[TimedEvent::new(0.0, SamplerEvent::NoteOn { key, vel })],
-                                    REFERENCE_S,
+                                    reference_s,
                                 )
                             };
                             let audio = if reference_cached {
@@ -793,16 +795,16 @@ fn render_cells<R: Send>(
                             if sampler.cached_buffers() > 8 {
                                 sampler.clear_cache();
                             }
-                            Ok(reader(&audio.mono(), sr, key))
+                            Ok(reader(&audio, sr, key))
                         };
                         let recording = reference(velocity)?;
                         let take = reference(layers.alternate(velocity))?;
                         let engine: Audio = engine_cache
-                            .note(preset, NoteSpec::new(key, velocity, RENDER_S, PREROLL));
+                            .note(preset, NoteSpec::new(key, velocity, engine_s, PREROLL));
                         out.push((
                             key,
                             velocity,
-                            [reader(&engine.mono(), sr, key), recording, take],
+                            [reader(&engine, sr, key), recording, take],
                         ));
                     }
                     Ok(out)
@@ -1231,7 +1233,8 @@ fn measure_upper_with(
         velocities,
         engine_cache,
         reference_cached,
-        read_upper,
+        (RENDER_S, REFERENCE_S),
+        |audio, sr, key| read_upper(&audio.mono(), sr, key),
     )?
     .into_iter()
     .map(|(key, velocity, [engine, recording, take])| UpperCell {
@@ -1244,6 +1247,429 @@ fn measure_upper_with(
     })
     .collect();
     Ok(UpperBoard { cells })
+}
+
+// ---------------------------------------------------------------------------
+// Each recorded key's presence, per channel
+// ---------------------------------------------------------------------------
+
+/// The presence board's bands, Hz: the four the per-key complaint of
+/// `DECISIONS.md` 560 was stated in.
+pub const PRESENCE_BANDS_HZ: [(f64, f64); 4] = [
+    (1_000.0, 2_000.0),
+    (2_000.0, 5_000.0),
+    (5_000.0, 8_000.0),
+    (8_000.0, 16_000.0),
+];
+
+/// The windows, seconds from the note's own onset: the strike and the sustain.
+pub const PRESENCE_WINDOWS_S: [(f64, f64); 2] = [(0.0, 0.1), (0.2, 1.0)];
+
+/// The low partials whose level re the fundamental is read: partials 2-4.
+pub const PRESENCE_RATIOS: usize = 3;
+
+/// Columns per window: the bands, then partials 2-4 re partial 1.
+pub const PRESENCE_PER_WINDOW: usize = PRESENCE_BANDS_HZ.len() + PRESENCE_RATIOS;
+
+/// Every column of the board: `window * PRESENCE_PER_WINDOW + i`.
+pub const PRESENCE_COLUMNS: usize = PRESENCE_WINDOWS_S.len() * PRESENCE_PER_WINDOW;
+
+/// The lowest key read: A1, the presence stage's own lowest key.
+pub const PRESENCE_LOWEST_KEY: u8 = 33;
+
+/// Under this share of its window, dB, a band or a partial on the
+/// **recording** is the recording's own noise (the room, the preamp) rather
+/// than the note: Salamander's sustain above 8 kHz reads -65 to -79 dB at
+/// nearly every key. A cell where the recording or its neighbouring layer is
+/// under it is not read.
+pub const PRESENCE_NOISE_DB: f64 = -60.0;
+
+/// How far a partial is looked for around `k` times the key's equal-tempered
+/// fundamental, as a fraction of that fundamental: just under half the
+/// spacing of the partials, so the stretch and inharmonicity of partials 1-4
+/// anywhere on the compass are inside it (F#7's fourth partial sits 9 % over
+/// `4 f0`, 160 cents; a 50-cent search missed it by 10 dB), and
+/// preset-independent, so the board does not look where the preset under test
+/// says to.
+const PRESENCE_SEARCH_F0: f64 = 0.45;
+
+/// Render lengths, seconds after the strike: the sustain window ends at 1 s
+/// from the onset, and the recording's onset can sit up to a few tens of
+/// milliseconds into its file.
+const PRESENCE_RENDER_S: f64 = 1.15;
+const PRESENCE_REFERENCE_S: f64 = 1.4;
+
+/// The name of one column.
+pub fn presence_column_name(column: usize) -> String {
+    let (a, b) = PRESENCE_WINDOWS_S[column / PRESENCE_PER_WINDOW];
+    let i = column % PRESENCE_PER_WINDOW;
+    let what = if i < PRESENCE_BANDS_HZ.len() {
+        let (lo, hi) = PRESENCE_BANDS_HZ[i];
+        format!("{}-{} kHz", lo / 1000.0, hi / 1000.0)
+    } else {
+        format!("p{} re p1", i - PRESENCE_BANDS_HZ.len() + 2)
+    };
+    format!("{what} {:.0}-{:.0} ms", a * 1000.0, b * 1000.0)
+}
+
+/// One note's presence: per column, the value (dB) and the share of the
+/// window that decides whether the cell is the note or the noise (dB; for a
+/// ratio, the weaker of its two partials).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PresenceReading {
+    pub value_db: [f64; PRESENCE_COLUMNS],
+    pub level_db: [f64; PRESENCE_COLUMNS],
+}
+
+/// Reads one note's presence **per channel**: every channel's Hann-windowed
+/// power spectrum summed, never the fold-down, which cancels a spaced pair's
+/// partials by up to 18 dB on Salamander (`DECISIONS.md` 560). The onset is
+/// the crate's detector on the two channels' RMS.
+pub fn read_presence(audio: &Audio, sample_rate: f64, key: u8) -> PresenceReading {
+    let channels: Vec<&[f32]> = audio.channels.iter().map(Vec::as_slice).collect();
+    read_presence_channels(&channels, sample_rate, key)
+}
+
+/// [`read_presence`] on bare channels.
+pub fn read_presence_channels(channels: &[&[f32]], sample_rate: f64, key: u8) -> PresenceReading {
+    let nan = PresenceReading {
+        value_db: [f64::NAN; PRESENCE_COLUMNS],
+        level_db: [f64::NAN; PRESENCE_COLUMNS],
+    };
+    let n = channels.iter().map(|c| c.len()).min().unwrap_or(0);
+    if n == 0 {
+        return nan;
+    }
+    let rms: Vec<f32> = (0..n)
+        .map(|i| {
+            let e: f32 = channels.iter().map(|c| c[i] * c[i]).sum::<f32>();
+            (e / channels.len() as f32).sqrt()
+        })
+        .collect();
+    let onset = detect_onset(&rms, sample_rate);
+    let skip = ((onset * sample_rate).round() as usize).min(n);
+    let f0 = 440.0 * 2f64.powf((f64::from(key) - 69.0) / 12.0);
+    let mut out = nan;
+    let mut planner = FftPlanner::<f64>::new();
+    for (w, &(a, b)) in PRESENCE_WINDOWS_S.iter().enumerate() {
+        let lo = skip + (a * sample_rate) as usize;
+        let len = ((b - a) * sample_rate) as usize;
+        if lo + len > n || len < 64 {
+            continue;
+        }
+        // Hann, zero-padded four times, each channel's power summed.
+        let fft_len = (4 * len).next_power_of_two();
+        let fft = planner.plan_fft_forward(fft_len);
+        let half = fft_len / 2;
+        let mut p = vec![0.0f64; half + 1];
+        for c in channels {
+            let mut buf: Vec<Complex<f64>> = (0..fft_len)
+                .map(|i| {
+                    let x = if i < len {
+                        let hann =
+                            0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / len as f64).cos();
+                        f64::from(c[lo + i]) * hann
+                    } else {
+                        0.0
+                    };
+                    Complex::new(x, 0.0)
+                })
+                .collect();
+            fft.process(&mut buf);
+            for (acc, z) in p.iter_mut().zip(&buf[..=half]) {
+                *acc += z.norm_sqr();
+            }
+        }
+        let spacing = sample_rate / fft_len as f64;
+        let whole = band(&p, spacing, FLOOR_HZ, sample_rate / 2.0 + 1.0);
+        // silent or corrupt (NaN): not read
+        if !(whole > 0.0 && whole.is_finite()) {
+            continue;
+        }
+        let base = w * PRESENCE_PER_WINDOW;
+        for (i, &(blo, bhi)) in PRESENCE_BANDS_HZ.iter().enumerate() {
+            let share = db(band(&p, spacing, blo, bhi) / whole);
+            out.value_db[base + i] = share;
+            out.level_db[base + i] = share;
+        }
+        // Partial k: the strongest bin within the search of k f0, then the
+        // power within f0/4 of it.
+        let partial = |k: f64| -> f64 {
+            let centre = k * f0;
+            let reach = PRESENCE_SEARCH_F0 * f0;
+            let bin = |f: f64| ((f / spacing).round().max(0.0) as usize).min(half);
+            let (s0, s1) = (bin(centre - reach), bin(centre + reach).max(bin(centre - reach)));
+            let peak = (s0..=s1)
+                .max_by(|&x, &y| p[x].partial_cmp(&p[y]).unwrap_or(std::cmp::Ordering::Equal))
+                .unwrap_or(s0);
+            let fp = peak as f64 * spacing;
+            db(band(&p, spacing, fp - f0 / 4.0, fp + f0 / 4.0 + spacing * 0.5) / whole)
+        };
+        let p1 = partial(1.0);
+        for r in 0..PRESENCE_RATIOS {
+            let pk = partial(r as f64 + 2.0);
+            let column = base + PRESENCE_BANDS_HZ.len() + r;
+            out.value_db[column] = pk - p1;
+            out.level_db[column] = pk.min(p1);
+        }
+    }
+    out
+}
+
+/// One recorded key at one velocity on the presence board.
+#[derive(Clone, Copy, Debug)]
+pub struct PresenceCell {
+    pub key: u8,
+    pub velocity: u8,
+    pub engine: PresenceReading,
+    pub recording: PresenceReading,
+    pub take: PresenceReading,
+}
+
+/// Which (registers, columns) the presence board gates: **the 2-5 kHz share in
+/// the strike, tenor and treble** — the band and the window the per-key
+/// complaint of `DECISIONS.md` 560 was made in, over the registers whose
+/// partials carry it. Every other cell is measured against the same bars and
+/// reported (`DECISIONS.md` 564 says why each is not gated: the sustain is the
+/// engine's decay shape and its velocity law of colour, the bass's upper bands
+/// are strike noise, and the low partials' take floor is under half a
+/// decibel).
+pub const PRESENCE_GATED: &[(&[Register], &[usize])] =
+    &[(&[Register::Tenor, Register::Treble], &[1])];
+
+/// One gated presence number and its bar.
+#[derive(Clone, Copy, Debug)]
+pub struct PresenceVerdict {
+    pub register: Register,
+    pub column: usize,
+    /// Mean over the register's cells of |engine - recording|, dB: per key and
+    /// velocity, so that a key too bright cannot cancel one too dark.
+    pub value: f64,
+    /// The same cells' signed mean, for the direction.
+    pub signed: f64,
+    /// Mean |take - recording| over the same cells.
+    pub floor: f64,
+    pub bar: f64,
+    pub read: usize,
+    pub pass: bool,
+}
+
+/// The presence board: every recorded key from [`PRESENCE_LOWEST_KEY`] up.
+#[derive(Clone, Debug)]
+pub struct PresenceBoard {
+    pub cells: Vec<PresenceCell>,
+}
+
+impl PresenceBoard {
+    /// Whether a cell is read in a column: every side finite, and the
+    /// recording and its neighbouring layer both over [`PRESENCE_NOISE_DB`].
+    pub fn reads(cell: &PresenceCell, column: usize) -> bool {
+        cell.engine.value_db[column].is_finite()
+            && cell.recording.value_db[column].is_finite()
+            && cell.take.value_db[column].is_finite()
+            && cell.recording.level_db[column] >= PRESENCE_NOISE_DB
+            && cell.take.level_db[column] >= PRESENCE_NOISE_DB
+    }
+
+    pub fn error(cell: &PresenceCell, column: usize) -> f64 {
+        cell.engine.value_db[column] - cell.recording.value_db[column]
+    }
+
+    pub fn take_error(cell: &PresenceCell, column: usize) -> f64 {
+        cell.take.value_db[column] - cell.recording.value_db[column]
+    }
+
+    fn select<'a>(
+        &'a self,
+        register: Register,
+        key: Option<u8>,
+        column: usize,
+    ) -> impl Iterator<Item = &'a PresenceCell> + 'a {
+        self.cells.iter().filter(move |c| {
+            Register::of(c.key) == register
+                && key.map_or(true, |k| c.key == k)
+                && Self::reads(c, column)
+        })
+    }
+
+    /// (mean |error|, signed mean, mean |take error|, cells read).
+    pub fn stats(&self, register: Register, key: Option<u8>, column: usize) -> (f64, f64, f64, usize) {
+        let cells: Vec<&PresenceCell> = self.select(register, key, column).collect();
+        let n = cells.len();
+        if n == 0 {
+            return (f64::NAN, f64::NAN, f64::NAN, 0);
+        }
+        let m = |f: &dyn Fn(&PresenceCell) -> f64| cells.iter().map(|c| f(c)).sum::<f64>() / n as f64;
+        (
+            m(&|c| Self::error(c, column).abs()),
+            m(&|c| Self::error(c, column)),
+            m(&|c| Self::take_error(c, column).abs()),
+            n,
+        )
+    }
+
+    fn judge(&self, blocks: &[(&[Register], &[usize])]) -> Vec<PresenceVerdict> {
+        let mut out = Vec::new();
+        for &(registers, columns) in blocks {
+            for &register in registers {
+                for &column in columns {
+                    if !self.cells.iter().any(|c| Register::of(c.key) == register) {
+                        continue;
+                    }
+                    let (value, signed, floor, read) = self.stats(register, None, column);
+                    let bar = (BAR_FACTOR * floor).max(MIN_BAR_DB);
+                    out.push(PresenceVerdict {
+                        register,
+                        column,
+                        value,
+                        signed,
+                        floor,
+                        bar,
+                        read,
+                        // a register on the board that read nothing fails
+                        pass: read > 0 && value <= bar,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// The gate: [`PRESENCE_GATED`].
+    pub fn verdicts(&self) -> Vec<PresenceVerdict> {
+        self.judge(PRESENCE_GATED)
+    }
+
+    /// Every (register, column) against the same bars, gated or not.
+    pub fn all(&self) -> Vec<PresenceVerdict> {
+        let columns: Vec<usize> = (0..PRESENCE_COLUMNS).collect();
+        Register::ALL
+            .iter()
+            .flat_map(|&r| self.judge(&[(&[r], &columns)]))
+            .collect()
+    }
+
+    /// The board as text: per key (signed mean over velocities, engine minus
+    /// recording), then every register against its bar.
+    pub fn report(&self) -> String {
+        use std::fmt::Write;
+        let mut s = String::new();
+        let mut keys: Vec<u8> = self.cells.iter().map(|c| c.key).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let _ = writeln!(
+            s,
+            "presence, per channel (each channel's power summed; never the fold-down): engine \
+             minus recording, dB, mean over velocities; '.' = the recording is under \
+             {PRESENCE_NOISE_DB} dB there (its noise)"
+        );
+        for (w, &(a, b)) in PRESENCE_WINDOWS_S.iter().enumerate() {
+            let _ = write!(s, "\n{:.0}-{:.0} ms   key", a * 1000.0, b * 1000.0);
+            for i in 0..PRESENCE_PER_WINDOW {
+                let name = presence_column_name(w * PRESENCE_PER_WINDOW + i);
+                let _ = write!(s, "{:>10}", name.split(' ').next().unwrap_or(""));
+            }
+            let _ = writeln!(s);
+            for &key in &keys {
+                let _ = write!(s, "{:>15}", key);
+                for i in 0..PRESENCE_PER_WINDOW {
+                    let column = w * PRESENCE_PER_WINDOW + i;
+                    let (_, signed, _, n) = self.stats(Register::of(key), Some(key), column);
+                    if n == 0 {
+                        let _ = write!(s, "{:>10}", ".");
+                    } else {
+                        let _ = write!(s, "{signed:>+10.1}");
+                    }
+                }
+                let _ = writeln!(s);
+            }
+        }
+        let gated: Vec<(Register, usize)> =
+            self.verdicts().iter().map(|v| (v.register, v.column)).collect();
+        let _ = writeln!(
+            s,
+            "\nby register: mean |engine - recording| over keys and velocities (signed mean), \
+             bar = {BAR_FACTOR} x mean |take - recording|, at least {MIN_BAR_DB} dB; \
+             gated cells marked *"
+        );
+        for v in self.all() {
+            let gate = gated.contains(&(v.register, v.column));
+            let _ = writeln!(
+                s,
+                "  {:<14} {:<22} {:>6.2} ({:>+6.2})  bar {:>5.2} (floor {:>4.2}, {:>3} cells)  {}{}",
+                v.register.name(),
+                presence_column_name(v.column),
+                v.value,
+                v.signed,
+                v.bar,
+                v.floor,
+                v.read,
+                if v.pass { "inside" } else { "over" },
+                if gate {
+                    if v.pass { "  * pass" } else { "  * FAIL" }
+                } else {
+                    ""
+                }
+            );
+        }
+        s
+    }
+}
+
+/// Renders and reads every recorded key from [`PRESENCE_LOWEST_KEY`] up at
+/// every one of `velocities`; caching as [`measure`].
+pub fn measure_presence(
+    preset: &Preset,
+    sfz: &Path,
+    velocities: &[u8],
+    engine_cache: &EngineRenders,
+) -> Result<PresenceBoard> {
+    measure_presence_with(preset, sfz, velocities, engine_cache, true)
+}
+
+/// [`measure_presence`] with nothing cached.
+pub fn measure_presence_uncached(
+    preset: &Preset,
+    sfz: &Path,
+    velocities: &[u8],
+) -> Result<PresenceBoard> {
+    measure_presence_with(preset, sfz, velocities, &EngineRenders::off(), false)
+}
+
+fn measure_presence_with(
+    preset: &Preset,
+    sfz: &Path,
+    velocities: &[u8],
+    engine_cache: &EngineRenders,
+    reference_cached: bool,
+) -> Result<PresenceBoard> {
+    check_velocities(velocities)?;
+    let library = SampleLibrary::from_sfz(sfz)?;
+    let keys: Vec<u8> = library
+        .keys()
+        .filter(|&k| k >= PRESENCE_LOWEST_KEY)
+        .collect();
+    let cells = render_cells(
+        preset,
+        sfz,
+        &library,
+        &keys,
+        velocities,
+        engine_cache,
+        reference_cached,
+        (PRESENCE_RENDER_S, PRESENCE_REFERENCE_S),
+        read_presence,
+    )?
+    .into_iter()
+    .map(|(key, velocity, [engine, recording, take])| PresenceCell {
+        key,
+        velocity,
+        engine,
+        recording,
+        take,
+    })
+    .collect();
+    Ok(PresenceBoard { cells })
 }
 
 #[cfg(test)]

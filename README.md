@@ -295,8 +295,8 @@ cargo run --release -p piano-tuner -- level \
     data/salamander presets/salamander-c5.toml \
     --passes 3 --out presets/salamander-c5.toml   # `fit` re-pins what it writes
 cargo run --release -p piano-tuner -- fit \
-    data/salamander/SalamanderGrandPiano-V3+20200602.sfz --stage colour \
-    --preset presets/salamander-c5.toml --out presets/salamander-c5.toml   # last: opt-in, pins each key's level
+    data/salamander/SalamanderGrandPiano-V3+20200602.sfz --stage presence \
+    --preset presets/salamander-c5.toml --out presets/salamander-c5.toml   # last: opt-in, per channel, pins each key's level
 cargo run --release -p piano-tuner -- ab      # A/B renders into renders/
 cargo run --release -p piano-tuner -- stereo  # the stereo A/B into renders/stereo/
 cargo run --release -p forensics --bin verify_milestone_b -- [old-preset.toml]
@@ -421,6 +421,17 @@ goes from +12.5 to −0.9 dB of the sampled library's; 2-4 kHz goes from −1.0 
 from +14.3 to +11.7, the top octave's decay, which no stage fits yet. A key the draw left with no row and
 this stage writes one for is added to `notes.synthesized_texture`, because the texture stage clears
 that list before it draws. `DECISIONS.md` 543-546.
+
+Its seventh stage, `--stage presence`, opt-in and run last in place of `colour` on salamander-c5,
+exists because every stage before it read the recordings on the **mono fold-down**, and the spaced
+pair Salamander was recorded with cancels partials there — C5's fundamental by 12 dB, F#3's by 18 —
+so the rows put those holes into the source: C5's partials 2-4 stood 15-22 dB too strong against
+its fundamental per channel. The stage renders every key from A1 up at velocities 40-100, reads
+**each channel's** power over 0-100 ms, 200-1000 ms and 1-2 s, and closes each partial's gain on the
+strike and its decay rate on what is left later, against the key's own recording (or its recorded
+neighbours, by partial number), holding each key's level where the level stage put it. What one gain
+and one rate per partial cannot follow — the recordings' decay shape and the hammer's velocity law of
+colour — is measured and left in `DECISIONS.md` 560-565.
 
 `survey` is stage 1: everything an isolated recorded note can identify.
 `sympathetic` is the other half of stage 2, which is render-and-measure — it fits the duplex
@@ -622,11 +633,15 @@ adds the board that does: the shares of 2-4, 4-8 and 8-16 kHz over 0-30, 30-100 
 **every** key from C3 up, the unsampled ones against the reference player's transposition of their
 neighbour, gated on the same take-to-take floors in the treble's 2-4 and 4-8 kHz and the tenor's 4-8 kHz
 over the first 100 ms, with the top octave's 8-16 kHz and the tenor's 2-4 kHz as measured known
-gaps (`DECISIONS.md` 545). The hand-voiced presets
+gaps (`DECISIONS.md` 545). Every one of those boards folds the two channels down before it reads,
+and Salamander's spaced pair cancels partials there by up to 18 dB, so `register --presence` reads
+each recorded key **per channel** — its 1-2, 2-5, 5-8 and 8-16 kHz shares and its partials 2-4
+against its fundamental, over the strike and the sustain, per key and velocity — and gates the
+strike's 2-5 kHz in tenor and treble (`DECISIONS.md` 564). The hand-voiced presets
 keep PR 7's values; there is nothing to measure them against.
 
 - `presets/default.toml` — the hand-tuned v1 instrument, written out in full.
-- `presets/salamander-c5.toml` — the same instrument with everything stage 1 could measure off a real Yamaha C5 written into it. Its `notes.partial_gains` and `notes.false_beat` tables now cover the whole compass: 28 keys measured against their own recordings and 56 **not measured on the key itself**, named in `notes.synthesized_texture`: drawn from the measured keys' distributions (`DECISIONS.md` 284-291, 300) and, from C5 up, their octave balance closed on the recorded keys either side (`DECISIONS.md` 543-544). Both halves of a drawn key are closed on the **render** — the row against the recordings' own roughness of that register and its neighbours' colour, the splits against their own beat depth — which is what a fitted key's row and a fitted key's splits are each closed against too.
+- `presets/salamander-c5.toml` — the same instrument with everything stage 1 could measure off a real Yamaha C5 written into it. Its `notes.partial_gains` and `notes.false_beat` tables now cover the whole compass: 30 keys measured against their own recordings and 58 **not measured on the key itself**, named in `notes.synthesized_texture`: drawn from the measured keys' distributions (`DECISIONS.md` 284-291, 300) and, from C5 up, their octave balance closed on the recorded keys either side (`DECISIONS.md` 543-544); then every key from A1 up, recorded or not, has its partials' gains and decay rates closed **per channel** on the recordings at four velocities (`DECISIONS.md` 560-565). Both halves of a drawn key are closed on the **render** — the row against the recordings' own roughness of that register and its neighbours' colour, the splits against their own beat depth — which is what a fitted key's row and a fitted key's splits are each closed against too.
 
 ## Licence
 

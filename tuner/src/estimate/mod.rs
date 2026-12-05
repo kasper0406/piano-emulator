@@ -49,6 +49,7 @@ pub mod melody;
 pub mod mics;
 pub mod motion;
 pub mod noise;
+pub mod presence;
 pub mod shaping;
 pub mod spread;
 pub mod strike;

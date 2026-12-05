@@ -294,8 +294,11 @@ fn the_measured_presets_provenance_list_matches_its_own_tables() {
     // wrote from nothing here (C#7, E7, F7, G7, G#7 and B7), because the row
     // is not a measurement of the key. A7 and C8 are recorded keys, which it
     // does not touch, and D3 and D4 are under C5; the four stay empty. A key
-    // that carries nothing declares nothing.
-    assert_eq!(drawn.len(), 56, "drawn keys: {drawn:?}");
+    // that carries nothing declares nothing. The presence stage (`DECISIONS.md`
+    // 561) then closes both rows of every key from A1 up, D3 and D4 included,
+    // and names the two it wrote from nothing: 58, every key the library never
+    // sampled. A7 and C8 it closes on their own recordings and does not name.
+    assert_eq!(drawn.len(), 58, "drawn keys: {drawn:?}");
     for &key in drawn {
         let index = usize::from(key - piano_emulator::types::LOWEST_KEY);
         assert!(
@@ -304,24 +307,24 @@ fn the_measured_presets_provenance_list_matches_its_own_tables() {
             "key {key} is named as drawn and carries neither a gain row nor a split"
         );
     }
-    // The 28 measured keys are every third semitone from A0, and none of them
-    // is in the list.
+    // The measured keys are every third semitone from A0, and none of them is
+    // in the list: 28 before the presence stage, 30 after it, because A7 and C8
+    // now carry the rows it closed on their own recordings.
     let measured: Vec<u8> = (21..=108u8)
         .filter(|key| {
             let index = usize::from(key - piano_emulator::types::LOWEST_KEY);
             !preset.notes.partial_gains[index].is_empty() && !drawn.contains(key)
         })
         .collect();
-    assert_eq!(measured.len(), 28, "measured keys: {measured:?}");
+    assert_eq!(measured.len(), 30, "measured keys: {measured:?}");
     assert!(
         measured.iter().all(|key| (key - 21) % 3 == 0),
         "the measured keys are not the library's own: {measured:?}"
     );
 
-    // The decay list is its own, and it is deliberately not the same set
-    // (`DECISIONS.md` 304): every key it names carries a `partial_sigma_scale`
-    // row, no key the library sampled is in it, and the two lists disagree —
-    // which is the whole reason there are two of them.
+    // The decay list is its own field (`DECISIONS.md` 304): every key it names
+    // carries a `partial_sigma_scale` row and no key the library sampled is in
+    // it. Before the presence stage the two lists disagreed; see the end.
     let drawn_decay = &preset.notes.synthesized_decay;
     assert!(
         !drawn_decay.is_empty(),
@@ -338,9 +341,15 @@ fn the_measured_presets_provenance_list_matches_its_own_tables() {
             "key {key} is one the library sampled and its decay row is not a draw"
         );
     }
-    assert_ne!(
+    // On this preset the two lists now coincide, and that is a measurement of
+    // its history rather than a redundancy: the presence stage closes both
+    // rows of every unsampled key from A1 up, and the draws under A1 wrote
+    // both too (`DECISIONS.md` 561). They stay two fields because a library
+    // that records a key can replace one row without the other.
+    assert_eq!(
         drawn_decay, drawn,
-        "the two provenance lists are the same set and one of them is redundant"
+        "the presence stage closes both rows of every unsampled key, so the two lists name \
+         the same keys"
     );
 }
 
