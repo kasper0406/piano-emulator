@@ -7,8 +7,8 @@
 use crate::midi::{self, EventInput};
 use crate::preset::Preset;
 use crate::render::{
-    default_sequence, demo_sequence, halo_sequence, render_to_wav, RenderEvent, DEFAULT_DURATION_S,
-    DEMO_DURATION_S, HALO_DURATION_S,
+    default_sequence, demo_sequence, halo_sequence, render_to_wav_at_level, RenderEvent,
+    DEFAULT_DURATION_S, DEMO_DURATION_S, HALO_DURATION_S,
 };
 use crate::types::{
     Event, PedalEvent, DEFAULT_RELEASE_VELOCITY, HIGHEST_KEY, LOWEST_KEY, MIDI1_MAX_VELOCITY,
@@ -295,8 +295,16 @@ fn bool_arg(arg: &str) -> Result<bool, String> {
 ///
 /// `input` is shared rather than owned: with `--midi-in` running, a hardware
 /// keyboard is writing to the same queue from Core MIDI's thread, and the two
-/// simply merge (`midi::EventInput`).
+/// simply merge (`midi::EventInput`). `render` exports at the default output
+/// level; see [`run_at_level`].
 pub fn run(input: &EventInput, preset: &Preset) -> io::Result<()> {
+    run_at_level(input, preset, 0.0)
+}
+
+/// [`run`] for a session playing at an output level other than 0 dB
+/// (`--level`): `render` exports at `level_db` so a file matches what was
+/// heard.
+pub fn run_at_level(input: &EventInput, preset: &Preset, level_db: f32) -> io::Result<()> {
     println!("piano-emulator — physical model piano");
     println!("{}", help_text());
 
@@ -312,7 +320,7 @@ pub fn run(input: &EventInput, preset: &Preset) -> io::Result<()> {
         }
         match parse_command(&line) {
             Ok(Command::Quit) => return Ok(()),
-            Ok(command) => execute(command, input, preset),
+            Ok(command) => execute(command, input, preset, level_db),
             Err(message) => {
                 println!("{message}");
                 println!("type 'help' for the command list");
@@ -321,7 +329,7 @@ pub fn run(input: &EventInput, preset: &Preset) -> io::Result<()> {
     }
 }
 
-fn execute(command: Command, sender: &EventInput, preset: &Preset) {
+fn execute(command: Command, sender: &EventInput, preset: &Preset, level_db: f32) {
     match command {
         Command::Nothing | Command::Quit => {}
         Command::Help => println!("{}", help_text()),
@@ -358,7 +366,7 @@ fn execute(command: Command, sender: &EventInput, preset: &Preset) {
                     return;
                 }
             };
-            match render_to_wav(&path, preset, &events, duration) {
+            match render_to_wav_at_level(&path, preset, &events, duration, level_db) {
                 Ok(()) => println!("wrote {} ({duration:.1} s)", path.display()),
                 Err(e) => println!("could not write {}: {e}", path.display()),
             }

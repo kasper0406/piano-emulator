@@ -42,6 +42,7 @@ the one-line summaries below are only an index.
 | `audit_render` | The renderer that produces the audio `independent_audit` measures. |
 | `limiter_probe` | Where `tuner/tests/limiter.rs`'s numbers come from: the six benchmark phrases rendered raw, with the limiter's budget measured on them. |
 | `output_gain` | `DECISIONS.md` 42's calibration run as a procedure rather than quoted as a claim. |
+| `output_level` | `DECISIONS.md` 533: what a host's master output level costs, on every piece of music in the repository at a transcription's median velocity and on the loudest gestures — peak, RMS, and exactly how hard the limiter works. |
 | `gain_level` | What a `notes.partial_gains` row does to a key's *level*, measured on the render rather than argued from the row. |
 | `key_probe` | One key struck alone with one fitted table removed at a time — what in the preset is responsible for a key the compass flags. |
 | `top_octave` | Where the top octave's notes end and what ends them (`DECISIONS.md` 275-276). |

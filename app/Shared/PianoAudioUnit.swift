@@ -629,21 +629,17 @@ public final class PianoAudioUnit: AUAudioUnit {
             pe_state_set_frames(state, base &+ UInt64(rendered))
         }
 
-        // Output trim and the meter, in one pass. The trim is a plain gain on
-        // the way out and is deliberately not an engine parameter: the
-        // instrument's own level is calibrated (`OUTPUT_GAIN`, the limiter
-        // budget) and this is the host's fader, not the piano's.
-        let trimDb = pe_state_param(state, PE_PARAM_OUTPUT_TRIM)
-        let gain: Float = trimDb == 0 ? 1 : powf(10, trimDb / 20)
+        // The meter. The trim is already in these samples: it is the engine's
+        // master output level (`pe_set_output_level`, `DECISIONS.md` 533),
+        // applied ahead of the safety limiter, so a positive trim on a loud
+        // chord is caught by the limiter instead of leaving full scale. It is
+        // still the host's fader and not the piano's — the calibrated level
+        // (`OUTPUT_GAIN`, the limiter budget) is upstream of it and unmoved.
         var peakLeft: Float = 0
         var peakRight: Float = 0
         for index in 0..<Int(frameCount) {
-            let l = left[index] * gain
-            let r = right[index] * gain
-            left[index] = l
-            right[index] = r
-            let al = abs(l)
-            let ar = abs(r)
+            let al = abs(left[index])
+            let ar = abs(right[index])
             if al > peakLeft { peakLeft = al }
             if ar > peakRight { peakRight = ar }
         }
@@ -667,6 +663,11 @@ public final class PianoAudioUnit: AUAudioUnit {
     private static func applyParameterChanges(
         state: UnsafeMutablePointer<pe_render_state>, engine: OpaquePointer
     ) {
+        // The trim goes to the engine on every render, not only when it
+        // changes: it is one atomic store, the engine acts only on a new value,
+        // and an engine swapped in by a preset change gets it on its first
+        // render whatever the applied cache says.
+        _ = pe_set_output_level(engine, pe_state_param(state, PE_PARAM_OUTPUT_TRIM))
         for index in 0..<PE_PARAM_COUNT {
             let value = pe_state_param(state, index)
             guard value != pe_state_applied(state, index) else { continue }
@@ -691,7 +692,8 @@ public final class PianoAudioUnit: AUAudioUnit {
             return pe_event_t(
                 kind: MIDITranslation.Kind.unaCorda, key: 0, vel: 0, value: value >= 0.5 ? 1 : 0)
         default:
-            // The trim is not an engine event.
+            // The trim is not an engine event: it is the engine's output level,
+            // set above.
             return nil
         }
     }
@@ -721,6 +723,9 @@ public final class PianoAudioUnit: AUAudioUnit {
             pe_state_set_applied(state, index, parameter.value)
             if let pedal = pedalEvent(index: index, value: parameter.value) {
                 pe_event(engine, pedal)
+            } else if index == PE_PARAM_OUTPUT_TRIM {
+                // At the event's block, like a pedal, and ramped by the engine.
+                _ = pe_set_output_level(engine, parameter.value)
             }
 
         case .MIDI:
