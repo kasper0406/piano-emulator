@@ -24,10 +24,14 @@
  *     number of frames in float (`MidiPerformance::duration_s`).
  *
  * usage: render <preset.toml|-> <in.mid> <out.wav> [--rate HZ] [--queue]
+ *               [--level DB]
  *   -         use the built-in default preset instead of loading a file
  *   --rate    host sample rate; anything but 48000 runs the boundary resampler
  *   --queue   post events through the SPSC queue (pe_post_event) rather than
  *             applying them on the audio thread (pe_event)
+ *   --level   master output level ahead of the safety limiter, in dB
+ *             (pe_set_output_level); set before the preset loads, so the
+ *             render is the CLI's `render --level DB` sample for sample
  *
  * SPDX-License-Identifier: MIT
  */
@@ -448,13 +452,32 @@ int main(int argc, char **argv) {
     const char *wav_path = NULL;
     double rate = 48000.0;
     int use_queue = 0;
+    float level_db = 0.0f;
 
     int positional = 0;
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--rate") == 0 && i + 1 < argc) {
+        if ((strcmp(argv[i], "--rate") == 0 || strcmp(argv[i], "--level") == 0) &&
+            i + 1 >= argc) {
+            /* Not a positional argument: without this a trailing `--level`
+             * would become the output file's name. */
+            die("--rate and --level each want a value");
+        } else if (strcmp(argv[i], "--rate") == 0) {
             rate = atof(argv[++i]);
         } else if (strcmp(argv[i], "--queue") == 0) {
             use_queue = 1;
+        } else if (strcmp(argv[i], "--level") == 0) {
+            /* Refused, as the CLI refuses it, rather than read as 0 or
+             * clamped: a harness that silently rendered at another level
+             * would compare the wrong thing. */
+            const char *text = argv[++i];
+            char *end = NULL;
+            level_db = strtof(text, &end);
+            if (end == text || *end != '\0' || !isfinite(level_db) ||
+                level_db < PE_OUTPUT_LEVEL_MIN_DB ||
+                level_db > PE_OUTPUT_LEVEL_MAX_DB) {
+                die("--level wants a number of dB within "
+                    "PE_OUTPUT_LEVEL_MIN_DB ..= PE_OUTPUT_LEVEL_MAX_DB");
+            }
         } else if (positional == 0) {
             preset_path = argv[i];
             positional++;
@@ -466,12 +489,12 @@ int main(int argc, char **argv) {
             positional++;
         } else {
             die("usage: render <preset.toml|-> <in.mid> <out.wav> "
-                "[--rate HZ] [--queue]");
+                "[--rate HZ] [--queue] [--level DB]");
         }
     }
     if (positional != 3) {
         die("usage: render <preset.toml|-> <in.mid> <out.wav> "
-            "[--rate HZ] [--queue]");
+            "[--rate HZ] [--queue] [--level DB]");
     }
     if (pe_abi_version() != PE_ABI_VERSION) {
         die("the library and this header disagree about the ABI version");
@@ -499,6 +522,11 @@ int main(int argc, char **argv) {
     pe_engine *engine = pe_create(rate, BLOCK);
     if (!engine) {
         die("pe_create refused the sample rate or block size");
+    }
+    /* Before the preset, on purpose: the level belongs to the handle and a
+     * preset load keeps it. */
+    if (pe_set_output_level(engine, level_db) != PE_OK) {
+        die("pe_set_output_level refused the level");
     }
 
     if (strcmp(preset_path, "-") != 0) {

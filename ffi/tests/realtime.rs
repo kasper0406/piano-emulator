@@ -107,6 +107,11 @@ fn the_audio_path_never_allocates() {
                 );
                 pe_event(engine, event(pe_event_kind::PE_EVENT_KEY_DOWN, 30, 0, 0.0));
                 pe_post_event(engine, event(pe_event_kind::PE_EVENT_UNA_CORDA, 0, 0, 1.0));
+                // A host fader moving under the music: every few renders a new
+                // level, so the ramp is restarted mid-ramp as well as from rest.
+                if i % 3 == 0 {
+                    pe_set_output_level(engine, [6.0, -3.0, 12.0, 0.0][(i / 3 % 4) as usize]);
+                }
                 // A host is allowed to vary its block size call to call.
                 let frames = match i % 4 {
                     0 => max_frames,

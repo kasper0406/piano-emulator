@@ -9,21 +9,24 @@ use piano_emulator::audio::AudioOutput;
 use piano_emulator::engine::Engine;
 use piano_emulator::midi::EventInput;
 use piano_emulator::preset::Preset;
-use piano_emulator::render::render_to_wav;
+use piano_emulator::render::render_to_wav_at_level;
 use piano_emulator::repl::{self, RenderSource};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 const USAGE: &str = "usage:
-  piano-emulator [--preset <file.toml>] [--midi-in [name]]
+  piano-emulator [--preset <file.toml>] [--midi-in [name]] [--level <dB>]
       play interactively (audio out + REPL, and a MIDI keyboard if asked for)
   piano-emulator --midi-list
       list the MIDI sources --midi-in can connect to, and exit
-  piano-emulator render <out.wav> [demo | halo | <file.mid>] [--preset <file.toml>] [--duration <s>]
+  piano-emulator render <out.wav> [demo | halo | <file.mid>] [--preset <file.toml>] [--duration <s>] [--level <dB>]
       render offline: a compass sweep by default, the built-in demo, the
       sympathetic-resonance phrase, or a standard MIDI file
   piano-emulator preset <out.toml> [--preset <file.toml>]
-      write out a preset — the built-in default unless one is given";
+      write out a preset — the built-in default unless one is given
+
+  --level <dB>  master output level ahead of the safety limiter, -60..24
+                (default 0: the calibrated instrument; DECISIONS.md 533)";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -70,8 +73,14 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             let (events, duration) = source.resolve()?;
             let duration = options.duration.unwrap_or(duration);
-            render_to_wav(&PathBuf::from(&out), &preset, &events, duration)
-                .map_err(|e| format!("could not write {out}: {e}"))?;
+            render_to_wav_at_level(
+                &PathBuf::from(&out),
+                &preset,
+                &events,
+                duration,
+                options.level,
+            )
+            .map_err(|e| format!("could not write {out}: {e}"))?;
             println!("wrote {out} ({duration:.1} s)");
             Ok(())
         }
@@ -84,12 +93,13 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some(other) => Err(format!("unknown command '{other}'\n{USAGE}")),
-        None => play(preset, options.midi_in.take()),
+        None => play(preset, options.midi_in.take(), options.level),
     }
 }
 
-fn play(preset: Preset, midi_in: Option<MidiIn>) -> Result<(), String> {
-    let (engine, sender) = Engine::new(&preset);
+fn play(preset: Preset, midi_in: Option<MidiIn>, level_db: f32) -> Result<(), String> {
+    let (mut engine, sender) = Engine::new(&preset);
+    engine.set_output_level_db_now(level_db);
     let input = EventInput::new(sender);
     let output = AudioOutput::start(engine).map_err(|e| format!("could not start audio: {e}"))?;
     println!(
@@ -107,7 +117,7 @@ fn play(preset: Preset, midi_in: Option<MidiIn>) -> Result<(), String> {
         None => None,
     };
 
-    repl::run(&input, &preset).map_err(|e| format!("input error: {e}"))
+    repl::run_at_level(&input, &preset, level_db).map_err(|e| format!("input error: {e}"))
 }
 
 /// `--midi-in`, on the one platform that has it.
@@ -166,6 +176,8 @@ struct Options {
     positional: Vec<String>,
     preset: Option<PathBuf>,
     duration: Option<f32>,
+    /// Master output level in dB; 0 is the calibrated instrument.
+    level: f32,
     midi_in: Option<MidiIn>,
     midi_list: bool,
 }
@@ -176,6 +188,7 @@ impl Options {
             positional: Vec::new(),
             preset: None,
             duration: None,
+            level: 0.0,
             midi_in: None,
             midi_list: false,
         };
@@ -195,6 +208,17 @@ impl Options {
                         return Err("--duration must be a positive number of seconds".to_string());
                     }
                     options.duration = Some(seconds);
+                }
+                "--level" => {
+                    let value = rest.next().ok_or("--level needs a number of decibels")?;
+                    let db: f32 = value
+                        .parse()
+                        .map_err(|_| format!("'{value}' is not a number of decibels"))?;
+                    let (lo, hi) = piano_emulator::soundboard::OUTPUT_LEVEL_DB;
+                    if !(lo..=hi).contains(&db) {
+                        return Err(format!("--level must be between {lo} and {hi} dB"));
+                    }
+                    options.level = db;
                 }
                 "--midi-in" => {
                     // The source name is optional, so it is taken only when the

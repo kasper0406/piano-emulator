@@ -18,8 +18,9 @@
 //! gain so that `board_mix` is a true crossfade and does not change loudness.
 //!
 //! The master chain is output gain, a 10 Hz DC blocker, a gentle high shelf
-//! (the board radiates less efficiently as frequency rises) and a soft-knee
-//! safety limiter that is bit-transparent below -1 dBFS.
+//! (the board radiates less efficiently as frequency rises), the host's
+//! master output level ([`OUTPUT_LEVEL_DB`], unity unless a host sets one) and
+//! a soft-knee safety limiter that is bit-transparent below -1 dBFS.
 //!
 //! # The virtual microphone pair (`PHYSICS.md` §8)
 //!
@@ -297,6 +298,22 @@ const MIC_DIFFUSE_POLE_K: f32 = 0.426_63;
 /// limiter engaged here" and a budget can be read off the output with no
 /// instrumentation at all (`DECISIONS.md` 42, 264).
 pub const LIMIT_THRESHOLD: f32 = 0.891_251;
+
+/// The range of the host's master output level, in dB over the calibrated
+/// instrument (`DECISIONS.md` 533). A level outside it is clamped into it.
+///
+/// The top is where the safety limiter has long since become the sound: at
+/// +24 dB the ten-note calibration chord, which peaks at -10.1 dBFS at unity on
+/// today's default preset (`DECISIONS.md` 534), drives it 15 dB past the
+/// threshold.
+/// The bottom is a fader's, not a mute's — a host that wants silence stops
+/// rendering.
+pub const OUTPUT_LEVEL_DB: (f32, f32) = (-60.0, 24.0);
+
+/// Samples a change of output level is spread over: a linear ramp in amplitude
+/// across 20 ms, long enough that a step under a sustained chord does not
+/// click and short enough that a fader still feels immediate.
+pub const OUTPUT_LEVEL_RAMP: usize = 960;
 
 /// Stereo position of a key: -1.0 hard left, +1.0 hard right.
 pub fn pan_for_key(key: u8) -> f32 {
@@ -1129,6 +1146,100 @@ pub struct Soundboard {
     lf_state: [(f32, f32); 2],
     shelf_b: f32,
     shelf_state: [f32; 2],
+    /// The host's master output level, the last linear stage before the
+    /// limiter.
+    level: OutputLevel,
+}
+
+/// The host's master output level (`DECISIONS.md` 533): a gain on the finished
+/// signal, after every filter of the master chain and immediately before
+/// [`soft_clip`], so that it scales what reaches the limiter and nothing else.
+///
+/// Not a preset field. Everything the preset describes — the instrument, and
+/// every level quoted against `OUTPUT_GAIN` (the mechanism noise, the culling
+/// floors, the limiter's own budget) — is upstream of it and cannot see it.
+///
+/// At unity, which is where it starts and where a host that never sets it
+/// leaves it, the gain is exactly `1.0` and `soft_clip(1.0 * y)` is
+/// `soft_clip(y)` bit for bit, so every render that existed before it is
+/// unchanged.
+struct OutputLevel {
+    /// The level asked for, in dB, after clamping.
+    db: f32,
+    /// Its linear gain.
+    target: f32,
+    /// The gain being applied now; equal to `target` except during a ramp.
+    gain: f32,
+    /// Per-sample increment of the ramp in progress.
+    step: f32,
+    /// Samples left in the ramp; 0 when settled.
+    left: usize,
+    /// This block's gain, sample by sample, shared by both channels.
+    gains: [f32; BLOCK],
+}
+
+impl OutputLevel {
+    fn unity() -> Self {
+        OutputLevel {
+            db: 0.0,
+            target: 1.0,
+            gain: 1.0,
+            step: 0.0,
+            left: 0,
+            gains: [1.0; BLOCK],
+        }
+    }
+
+    /// Asks for `db`, reached over [`OUTPUT_LEVEL_RAMP`] samples if `ramp`,
+    /// at once otherwise. A value that is not a number is ignored.
+    fn set(&mut self, db: f32, ramp: bool) {
+        if db.is_nan() {
+            return;
+        }
+        let db = db.clamp(OUTPUT_LEVEL_DB.0, OUTPUT_LEVEL_DB.1);
+        // 0 dB is exactly unity, not whatever `powf` rounds 10^0 to.
+        let target = if db == 0.0 { 1.0 } else { db_to_amp(db) };
+        self.db = db;
+        // Asking again for where a ramp is already heading leaves it running:
+        // a host that restates its level every block must not keep pushing
+        // the arrival 20 ms into the future.
+        if ramp && target == self.target {
+            return;
+        }
+        self.target = target;
+        if !ramp || target == self.gain {
+            self.settle();
+            return;
+        }
+        self.step = (target - self.gain) / OUTPUT_LEVEL_RAMP as f32;
+        self.left = OUTPUT_LEVEL_RAMP;
+    }
+
+    /// Ends any ramp in progress at its target.
+    fn settle(&mut self) {
+        self.gain = self.target;
+        self.step = 0.0;
+        self.left = 0;
+    }
+
+    /// Writes this block's per-sample gains into `gains`.
+    fn advance(&mut self) {
+        if self.left == 0 {
+            self.gains.fill(self.gain);
+            return;
+        }
+        for g in self.gains.iter_mut() {
+            if self.left > 0 {
+                self.left -= 1;
+                self.gain = if self.left == 0 {
+                    self.target
+                } else {
+                    self.gain + self.step
+                };
+            }
+            *g = self.gain;
+        }
+    }
 }
 
 impl Soundboard {
@@ -1181,6 +1292,7 @@ impl Soundboard {
             lf_state: [(0.0, 0.0); 2],
             shelf_b: 1.0 - (-std::f32::consts::TAU * voicing.shelf_hz / SAMPLE_RATE).exp(),
             shelf_state: [0.0; 2],
+            level: OutputLevel::unity(),
         }
     }
 
@@ -1190,6 +1302,26 @@ impl Soundboard {
 
     pub fn set_board_mix(&mut self, mix: f32) {
         self.board_mix = mix.clamp(0.0, 1.0);
+    }
+
+    /// The master output level last asked for, in dB, after clamping to
+    /// [`OUTPUT_LEVEL_DB`]. During a ramp this is where the ramp is going.
+    pub fn output_level_db(&self) -> f32 {
+        self.level.db
+    }
+
+    /// Sets the master output level — a gain ahead of the safety limiter —
+    /// reached over [`OUTPUT_LEVEL_RAMP`] samples so that a change under a
+    /// sounding note does not click. Clamped to [`OUTPUT_LEVEL_DB`]; NaN is
+    /// ignored. Allocation-free: safe on the audio thread.
+    pub fn set_output_level_db(&mut self, db: f32) {
+        self.level.set(db, true);
+    }
+
+    /// As [`Self::set_output_level_db`], but at once: for an instrument that is
+    /// not sounding yet, such as one just built.
+    pub fn set_output_level_db_now(&mut self, db: f32) {
+        self.level.set(db, false);
     }
 
     /// Clears the accumulators before the voices of a new block are added.
@@ -1289,11 +1421,13 @@ impl Soundboard {
         let shelf_g = self.shelf_gain;
         let lf_b0 = self.lf_b0;
         let lf_a1 = self.lf_a1;
+        self.level.advance();
+        let gains = &self.level.gains;
         for ch in 0..2 {
             let out = if ch == 0 { &mut *out_l } else { &mut *out_r };
             let (mut prev_x, mut prev_y) = self.lf_state[ch];
             let mut shelf = self.shelf_state[ch];
-            for x in out.iter_mut() {
+            for (x, &level) in out.iter_mut().zip(gains) {
                 let inp = *x;
                 let hp = lf_b0 * (inp - prev_x) + lf_a1 * prev_y;
                 prev_x = inp;
@@ -1301,7 +1435,10 @@ impl Soundboard {
                 // High shelf as a one-pole crossover: low band passes at unity,
                 // the remainder (the high band) is scaled by the shelf gain.
                 shelf += self.shelf_b * (hp - shelf);
-                *x = soft_clip(shelf_g * hp + (1.0 - shelf_g) * shelf);
+                // The host's level is the last linear stage: it moves what
+                // reaches the limiter and touches no filter state, so the
+                // flushes below see exactly what they always saw.
+                *x = soft_clip(level * (shelf_g * hp + (1.0 - shelf_g) * shelf));
             }
             // Flush inaudible recursive tails to exact zero so hosts without
             // hardware FTZ never burn CPU in subnormal arithmetic during silence.
@@ -1334,6 +1471,9 @@ impl Soundboard {
         self.early.clear();
         self.lf_state = [(0.0, 0.0); 2];
         self.shelf_state = [0.0; 2];
+        // The level is the host's, not the instrument's, so a reset keeps it;
+        // a ramp in progress lands, since there is nothing left to click.
+        self.level.settle();
     }
 
     /// Renders the board's stereo response to the mono voice sum.
@@ -1349,7 +1489,7 @@ impl Soundboard {
 
 /// Safety limiter: transparent below -1 dBFS, tanh-compressed above, and
 /// continuous in value and slope at the threshold so it cannot click.
-fn soft_clip(x: f32) -> f32 {
+pub(crate) fn soft_clip(x: f32) -> f32 {
     let a = x.abs();
     if a <= LIMIT_THRESHOLD {
         x
