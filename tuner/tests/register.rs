@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use piano_emulator::preset::{Preset, RegisterVelocityCurve, VelocityCurve};
-use piano_tuner::register::{measure_uncached, Board, Register, Statistic, VELOCITIES};
+use piano_tuner::register::{body_band, measure_uncached, Board, Register, Statistic, VELOCITIES};
 
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -115,6 +115,22 @@ fn level_by_register_and_the_strikes_upper_share_are_inside_their_bars() {
         "the board read {} cells\n{report}",
         board.cells.len()
     );
+    // Every reading the board should have, it has, on all three sides: level
+    // and strike share for every cell, the band under the note wherever the
+    // key has one. A short or silent render reads NaN and would otherwise drop
+    // out of a mean without a sound.
+    let unread: Vec<String> = board
+        .cells
+        .iter()
+        .flat_map(|c| {
+            Statistic::ALL
+                .into_iter()
+                .filter(move |&s| s != Statistic::Body || body_band(c.key).is_some())
+                .filter(|&s| !board.reads(c, s))
+                .map(move |s| format!("key {} v{} {}", c.key, c.velocity, s.name()))
+        })
+        .collect();
+    assert!(unread.is_empty(), "unread cells: {unread:?}\n{report}");
     let verdicts = board.verdicts();
     // Every cell the gate names must have been measured: a library missing a
     // register would otherwise pass by having nothing to judge.

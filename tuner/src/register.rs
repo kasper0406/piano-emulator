@@ -53,11 +53,11 @@
 //! register's own floor, with [`MIN_BAR_DB`] under it. The per-velocity rows
 //! are printed by `piano-tuner register` and not gated. Which registers each
 //! column gates is [`GATED`]; the body band is a [`KNOWN_GAP`], measured
-//! against the same bars and reported, because no single preset field closes
-//! it.
+//! against the same bars and reported, because its one number cannot tell the
+//! board's shape from its level (see there).
 //!
 //! A register mean over velocities can pass while one velocity of it does not
-//! (Salamander's tenor strike share is +1.2 dB overall and +4.9 at velocity
+//! (Salamander's tenor strike share is +1.5 dB overall and +5.0 at velocity
 //! 90), and the bar compares that signed mean with the mean *absolute*
 //! per-cell take distance — the generous of the two possible pairings. A
 //! per-velocity gate needs a floor built on the same aggregation; until it
@@ -229,7 +229,7 @@ pub const GATED: [(Statistic, &[Register]); 2] = [
 ];
 
 /// The columns that are measured against the same bars and reported, but that
-/// the shipped instrument does not pass and no preset field can make it pass.
+/// the shipped instrument does not pass and that are not a fair gate on it.
 ///
 /// **The band under the note, tenor and treble.** Under those notes the
 /// recording keeps the board's low band ringing for a second and more. The
@@ -246,9 +246,10 @@ pub const GATED: [(Statistic, &[Register]); 2] = [
 /// item 542's follow-up.
 /// `tuner/tests/register.rs` asserts the gap as an `#[ignore]`d known gap, the
 /// convention of `tuner/tests/melody.rs`'s D488 gate, and guards the fit itself
-/// with a comparison instead: with only `fdn_t60_lf` put back to the 0.4 s
-/// `ab057c7` shipped, the board must read further from the recording by more
-/// than its own floor.
+/// with a comparison and a ratchet instead: with only `fdn_t60_lf` put back to
+/// the 0.4 s `ab057c7` shipped, the board must read further from the recording
+/// by more than its own floor, and the shipped preset must read no further out
+/// than it did at the fit plus that floor.
 pub const KNOWN_GAP: [(Statistic, &[Register]); 1] =
     [(Statistic::Body, &[Register::Tenor, Register::Treble])];
 
@@ -390,11 +391,14 @@ pub struct Board {
     pub take_offset_db: Vec<(u8, f64)>,
 }
 
-fn median(mut v: Vec<f64>) -> f64 {
+/// The median of the finite values; NaN when there are none. A render that is
+/// short or silent reads NaN (see [`read`]) and must not panic the sort.
+fn median(v: Vec<f64>) -> f64 {
+    let mut v: Vec<f64> = v.into_iter().filter(|x| x.is_finite()).collect();
     if v.is_empty() {
         return f64::NAN;
     }
-    v.sort_by(|a, b| a.partial_cmp(b).expect("finite readings"));
+    v.sort_by(|a, b| a.partial_cmp(b).expect("filtered to finite"));
     let n = v.len();
     if n % 2 == 1 {
         v[n / 2]
@@ -488,6 +492,12 @@ impl Board {
         })
     }
 
+    /// Whether a cell reads a statistic on all three sides, so that the
+    /// register mean and its floor are taken over the same cells.
+    pub fn reads(&self, cell: &Cell, statistic: Statistic) -> bool {
+        self.error(cell, statistic).is_finite() && self.take_error(cell, statistic).is_finite()
+    }
+
     /// Register mean, engine minus recording, at one velocity or over all.
     pub fn mean(
         &self,
@@ -497,6 +507,7 @@ impl Board {
     ) -> Option<f64> {
         mean(
             self.of(register, velocity)
+                .filter(|c| self.reads(c, statistic))
                 .map(|c| self.error(c, statistic)),
         )
     }
@@ -505,6 +516,7 @@ impl Board {
     pub fn floor(&self, register: Register, statistic: Statistic) -> Option<f64> {
         mean(
             self.of(register, None)
+                .filter(|c| self.reads(c, statistic))
                 .map(|c| self.take_error(c, statistic).abs()),
         )
     }
@@ -582,7 +594,7 @@ impl Board {
                 let keys = {
                     let mut k: Vec<u8> = self
                         .of(register, None)
-                        .filter(|c| self.error(c, statistic).is_finite())
+                        .filter(|c| self.reads(c, statistic))
                         .map(|c| c.key)
                         .collect();
                     k.sort_unstable();
@@ -806,6 +818,28 @@ mod tests {
         assert!(r.strike_hf_db.is_finite() && r.level_db.is_nan() && r.body_db.is_nan());
         let r = read(&vec![0.0; (0.6 * SR) as usize], SR, 72);
         assert!(r.level_db.is_nan() && r.strike_hf_db.is_nan() && r.body_db.is_nan());
+    }
+
+    #[test]
+    fn a_silent_render_drops_out_of_the_board_without_a_panic() {
+        let heard = read(&tone(&[(1_000.0, 0.5), (8_000.0, 0.1)], 0.6), SR, 72);
+        let silent = read(&vec![0.0; (0.6 * SR) as usize], SR, 72);
+        let cell = |key, engine| Cell {
+            key,
+            velocity: 60,
+            engine,
+            recording: heard,
+            take: heard,
+        };
+        let board = Board::new(vec![cell(72, heard), cell(74, silent), cell(76, heard)]);
+        assert_eq!(board.offset_db, vec![(60, 0.0)]);
+        assert!(!board.reads(&board.cells[1], Statistic::Level));
+        // The mean and the floor are both over the two cells that read.
+        assert_eq!(
+            board.mean(Register::Treble, None, Statistic::Level),
+            Some(0.0)
+        );
+        assert_eq!(board.floor(Register::Treble, Statistic::Level), Some(0.0));
     }
 
     #[test]
