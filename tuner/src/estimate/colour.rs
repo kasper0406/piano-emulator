@@ -85,7 +85,7 @@ pub const DAMPING: f64 = 0.8;
 /// Number of closures: eight. The correction is a smooth curve through a
 /// group's centre, so a group's own partials are not all moved by its error and
 /// the closure converges more slowly than a per-group step would; four passes
-/// left 3-5 dB at some keys and eight leave a few tenths (`DECISIONS.md` 544).
+/// left 3-5 dB at some keys and eight leave a few tenths for most groups (`DECISIONS.md` 544).
 pub const PASSES: usize = 8;
 
 /// The lowest key the stage closes: C5, the treble, where the piece's 4-8 kHz
