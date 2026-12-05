@@ -589,9 +589,10 @@ reasons; neither was forced.
 
 The three measured presets run on the hammer speed law and the compass
 `bridge_gain` table their recordings were fitted under, with the soundboard's LF
-corner and LF decay chosen by grid against those recordings (`DECISIONS.md` 535-542):
-PR 7's replacements for all four had tilted the compass against the bass and
-hardened the strike, and no board was reading either. `piano-tuner register`
+corner and LF decay chosen by grid against those recordings (`DECISIONS.md` 535-542).
+PR 7's hammer law, bridge ramp and LF corner, on a board decay left at a
+hand-set value, had tilted the compass against the bass and hardened the
+strike, and no board was reading either. `piano-tuner register`
 is the board that reads them — level by register at five velocities, the
 strike's share above 4 kHz and the band under a sounding note's fundamental — and
 `tuner/tests/register.rs` gates salamander-c5 on it. The hand-voiced presets

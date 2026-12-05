@@ -73,7 +73,7 @@ use crate::cache::{self, Fingerprint};
 use crate::realism::VelocityLayers;
 use crate::renders::{EngineRenders, NoteSpec};
 use crate::sampler::{Sampler, SamplerEvent, TimedEvent, SAMPLER_VERSION};
-use crate::{detect_onset, Result, SampleLibrary, SAMPLE_RATE};
+use crate::{detect_onset, Error, Result, SampleLibrary, SAMPLE_RATE};
 
 /// The velocities every recorded key is read at: two soft ones, the middle,
 /// and the two the transcription material lives at most. `DECISIONS.md` 534's
@@ -118,8 +118,12 @@ pub const FLOOR_HZ: f64 = 30.0;
 /// Seconds of note rendered and read on each side, after the onset; the
 /// longest window ends at 0.5 s and the rest is slack for the onset search.
 pub const RENDER_S: f64 = 0.8;
-/// Silence in front of the engine's strike, dropped from what is read.
-const PREROLL: usize = 2_400;
+/// Silence in front of the engine's strike, dropped from what is read. The
+/// engine starts a note at the head of a block, so this is a whole number of
+/// blocks — `realism`'s 3840 — or the strike would land before the cut and its
+/// first milliseconds would be thrown away.
+const PREROLL: usize = crate::realism::STEREO_PREROLL_SAMPLES;
+const _: () = assert!(PREROLL % piano_emulator::types::BLOCK == 0);
 /// Seconds of the reference player's output kept: the recordings carry a
 /// lead-in of their own before the hammer, which the onset search removes.
 const REFERENCE_S: f64 = RENDER_S + 0.3;
@@ -234,8 +238,12 @@ pub const GATED: [(Statistic, &[Register]); 2] = [
 /// residual is a *shape*: at 200-500 ms the engine's 31-125 Hz is 6-12 dB short
 /// of the recording while 125-500 Hz is 3-4 dB over, and a longer decay trades
 /// one for the other. So the treble reads about 6 dB short of a 1.6 dB bar and
-/// the tenor about 4 dB short of 1.5. Whether the body modes' Q and gain or the
-/// FDN's low-band crossover close it is item 542's follow-up.
+/// the tenor about 4 dB short of 1.5 at the fitted 0.65 s. At 0.8 s this column
+/// reads inside both bars, but only because it averages a 31-125 Hz still
+/// short with a 125-250 Hz about 9 dB over: a mean of 50-250 Hz cannot tell
+/// the board's shape from its level, which is why it is not gated. Whether the
+/// body modes' Q and gain or the FDN's low-band crossover close the shape is
+/// item 542's follow-up.
 /// `tuner/tests/register.rs` asserts the gap as an `#[ignore]`d known gap, the
 /// convention of `tuner/tests/melody.rs`'s D488 gate, and guards the fit itself
 /// with a comparison instead: with only `fdn_t60_lf` put back to the 0.4 s
@@ -256,10 +264,12 @@ fn db(x: f64) -> f64 {
     10.0 * x.max(1e-30).log10()
 }
 
-fn slice(mono: &[f32], sample_rate: f64, (a, b): (f64, f64)) -> &[f32] {
-    let lo = ((a * sample_rate) as usize).min(mono.len());
-    let hi = ((b * sample_rate) as usize).min(mono.len());
-    &mono[lo..hi]
+/// `mono` over a window in seconds, or `None` when the clip ends before the
+/// window does: a short window is not read rather than read short.
+fn window(mono: &[f32], sample_rate: f64, (a, b): (f64, f64)) -> Option<&[f32]> {
+    let lo = (a * sample_rate) as usize;
+    let hi = (b * sample_rate) as usize;
+    (hi <= mono.len()).then(|| &mono[lo..hi])
 }
 
 /// The Hann-windowed power spectrum of `x`, DC first, with the bin spacing.
@@ -290,23 +300,49 @@ fn band(p: &[f64], spacing: f64, lo: f64, hi: f64) -> f64 {
         .sum()
 }
 
-/// Reads one note of `key` whose onset is the first sample of `mono`.
+/// The share of `lo..hi` in the whole band of a window, dB; NaN for a window
+/// that is missing or silent, which is a cell not read and not a reading of
+/// minus infinity.
+fn share(x: Option<&[f32]>, sample_rate: f64, lo: f64, hi: f64) -> f64 {
+    let Some(x) = x else {
+        return f64::NAN;
+    };
+    let (p, spacing) = power(x, sample_rate);
+    let whole = band(&p, spacing, FLOOR_HZ, sample_rate / 2.0 + 1.0);
+    if whole > 0.0 {
+        db(band(&p, spacing, lo, hi) / whole)
+    } else {
+        f64::NAN
+    }
+}
+
+/// Reads one note of `key` whose onset is the first sample of `mono`. A
+/// statistic whose window runs past the clip, or is silent, reads NaN and is
+/// left out of every mean and count.
 pub fn read(mono: &[f32], sample_rate: f64, key: u8) -> Reading {
-    let head = slice(mono, sample_rate, LEVEL_S);
-    let level = head
-        .iter()
-        .map(|&x| f64::from(x) * f64::from(x))
-        .sum::<f64>()
-        / head.len().max(1) as f64;
-    let (strike, ds) = power(slice(mono, sample_rate, STRIKE_S), sample_rate);
-    let (body, db_) = power(slice(mono, sample_rate, BODY_S), sample_rate);
+    let level = window(mono, sample_rate, LEVEL_S).map_or(f64::NAN, |head| {
+        let energy = head
+            .iter()
+            .map(|&x| f64::from(x) * f64::from(x))
+            .sum::<f64>()
+            / head.len().max(1) as f64;
+        if energy > 0.0 {
+            db(energy)
+        } else {
+            f64::NAN
+        }
+    });
     let nyquist = sample_rate / 2.0 + 1.0;
     Reading {
-        level_db: db(level),
-        strike_hf_db: db(band(&strike, ds, STRIKE_SPLIT_HZ, nyquist)
-            / band(&strike, ds, FLOOR_HZ, nyquist).max(1e-30)),
+        level_db: level,
+        strike_hf_db: share(
+            window(mono, sample_rate, STRIKE_S),
+            sample_rate,
+            STRIKE_SPLIT_HZ,
+            nyquist,
+        ),
         body_db: body_band(key).map_or(f64::NAN, |(lo, hi)| {
-            db(band(&body, db_, lo, hi) / band(&body, db_, FLOOR_HZ, nyquist).max(1e-30))
+            share(window(mono, sample_rate, BODY_S), sample_rate, lo, hi)
         }),
     }
 }
@@ -541,8 +577,15 @@ impl Board {
             }
             let _ = writeln!(s, "{:>8}{:>8}{:>8}", "all", "floor", "keys");
             for register in Register::ALL {
+                // The keys that contribute to this statistic, not the keys
+                // recorded: the band under the note is not read in the low bass.
                 let keys = {
-                    let mut k: Vec<u8> = self.of(register, None).map(|c| c.key).collect();
+                    let mut k: Vec<u8> = self
+                        .of(register, None)
+                        .filter(|c| self.error(c, statistic).is_finite())
+                        .map(|c| c.key)
+                        .collect();
+                    k.sort_unstable();
                     k.dedup();
                     k.len()
                 };
@@ -627,6 +670,11 @@ fn measure_with(
     engine_cache: &EngineRenders,
     reference_cached: bool,
 ) -> Result<Board> {
+    if velocities.is_empty() || velocities.iter().any(|&v| v == 0 || v > 127) {
+        return Err(Error::Config(format!(
+            "the register board needs velocities in 1..=127, got {velocities:?}"
+        )));
+    }
     let mut velocities = velocities.to_vec();
     velocities.sort_unstable();
     velocities.dedup();
@@ -749,6 +797,15 @@ mod tests {
         // 100 Hz at a tenth of the amplitude of 500 Hz: -20 dB of the energy.
         let r = read(&tone(&[(100.0, 0.05), (500.0, 0.5)], 0.6), SR, 72);
         assert!((r.body_db - (db(0.01) - db(1.01))).abs() < 0.1, "{r:?}");
+    }
+
+    #[test]
+    fn a_window_past_the_clip_or_a_silent_one_is_not_read() {
+        // 0.3 s: the strike window is there, the level and body windows are not.
+        let r = read(&tone(&[(1_000.0, 0.5), (8_000.0, 0.5)], 0.3), SR, 72);
+        assert!(r.strike_hf_db.is_finite() && r.level_db.is_nan() && r.body_db.is_nan());
+        let r = read(&vec![0.0; (0.6 * SR) as usize], SR, 72);
+        assert!(r.level_db.is_nan() && r.strike_hf_db.is_nan() && r.body_db.is_nan());
     }
 
     #[test]

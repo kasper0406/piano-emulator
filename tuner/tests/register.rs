@@ -27,8 +27,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use piano_emulator::preset::{Preset, RegisterVelocityCurve, VelocityCurve};
-use piano_tuner::register::{measure, Board, Register, Statistic, VELOCITIES};
-use piano_tuner::renders::EngineRenders;
+use piano_tuner::register::{measure_uncached, Board, Register, Statistic, VELOCITIES};
 
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -74,7 +73,9 @@ fn with_ab057c7s_board_decay(mut preset: Preset) -> Preset {
 
 fn board(preset: &Preset) -> Board {
     let sfz = sfz().expect("checked by the caller");
-    measure(preset, &sfz, &VELOCITIES, &EngineRenders::off()).expect("the board measures")
+    // Uncached on both sides: the reference cache is keyed on the instrument
+    // definition and not on the samples, and a gate must not score a stale one.
+    measure_uncached(preset, &sfz, &VELOCITIES).expect("the board measures")
 }
 
 fn shipped() -> Option<&'static Board> {
@@ -107,6 +108,13 @@ fn level_by_register_and_the_strikes_upper_share_are_inside_their_bars() {
     };
     let report = board.report();
     println!("{report}");
+    // Salamander records 30 keys; every one of them is read at every velocity.
+    assert_eq!(
+        board.cells.len(),
+        30 * VELOCITIES.len(),
+        "the board read {} cells\n{report}",
+        board.cells.len()
+    );
     let verdicts = board.verdicts();
     // Every cell the gate names must have been measured: a library missing a
     // register would otherwise pass by having nothing to judge.
@@ -161,10 +169,18 @@ fn the_register_gate_fails_on_pr7s_hammer_law() {
     }
 }
 
-/// The guard on the known gap below: whatever the body band's distance from
-/// the recording, the fitted `fdn_t60_lf` must hold it closer than the 0.4 s
-/// board `ab057c7` shipped, with nothing else changed, by more than the
-/// register's own take-to-take floor.
+/// How far the band under the note sat from the recording when `fdn_t60_lf`
+/// was fitted (`DECISIONS.md` 538), dB, by register. A ratchet: the guard
+/// below refuses any change that moves the column further out than this by
+/// more than the register's floor, and these come down when the gap does.
+const BODY_AT_THE_FIT: [(Register, f64); 2] = [(Register::Tenor, 3.88), (Register::Treble, 5.88)];
+
+/// The guard on the known gap below. Whatever the band under the note's
+/// distance from the recording, (i) the fitted `fdn_t60_lf` must hold it
+/// closer than the 0.4 s board `ab057c7` shipped, with nothing else changed,
+/// by more than the register's own take-to-take floor, and (ii) it must not
+/// sit further out than it did at the fit by more than that floor — so a
+/// decay halfway back to 0.4 s fails here too, not only the whole way.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
 fn the_fitted_board_decay_holds_the_body_band_closer_than_the_old_one() {
@@ -172,10 +188,17 @@ fn the_fitted_board_decay_holds_the_body_band_closer_than_the_old_one() {
         eprintln!("no data/salamander in this tree; skipping the body-band guard");
         return;
     };
-    for register in [Register::Tenor, Register::Treble] {
+    for (register, at_the_fit) in BODY_AT_THE_FIT {
         let a = now.mean(register, None, Statistic::Body).expect("cells");
         let b = before.mean(register, None, Statistic::Body).expect("cells");
         let floor = now.floor(register, Statistic::Body).expect("cells");
+        assert!(
+            a.abs() <= at_the_fit + floor,
+            "{}: the band under the note reads {a:+.2} dB, out past its {at_the_fit:.2} at \
+             the fit by more than the floor of {floor:.2}\n{}",
+            register.name(),
+            now.report()
+        );
         assert!(
             b.abs() - a.abs() > floor,
             "{}: the body band reads {a:+.2} dB against the 0.4 s board's {b:+.2}, an \
@@ -188,7 +211,7 @@ fn the_fitted_board_decay_holds_the_body_band_closer_than_the_old_one() {
 }
 
 #[test]
-#[ignore = "DECISIONS.md 538/541 known gap: the share of the band under the note at 200-500 ms reads about -6.0 dB in the treble against a bar of 1.6 and -4.0 in the tenor against 1.5 on the shipped preset; no fdn_t60_lf closes it, because the residual is the shape of the board's low band. Run with --ignored --release to read the current distance"]
+#[ignore = "DECISIONS.md 538/541 known gap: the share of the band under the note at 200-500 ms reads about -5.9 dB in the treble against a bar of 1.6 and -3.9 in the tenor against 1.5 on the shipped preset. fdn_t60_lf 0.8 s reads this column closed, but only by averaging a 31-125 Hz still short with a 125-250 Hz 9 dB over; the residual is the shape of the board's low band. Run with --ignored --release to read the current distance"]
 fn the_body_band_under_the_note_is_inside_its_bar() {
     let Some(board) = shipped() else {
         eprintln!("no data/salamander in this tree; skipping the body-band gap");
