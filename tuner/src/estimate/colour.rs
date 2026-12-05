@@ -7,9 +7,10 @@
 //! `estimate::texture` draws the unsampled keys' `notes.partial_gains` rows as a
 //! **roughness**: an AR(1) series with the recorded rows' spread, with the tilt
 //! projected out of every row of eight cells or more (`DECISIONS.md` 286) and
-//! only the level projected out of the shorter ones. Above about C5 every row is
-//! shorter than eight cells, so the draw leaves the engine's own excitation
-//! tilt standing there — and from about G#6 up that tilt is **9-15 dB too
+//! only the level projected out of the shorter ones. Either way a drawn row
+//! carries no *measured* tilt — the long ones none, the short ones (most of
+//! them above C5) only the draw's random one — so the draw leaves the engine's
+//! own excitation tilt standing — and from about G#6 up that tilt is **9-15 dB too
 //! bright at 4-8 kHz in the first 30 ms**, the half of the error the measured
 //! rows at the recorded keys correct and the drawn rows cannot, because a draw
 //! that measured nothing about this key's colour carries none of it. Measured on
@@ -108,18 +109,18 @@ pub fn partial_groups(partial_hz: &[f64]) -> [Vec<usize>; BANDS] {
 ///
 /// Hann-windowed, read within ±`f0`/4 of each frequency in `partial_hz`, so two
 /// neighbouring partials never share a bin. Returns one value per entry of
-/// `partial_hz`, or an empty vector for a window that is silent or too short to
-/// hold a period of `f0`.
+/// `partial_hz`, or an empty vector for a window that is silent, shorter than
+/// [`WINDOW_S`], or of a non-positive `f0`. A partial's reach never extends
+/// under [`TOTAL_FLOOR_HZ`], so every share is a part of the total it is read
+/// against.
 pub fn partial_shares_db(
     signal: &[f32],
     partial_hz: &[f64],
     f0: f64,
     sample_rate: f64,
 ) -> Vec<f64> {
-    let n = ((WINDOW_S * sample_rate) as usize)
-        .min(signal.len())
-        .min(FFT_LEN);
-    if f0 <= 0.0 || (n as f64) < sample_rate / f0 {
+    let n = ((WINDOW_S * sample_rate) as usize).min(FFT_LEN);
+    if f0 <= 0.0 || signal.len() < n || n < 2 {
         return Vec::new();
     }
     let mut buf: Vec<Complex64> = (0..FFT_LEN)
@@ -147,7 +148,7 @@ pub fn partial_shares_db(
     partial_hz
         .iter()
         .map(|&hz| {
-            let lo = (((hz - reach) / bin_hz).ceil().max(0.0)) as usize;
+            let lo = ((((hz - reach) / bin_hz).ceil().max(0.0)) as usize).max(floor_bin);
             let hi = (((hz + reach) / bin_hz).floor() as usize).min(half);
             let energy: f64 = if lo <= hi {
                 power[lo..=hi].iter().sum()
@@ -270,9 +271,12 @@ pub fn correction_db(
 /// The row with each group's error taken out of it, damped, along
 /// [`correction_db`].
 ///
-/// The row is extended (with ones, the engine's own excitation) to the highest
-/// partial a group with an error holds, but never past `max_cells`; cells past
-/// the row's own end that no correction reaches are not written.
+/// When any group has an error, the row is extended (with ones, the engine's
+/// own excitation) to every partial in `partial_hz`, but never past
+/// `max_cells`: the correction is held past the last group's centre, and a
+/// partial above 16 kHz left at the engine's own gain next to a corrected one
+/// under it would be a step of the whole correction between two neighbours.
+/// A row with no error anywhere is returned unchanged.
 pub fn corrected_row(
     row: &[f32],
     partial_hz: &[f64],
@@ -281,16 +285,11 @@ pub fn corrected_row(
     damping: f64,
     max_cells: usize,
 ) -> Vec<f32> {
-    let reach = (0..BANDS)
-        .filter(|&g| errors[g].is_some())
-        .filter_map(|g| groups[g].iter().copied().max())
-        .max()
-        .unwrap_or(0)
-        .min(max_cells);
     let mut out = row.to_vec();
-    if reach == 0 {
+    if errors.iter().all(Option::is_none) {
         return out;
     }
+    let reach = partial_hz.len().min(max_cells);
     if out.len() < reach {
         out.resize(reach, 1.0);
     }
@@ -362,6 +361,10 @@ mod tests {
     fn a_silent_or_short_window_measures_nothing() {
         assert!(partial_shares_db(&vec![0.0; 9600], &[1000.0], 1000.0, SR).is_empty());
         assert!(partial_shares_db(&[0.1; 10], &[1000.0], 100.0, SR).is_empty());
+        // Shorter than the window is not a 100 ms measurement.
+        let half = tone(&[(1000.0, 1.0)], WINDOW_S / 2.0);
+        assert!(partial_shares_db(&half, &[1000.0], 1000.0, SR).is_empty());
+        assert!(!partial_shares_db(&tone(&[(1000.0, 1.0)], WINDOW_S), &[1000.0], 1000.0, SR).is_empty());
     }
 
     #[test]
@@ -422,11 +425,14 @@ mod tests {
         assert!(c.windows(2).all(|w| (w[1] - w[0]).abs() <= 12.0));
         let row = [2.0f32];
         let out = corrected_row(&row, &hz, &groups, &errors, 1.0, 9);
-        assert_eq!(
-            out.len(),
-            9,
-            "extended to the last touched partial, capped by the bank"
-        );
+        assert_eq!(out.len(), 9, "extended to every partial, capped by the bank");
+        // A partial above the last band, in the bank and in no group, gets the
+        // correction held past the last centre and not the engine's own gain.
+        let mut wide = hz.clone();
+        wide.push(17_000.0);
+        let out = corrected_row(&row, &wide, &groups, &errors, 1.0, 48);
+        assert_eq!(out.len(), 11);
+        assert!((f64::from(out[10]) - 10f64.powf(6.0 / 20.0)).abs() < 1e-5);
         assert!((f64::from(out[0]) - 2.0 * 10f64.powf(c[0] / 20.0)).abs() < 1e-5);
         // Nothing to correct: nothing written, not even the extension.
         assert_eq!(

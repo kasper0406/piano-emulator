@@ -26,14 +26,27 @@
 //! every row named in `notes.synthesized_texture` — this stage's corrections to
 //! those rows included — and before `tail`, `noise`, `mics` and `level`, which
 //! are separate commands that run after `fit` in the README's sequence.
-//! Re-running it on its own output re-closes what is already closed, which is
-//! a few hundredths of a decibel.
+//! Re-running it on its own output is **not** a no-op: it continues the
+//! closure, and a key whose groups had not converged moves further (a second
+//! run on the shipped preset moves D7's partial 3 by 5.5 dB). The shipped
+//! preset is one run from the texture stage's output, and `--stage texture
+//! --stage colour` is the re-entrant path.
 //!
-//! **Provenance.** A key the texture draw left without a row (its draw was
-//! refused, or came out shorter than a roughness can live in) and that this
-//! stage writes one for is added to `notes.synthesized_texture`: the row is
-//! not a measurement of the key, and the texture stage has to clear it on a
-//! re-fit or it would read it as one.
+//! **Which keys.** A key is protected if the library declares it at all, at
+//! any velocity, whether or not its recording could be read: a measured row is
+//! never overwritten because its sample failed to decode. Only keys whose
+//! velocity-90 recording was read bracket a closure.
+//!
+//! **Provenance.** Every key this stage changes the row of is named in
+//! `notes.synthesized_texture` — a key the texture draw left without a row
+//! (its draw was refused, or came out shorter than a roughness can live in)
+//! included: the row is not a measurement of the key, and the texture stage
+//! has to clear it on a re-fit or it would read it as one. On a preset the
+//! texture stage built, every other closed key is named there already.
+//!
+//! **Not under `--draw-over-measured`**: that control leaves the unsampled
+//! keys bare on purpose (`DECISIONS.md` 290), and `motion.rs` does not run
+//! this stage with it.
 
 use rayon::prelude::*;
 
@@ -73,7 +86,8 @@ struct Closure {
     groups: [Vec<usize>; BANDS],
     target: [Option<f64>; BANDS],
     level_db: f64,
-    had_row: bool,
+    /// The row as the stage found it.
+    before: Vec<f32>,
 }
 
 /// Runs the stage on `preset` in place. `only`, if not empty, restricts it to
@@ -101,6 +115,7 @@ pub fn close_colour(preset: &mut Preset, library: &SampleLibrary, only: &[u8]) {
         })
         .collect();
     let recorded_keys: Vec<u8> = recorded.iter().map(|r| r.0).collect();
+    let declared: Vec<u8> = library.keys().collect();
     let shares_of = |key: u8| -> &[f64] {
         &recorded
             .iter()
@@ -111,7 +126,7 @@ pub fn close_colour(preset: &mut Preset, library: &SampleLibrary, only: &[u8]) {
 
     let mut closures: Vec<Closure> = (LOWEST_CLOSED_KEY..=HIGHEST_KEY)
         .filter(|key| only.is_empty() || only.contains(key))
-        .filter(|key| !recorded_keys.contains(key))
+        .filter(|key| !declared.contains(key))
         .filter_map(|key| {
             let index = key_index(key)?;
             let (lo, hi) = bracketing(&recorded_keys, key)?;
@@ -119,7 +134,7 @@ pub fn close_colour(preset: &mut Preset, library: &SampleLibrary, only: &[u8]) {
             let groups = partial_groups(&partial_hz);
             let target =
                 interpolated_target(key, (lo, shares_of(lo)), (hi, shares_of(hi)), &groups);
-            let had_row = !preset.notes.partial_gains[index].is_empty();
+            let before = preset.notes.partial_gains[index].clone();
             Some(Closure {
                 key,
                 index,
@@ -128,13 +143,15 @@ pub fn close_colour(preset: &mut Preset, library: &SampleLibrary, only: &[u8]) {
                 groups,
                 target,
                 level_db: f64::NAN,
-                had_row,
+                before,
             })
         })
         .collect();
     println!(
-        "{} recorded keys at velocity {COLOUR_VELOCITY}; closing {} unsampled keys from {} up",
+        "{} of the library's {} keys read at velocity {COLOUR_VELOCITY}; \
+         closing {} unsampled keys from {} up",
         recorded.len(),
+        declared.len(),
         closures.len(),
         LOWEST_CLOSED_KEY
     );
@@ -210,7 +227,7 @@ pub fn close_colour(preset: &mut Preset, library: &SampleLibrary, only: &[u8]) {
     let mut drawn = std::mem::take(&mut preset.notes.synthesized_texture);
     let added: Vec<u8> = closures
         .iter()
-        .filter(|c| !c.had_row && !preset.notes.partial_gains[c.index].is_empty())
+        .filter(|c| preset.notes.partial_gains[c.index] != c.before)
         .map(|c| c.key)
         .filter(|key| !drawn.contains(key))
         .collect();
@@ -219,8 +236,8 @@ pub fn close_colour(preset: &mut Preset, library: &SampleLibrary, only: &[u8]) {
     drawn.dedup();
     preset.notes.synthesized_texture = drawn;
     println!(
-        "closed {} keys; {} of them had no row and are now named in \
-         notes.synthesized_texture: {added:?}",
+        "closed {} keys; {} of them were not named in notes.synthesized_texture \
+         and now are: {added:?}",
         closures.len(),
         added.len()
     );
@@ -253,8 +270,14 @@ fn partials(
     Some((f64::from(preset.notes.f0_hz[index]), hz))
 }
 
-/// Mono fold-down of one strike, from frame 0 of the render after the preroll.
-fn strike(engine: &piano_emulator::preset::Preset, key: u8, vel: u8, seconds: f64) -> Vec<f32> {
+/// Mono fold-down of one strike at `PREROLL_S`, from `skip_s` into the render.
+fn strike(
+    engine: &piano_emulator::preset::Preset,
+    key: u8,
+    vel: u8,
+    seconds: f64,
+    skip_s: f64,
+) -> Vec<f32> {
     let events = [RenderEvent::new(
         PREROLL_S as f32,
         Event::NoteOn {
@@ -263,7 +286,7 @@ fn strike(engine: &piano_emulator::preset::Preset, key: u8, vel: u8, seconds: f6
         },
     )];
     let (left, right) = render_to_buffer(engine, &events, (PREROLL_S + seconds) as f32);
-    let skip = (PREROLL_S * SR) as usize;
+    let skip = (skip_s * SR) as usize;
     left.iter()
         .zip(&right)
         .skip(skip)
@@ -271,9 +294,13 @@ fn strike(engine: &piano_emulator::preset::Preset, key: u8, vel: u8, seconds: f6
         .collect()
 }
 
-/// The colour render, cut at its own onset the way the recording is.
+/// The colour render, cut at its own onset the way the recording is. The
+/// whole render, preroll included, goes to the detector: the renderer starts a
+/// note at the top of the block its event falls in, up to a block before
+/// `PREROLL_S`, and cutting at `PREROLL_S` first would cut off the attack this
+/// window is aligned on.
 fn colour_render(engine: &piano_emulator::preset::Preset, key: u8) -> Vec<f32> {
-    let mono = strike(engine, key, COLOUR_VELOCITY, COLOUR_RENDER_S);
+    let mono = strike(engine, key, COLOUR_VELOCITY, COLOUR_RENDER_S, 0.0);
     let start = (detect_onset(&mono, SR) * SR).round() as usize;
     let mut cut = mono[start.min(mono.len())..].to_vec();
     cut.truncate((WINDOW_S * SR) as usize + 1);
@@ -285,7 +312,8 @@ fn levels_of(engine: &piano_emulator::preset::Preset, closures: &[Closure]) -> V
     closures
         .par_iter()
         .map(|c| {
-            let mono = strike(engine, c.key, LEVEL_VELOCITY, LEVEL_HEAD_S + 0.05);
+            // The level tool's own convention: cut at `PREROLL_S`.
+            let mono = strike(engine, c.key, LEVEL_VELOCITY, LEVEL_HEAD_S + 0.05, PREROLL_S);
             let n = ((LEVEL_HEAD_S * SR) as usize).min(mono.len());
             a_weighted_db(&mono[..n], SR)
         })

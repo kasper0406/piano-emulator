@@ -37,8 +37,8 @@ use std::sync::OnceLock;
 
 use piano_emulator::preset::{Preset, RegisterVelocityCurve, VelocityCurve};
 use piano_tuner::register::{
-    body_band, measure_uncached, measure_upper_uncached, Board, Register, Statistic, UpperBoard,
-    UPPER_BANDS_HZ, UPPER_LOWEST_KEY, UPPER_WINDOWS_S, VELOCITIES,
+    body_band, measure_uncached, measure_upper_uncached, Board, Keys, Register, Statistic,
+    UpperBoard, UPPER_BANDS_HZ, UPPER_LOWEST_KEY, UPPER_WINDOWS_S, VELOCITIES,
 };
 
 fn repo() -> PathBuf {
@@ -358,6 +358,25 @@ fn the_upper_bands_of_every_key_are_inside_their_bars() {
         "the gate judged {} of its 6 cells\n{report}",
         verdicts.len()
     );
+    // Every gated mean reads every cell it was written for, the unsampled
+    // keys' and the recorded keys' at every velocity: a mean the recorded keys
+    // alone carried would pass on exactly the defect this gate exists for.
+    for v in &verdicts {
+        for keys in [Keys::Unsampled, Keys::Recorded] {
+            let cells = board
+                .cells
+                .iter()
+                .filter(|c| Register::of(c.key) == v.register)
+                .filter(|c| c.recorded == (keys == Keys::Recorded))
+                .count();
+            let read = board.count(v.register, None, keys, v.band, v.window);
+            assert!(
+                cells > 0 && read == cells,
+                "{}: {keys:?} keys read {read} of {cells} cells\n{report}",
+                verdict_line(v)
+            );
+        }
+    }
     let failed: Vec<String> = verdicts
         .iter()
         .filter(|v| !v.pass)
@@ -384,8 +403,10 @@ fn the_upper_band_gate_fails_on_rows_that_carry_no_colour() {
         .collect();
     assert_eq!(treble.len(), 4, "{report}");
     for v in treble {
+        // Over the bar on the bright side: the defect was too much upper band,
+        // and a reading too dark would be a different failure.
         assert!(
-            !v.pass,
+            v.value > v.bar,
             "the engine's own colour passes the upper-band gate at {}, so the column \
              does not test what it was written for\n{report}",
             verdict_line(&v)
@@ -394,7 +415,7 @@ fn the_upper_band_gate_fails_on_rows_that_carry_no_colour() {
 }
 
 #[test]
-#[ignore = "DECISIONS.md 545 known gap: the top octave's 8-16 kHz reads about +3.3 dB over 30-100 ms and +4.1 over 100-500 ms against bars of 1.6 and 1.5 on the shipped preset (+10.8 and +14.9 before the colour stage), growing with velocity: the recordings' upper partials there fall 15-25 dB in the first 100 ms and the engine's 5-10, and no stage fits a decay row above F#6. Run with --ignored --release to read the current distance"]
+#[ignore = "DECISIONS.md 545 known gap: the top octave's 8-16 kHz reads about +3.4 dB over 30-100 ms and +4.0 over 100-500 ms against bars of 1.6 and 1.5 on the shipped preset (+10.8 and +14.9 before the colour stage), growing with velocity: the recordings' upper partials there fall 15-25 dB in the first 100 ms and the engine's 5-10, and no stage fits a decay row above F#6. Run with --ignored --release to read the current distance"]
 fn the_top_octaves_upper_band_is_inside_its_bar() {
     known_gap(Register::Top);
 }

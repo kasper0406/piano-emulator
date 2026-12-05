@@ -682,6 +682,7 @@ fn measure_with(
     engine_cache: &EngineRenders,
     reference_cached: bool,
 ) -> Result<Board> {
+    check_velocities(velocities)?;
     let library = SampleLibrary::from_sfz(sfz)?;
     let keys: Vec<u8> = library.keys().collect();
     let cells = render_cells(
@@ -706,6 +707,15 @@ fn measure_with(
     Ok(Board::new(cells))
 }
 
+fn check_velocities(velocities: &[u8]) -> Result<()> {
+    if velocities.is_empty() || velocities.iter().any(|&v| v == 0 || v > 127) {
+        return Err(Error::Config(format!(
+            "the register board needs velocities in 1..=127, got {velocities:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Renders every `(key, velocity)` of `keys` x `velocities` on the engine, on
 /// the reference player at that velocity and on the reference player at the
 /// neighbouring layer ([`VelocityLayers::alternate`]), and reads each of the
@@ -723,11 +733,7 @@ fn render_cells<R: Send>(
     reference_cached: bool,
     reader: fn(&[f32], f64, u8) -> R,
 ) -> Result<Vec<(u8, u8, [R; 3])>> {
-    if velocities.is_empty() || velocities.iter().any(|&v| v == 0 || v > 127) {
-        return Err(Error::Config(format!(
-            "the register board needs velocities in 1..=127, got {velocities:?}"
-        )));
-    }
+    check_velocities(velocities)?;
     let mut velocities = velocities.to_vec();
     velocities.sort_unstable();
     velocities.dedup();
@@ -994,6 +1000,21 @@ impl UpperBoard {
         )
     }
 
+    /// How many cells a [`UpperBoard::mean`] over the same selection reads:
+    /// both the engine-recording and the take-recording distances finite.
+    pub fn count(
+        &self,
+        register: Register,
+        velocity: Option<u8>,
+        keys: Keys,
+        band: usize,
+        window: usize,
+    ) -> usize {
+        self.select(register, velocity, keys)
+            .filter(|c| Self::reads(c, band, window))
+            .count()
+    }
+
     /// The register's mean absolute take-to-take distance over the same cells.
     pub fn floor(
         &self,
@@ -1179,6 +1200,7 @@ fn measure_upper_with(
     engine_cache: &EngineRenders,
     reference_cached: bool,
 ) -> Result<UpperBoard> {
+    check_velocities(velocities)?;
     let library = SampleLibrary::from_sfz(sfz)?;
     let recorded: Vec<u8> = library.keys().collect();
     let keys: Vec<u8> = (UPPER_LOWEST_KEY..=piano_emulator::types::HIGHEST_KEY).collect();

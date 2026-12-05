@@ -614,7 +614,8 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // ---- 6. the unsampled keys' colour, closed on the render ----------------
-    if wants("colour") {
+    // Not under item 290's control, which leaves the unsampled keys bare.
+    if wants("colour") && !draw_over_measured {
         super::colour::close_colour(&mut preset, &library, &only);
     }
 

@@ -402,16 +402,16 @@ through the same rails, the same power pin and the same close-on-the-render the 
 without guessing. `DECISIONS.md` 284-291.
 
 Its sixth stage, `--stage colour`, closes what the draw leaves standing on purpose: a drawn row
-carries no tilt, so above C5, where every drawn row is shorter than eight cells, the unsampled keys
-kept the engine's own excitation colour — **12.5 dB too much 4-8 kHz** through the reference piece,
+carries no measured tilt (it is projected out of the long rows, and the short ones carry only the
+draw's random one), so above C5 the unsampled keys kept the engine's own excitation colour — **12.5 dB too much 4-8 kHz** through the reference piece,
 85 % of it from those keys. For every unsampled key from C5 up the stage renders the note at
 velocity 90, groups its partials by their own frequency into the octaves 1-2, 2-4, 4-8 and 8-16 kHz,
 and closes each group's share of the first 100 ms on the **same partial numbers** of the two recorded
-keys either side, interpolated in key, with a correction that is smooth in log frequency so it adds
-no step between neighbouring partials; the key's level is put back where the level stage left it,
+keys either side, interpolated in key, with a correction that is smooth in log frequency and covers
+every partial of the key's bank, so it adds no step of its own between neighbouring partials; the key's level is put back where the level stage left it,
 read the way that stage reads it. Recorded keys are not touched. Through the piece the 4-8 kHz share
-goes from +12.5 to −0.8 dB of the sampled library's; 2-4 kHz goes from −1.0 to −2.7 and 8-16 kHz
-from +14.3 to +11.8, the top octave's decay, which no stage fits yet. A key the draw left with no row and
+goes from +12.5 to −0.9 dB of the sampled library's; 2-4 kHz goes from −1.0 to −2.8 and 8-16 kHz
+from +14.3 to +11.7, the top octave's decay, which no stage fits yet. A key the draw left with no row and
 this stage writes one for is added to `notes.synthesized_texture`, because the texture stage clears
 that list before it draws. `DECISIONS.md` 543-546.
 

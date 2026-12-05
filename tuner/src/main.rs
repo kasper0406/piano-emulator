@@ -62,10 +62,10 @@ the preset factory, in the order the stages run:
         stage 1: everything an isolated recorded note identifies, over a
         whole sample library
   fit <instrument.sfz> --preset <base.toml> [--out <f>] [--stage <name>]...
-        stage 2, the per-note fits. Stages, in order, and all five run when
+        stage 2, the per-note fits. Stages, in order, and all six run when
         --stage is not given: false_beat, strike_direction, detune,
-        partial_gains, texture. --stage partials is the sixth and runs
-        alone: it is not re-entrant and is fitted from the survey base.
+        partial_gains, texture, colour. --stage partials is the seventh and
+        runs alone: it is not re-entrant and is fitted from the survey base.
         Also: --key <n>, --draw-over-measured (motion stages);
         --keys <a,b,..>, --cache <dir> (partials).
   sympathetic <instrument.sfz> --preset <base.toml> [--out <f>]
@@ -125,7 +125,10 @@ the audits:
                                           included: level, the strike's share
                                           above 4 kHz in 0-50 ms, and 50-250 Hz
                                           under the note's fundamental at
-                                          200-500 ms (DECISIONS.md 541)
+                                          200-500 ms (DECISIONS.md 541);
+                                          --upper: 2-16 kHz by time window at
+                                          every key from C3 up, the unsampled
+                                          ones included (DECISIONS.md 545)
   residuals [data] [preset.toml] [cache]  the whole residual census
   ab [data] [renders/salamander-ab]       A/B renders of both presets
 
