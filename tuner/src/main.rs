@@ -124,7 +124,8 @@ the audits:
                                           by register and velocity, soft ones
                                           included: level, the strike's share
                                           above 4 kHz in 0-50 ms, and 50-250 Hz
-                                          at 200-500 ms (DECISIONS.md 541)
+                                          under the note's fundamental at
+                                          200-500 ms (DECISIONS.md 541)
   residuals [data] [preset.toml] [cache]  the whole residual census
   ab [data] [renders/salamander-ab]       A/B renders of both presets
 

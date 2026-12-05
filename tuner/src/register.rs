@@ -25,12 +25,12 @@
 //!   loud, because the hammer's speed law is a function of velocity and a
 //!   board that reads one velocity cannot see its *shape*;
 //! * **the body band under the note while it sounds**: the share of
-//!   [`BODY_BAND`] (50-250 Hz) in the [`BODY_S`] window (200-500 ms), engine
-//!   minus recording. Under a tenor or treble note that band holds no partial
-//!   of the struck string at all; what is in it on the recording is the board
-//!   and the case ringing, and on the engine it is the soundboard's FDN and
-//!   its body modes — `soundboard.fdn_t60_lf`, which was hand-set at 0.4 s and
-//!   never fitted.
+//!   [`body_band`] — 50-250 Hz, stopped a third of an octave under the note's
+//!   own fundamental — in the [`BODY_S`] window (200-500 ms), engine minus
+//!   recording. That band holds no partial of the struck string; what is in it
+//!   on the recording is the board and the case ringing, and on the engine it
+//!   is the soundboard's FDN and its body modes — `soundboard.fdn_t60_lf`,
+//!   which was hand-set at 0.4 s and never fitted, and `[[soundboard.body_modes]]`.
 //!
 //! # The floor
 //!
@@ -53,7 +53,15 @@
 //! register's own floor, with [`MIN_BAR_DB`] under it. The per-velocity rows
 //! are printed by `piano-tuner register` and not gated. Which registers each
 //! column gates is [`GATED`]; the body band is a [`KNOWN_GAP`], measured
-//! against the same bars and reported, because no preset field closes it.
+//! against the same bars and reported, because no single preset field closes
+//! it.
+//!
+//! A register mean over velocities can pass while one velocity of it does not
+//! (Salamander's tenor strike share is +1.2 dB overall and +4.9 at velocity
+//! 90), and the bar compares that signed mean with the mean *absolute*
+//! per-cell take distance — the generous of the two possible pairings. A
+//! per-velocity gate needs a floor built on the same aggregation; until it
+//! has one, the per-velocity rows are printed for a reader and not asserted.
 
 use std::path::Path;
 
@@ -81,8 +89,28 @@ pub const STRIKE_S: (f64, f64) = (0.0, 0.05);
 pub const BODY_S: (f64, f64) = (0.2, 0.5);
 /// Where the strike's "high" share starts.
 pub const STRIKE_SPLIT_HZ: f64 = 4_000.0;
-/// The band under a tenor or treble note's fundamental.
+/// The widest band the body column reads: 50-250 Hz, cut for each note at
+/// [`body_band`] so that it is always *under* the note's fundamental.
 pub const BODY_BAND: (f64, f64) = (50.0, 250.0);
+/// How far under the fundamental the body band stops: a third of an octave,
+/// clear of the fundamental's own window main lobe at every key the column
+/// reads (the 300 ms Hann window's lobe is ±7 Hz; a third of an octave under
+/// C3 is 27 Hz).
+pub const BODY_CLEARANCE_OCTAVES: f64 = 1.0 / 3.0;
+/// A body band narrower than this many octaves is not read at all (the note's
+/// fundamental is too close to 50 Hz for anything under it to be the board).
+pub const BODY_MIN_OCTAVES: f64 = 0.5;
+
+/// The band the body column reads under `key`: [`BODY_BAND`], with its top
+/// moved down to [`BODY_CLEARANCE_OCTAVES`] under the key's equal-tempered
+/// fundamental, so that no partial of the struck string is in it. `None`
+/// when what is left is narrower than [`BODY_MIN_OCTAVES`] — every key below
+/// F#2, where there is no "under the note" in this band.
+pub fn body_band(key: u8) -> Option<(f64, f64)> {
+    let f0 = 440.0 * 2f64.powf((f64::from(key) - 69.0) / 12.0);
+    let hi = BODY_BAND.1.min(f0 * 2f64.powf(-BODY_CLEARANCE_OCTAVES));
+    ((hi / BODY_BAND.0).log2() >= BODY_MIN_OCTAVES).then_some((BODY_BAND.0, hi))
+}
 /// The bottom of "the whole band" a share is taken of: under it is room rumble
 /// on the recording and nothing at all on the engine.
 pub const FLOOR_HZ: f64 = 30.0;
@@ -152,7 +180,8 @@ pub enum Statistic {
     Level,
     /// Share of the band above [`STRIKE_SPLIT_HZ`] over [`STRIKE_S`], dB.
     StrikeHf,
-    /// Share of [`BODY_BAND`] over [`BODY_S`], dB.
+    /// Share of [`body_band`] (50-250 Hz, under the note's fundamental) over
+    /// [`BODY_S`], dB; not read where that band is empty.
     Body,
 }
 
@@ -163,7 +192,7 @@ impl Statistic {
         match self {
             Statistic::Level => "level 0-500 ms",
             Statistic::StrikeHf => ">4 kHz share 0-50 ms",
-            Statistic::Body => "50-250 Hz share 200-500 ms",
+            Statistic::Body => "50-250 Hz under f0, 200-500 ms",
         }
     }
 
@@ -198,19 +227,20 @@ pub const GATED: [(Statistic, &[Register]); 2] = [
 /// The columns that are measured against the same bars and reported, but that
 /// the shipped instrument does not pass and no preset field can make it pass.
 ///
-/// **The body band, tenor and treble.** Under those notes the recording keeps
-/// 50-250 Hz ringing for a second and more, and the engine's only lever on it
-/// is `soundboard.fdn_t60_lf`, one decay time for the whole low band of the
-/// board's FDN. Lengthening it far enough to close the treble's 200-500 ms
-/// column puts 250-630 Hz 5-8 dB *over* the recording from 100 ms on
-/// (`DECISIONS.md` 538's grid), so the shipped value is the one that minimises
-/// the error over four octave bands and three windows, and the treble column
-/// stays about 6 dB short of a 1.6 dB bar. Closing it needs a board whose low
-/// band decays in more than one band — an engine change, not a calibration.
+/// **The band under the note, tenor and treble.** Under those notes the
+/// recording keeps the board's low band ringing for a second and more. The
+/// fitted `soundboard.fdn_t60_lf` is the best single value over the low octave
+/// bands and windows of `DECISIONS.md` 538's grid, and on that grid the
+/// residual is a *shape*: at 200-500 ms the engine's 31-125 Hz is 6-12 dB short
+/// of the recording while 125-500 Hz is 3-4 dB over, and a longer decay trades
+/// one for the other. So the treble reads about 6 dB short of a 1.6 dB bar and
+/// the tenor about 4 dB short of 1.5. Whether the body modes' Q and gain or the
+/// FDN's low-band crossover close it is item 542's follow-up.
 /// `tuner/tests/register.rs` asserts the gap as an `#[ignore]`d known gap, the
-/// convention of `tuner/tests/melody.rs`'s D488 gate, and guards the
-/// recalibration itself with a comparison instead: the shipped board must sit
-/// closer to the recording than PR 7's did by more than its own floor.
+/// convention of `tuner/tests/melody.rs`'s D488 gate, and guards the fit itself
+/// with a comparison instead: with only `fdn_t60_lf` put back to the 0.4 s
+/// `ab057c7` shipped, the board must read further from the recording by more
+/// than its own floor.
 pub const KNOWN_GAP: [(Statistic, &[Register]); 1] =
     [(Statistic::Body, &[Register::Tenor, Register::Treble])];
 
@@ -260,8 +290,8 @@ fn band(p: &[f64], spacing: f64, lo: f64, hi: f64) -> f64 {
         .sum()
 }
 
-/// Reads one note whose onset is the first sample of `mono`.
-pub fn read(mono: &[f32], sample_rate: f64) -> Reading {
+/// Reads one note of `key` whose onset is the first sample of `mono`.
+pub fn read(mono: &[f32], sample_rate: f64, key: u8) -> Reading {
     let head = slice(mono, sample_rate, LEVEL_S);
     let level = head
         .iter()
@@ -275,17 +305,18 @@ pub fn read(mono: &[f32], sample_rate: f64) -> Reading {
         level_db: db(level),
         strike_hf_db: db(band(&strike, ds, STRIKE_SPLIT_HZ, nyquist)
             / band(&strike, ds, FLOOR_HZ, nyquist).max(1e-30)),
-        body_db: db(band(&body, db_, BODY_BAND.0, BODY_BAND.1)
-            / band(&body, db_, FLOOR_HZ, nyquist).max(1e-30)),
+        body_db: body_band(key).map_or(f64::NAN, |(lo, hi)| {
+            db(band(&body, db_, lo, hi) / band(&body, db_, FLOOR_HZ, nyquist).max(1e-30))
+        }),
     }
 }
 
 /// Reads one note from wherever its onset is, by the crate's own detector
 /// ([`detect_onset`]), applied the same way to both sides.
-pub fn read_from_onset(mono: &[f32], sample_rate: f64) -> Reading {
+pub fn read_from_onset(mono: &[f32], sample_rate: f64, key: u8) -> Reading {
     let onset = detect_onset(mono, sample_rate);
     let skip = ((onset * sample_rate).round() as usize).min(mono.len());
-    read(&mono[skip..], sample_rate)
+    read(&mono[skip..], sample_rate, key)
 }
 
 /// One recorded key at one velocity: the engine, the recording, and the
@@ -336,8 +367,12 @@ fn median(mut v: Vec<f64>) -> f64 {
     }
 }
 
+/// The mean of the finite values; `None` when there are none. A NaN is a cell
+/// the statistic does not read (the body band under a bass note).
 fn mean(v: impl Iterator<Item = f64>) -> Option<f64> {
-    let (s, n) = v.fold((0.0, 0usize), |(s, n), x| (s + x, n + 1));
+    let (s, n) = v
+        .filter(|x| x.is_finite())
+        .fold((0.0, 0usize), |(s, n), x| (s + x, n + 1));
     (n > 0).then(|| s / n as f64)
 }
 
@@ -565,15 +600,36 @@ impl Board {
 /// board.
 ///
 /// Reference renders are cached under [`cache::reference_dir`] of the
-/// library's own directory, keyed like `piano-tuner level`'s; engine renders
-/// through [`EngineRenders`] when `engine_cache` is given. Both are optional
-/// speed: a miss renders, and the board is the same bytes either way.
+/// library's own directory, keyed like `piano-tuner level`'s — on the
+/// instrument definition's bytes, not on the sample files it names, so a
+/// library whose recordings were replaced under the same names needs
+/// [`measure_uncached`]; engine renders go through `engine_cache`. Both are
+/// optional speed: a miss renders, and the board is the same bytes either way.
 pub fn measure(
     preset: &Preset,
     sfz: &Path,
     velocities: &[u8],
     engine_cache: &EngineRenders,
 ) -> Result<Board> {
+    measure_with(preset, sfz, velocities, engine_cache, true)
+}
+
+/// [`measure`] with the reference cache neither read nor written, and the
+/// engine's renders taken fresh: `piano-tuner register --no-cache`.
+pub fn measure_uncached(preset: &Preset, sfz: &Path, velocities: &[u8]) -> Result<Board> {
+    measure_with(preset, sfz, velocities, &EngineRenders::off(), false)
+}
+
+fn measure_with(
+    preset: &Preset,
+    sfz: &Path,
+    velocities: &[u8],
+    engine_cache: &EngineRenders,
+    reference_cached: bool,
+) -> Result<Board> {
+    let mut velocities = velocities.to_vec();
+    velocities.sort_unstable();
+    velocities.dedup();
     let library = SampleLibrary::from_sfz(sfz)?;
     let layers = VelocityLayers::from_library(&library)?;
     let mut keys: Vec<u8> = library.keys().collect();
@@ -617,16 +673,21 @@ pub fn measure(
                                 "register-key{key:03}-v{vel:03}-{}.wav",
                                 print.hex()
                             ));
-                            let audio = cache::audio(&path, || {
+                            let mut render = || {
                                 sampler.render(
                                     &[TimedEvent::new(0.0, SamplerEvent::NoteOn { key, vel })],
                                     REFERENCE_S,
                                 )
-                            })?;
+                            };
+                            let audio = if reference_cached {
+                                cache::audio(&path, render)?
+                            } else {
+                                render()?
+                            };
                             if sampler.cached_buffers() > 8 {
                                 sampler.clear_cache();
                             }
-                            Ok(read_from_onset(&audio.mono(), sr))
+                            Ok(read_from_onset(&audio.mono(), sr, key))
                         };
                         let recording = reference(velocity)?;
                         let take = reference(layers.alternate(velocity))?;
@@ -635,7 +696,7 @@ pub fn measure(
                         out.push(Cell {
                             key,
                             velocity,
-                            engine: read_from_onset(&engine.mono(), sr),
+                            engine: read_from_onset(&engine.mono(), sr, key),
                             recording,
                             take,
                         });
@@ -676,25 +737,45 @@ mod tests {
     #[test]
     fn the_strike_share_is_the_energy_above_the_split() {
         // Equal amplitudes at 1 kHz and 8 kHz: half the energy is above 4 kHz.
-        let r = read(&tone(&[(1_000.0, 0.5), (8_000.0, 0.5)], 0.6), SR);
+        let r = read(&tone(&[(1_000.0, 0.5), (8_000.0, 0.5)], 0.6), SR, 72);
         assert!((r.strike_hf_db - db(0.5)).abs() < 0.1, "{r:?}");
         // Nothing above the split reads as a very small share, not as zero.
-        let r = read(&tone(&[(1_000.0, 0.5)], 0.6), SR);
+        let r = read(&tone(&[(1_000.0, 0.5)], 0.6), SR, 72);
         assert!(r.strike_hf_db < -60.0, "{r:?}");
     }
 
     #[test]
     fn the_body_share_is_the_band_under_the_note() {
         // 100 Hz at a tenth of the amplitude of 500 Hz: -20 dB of the energy.
-        let r = read(&tone(&[(100.0, 0.05), (500.0, 0.5)], 0.6), SR);
+        let r = read(&tone(&[(100.0, 0.05), (500.0, 0.5)], 0.6), SR, 72);
         assert!((r.body_db - (db(0.01) - db(1.01))).abs() < 0.1, "{r:?}");
+    }
+
+    #[test]
+    fn the_body_band_never_holds_the_notes_own_fundamental() {
+        // E3 (164.8 Hz): the band stops a third of an octave under it, so the
+        // fundamental is not counted and 100 Hz is.
+        let (lo, hi) = body_band(52).expect("E3 has a band under it");
+        assert!(lo == BODY_BAND.0 && (hi - 164.81 * 2f64.powf(-1.0 / 3.0)).abs() < 0.1);
+        let r = read(&tone(&[(164.81, 0.5)], 0.6), SR, 52);
+        assert!(r.body_db < -40.0, "{r:?}");
+        let r = read(&tone(&[(100.0, 0.05), (164.81, 0.5)], 0.6), SR, 52);
+        assert!((r.body_db - (db(0.01) - db(1.01))).abs() < 0.1, "{r:?}");
+        // From E4 up the whole 50-250 Hz band is under the note; at C4 it
+        // stops at 208 Hz.
+        assert_eq!(body_band(64), Some(BODY_BAND));
+        assert!((body_band(60).unwrap().1 - 207.6).abs() < 0.1);
+        // In the low bass there is no band under the note, and the cell is
+        // not read rather than read as something.
+        assert_eq!(body_band(33), None);
+        assert!(read(&tone(&[(55.0, 0.5)], 0.6), SR, 33).body_db.is_nan());
     }
 
     #[test]
     fn the_level_is_scale_equivariant_and_the_shares_are_scale_invariant() {
         let x = tone(&[(220.0, 0.3), (5_000.0, 0.05), (120.0, 0.02)], 0.6);
         let y: Vec<f32> = x.iter().map(|v| v * 0.5).collect();
-        let (a, b) = (read(&x, SR), read(&y, SR));
+        let (a, b) = (read(&x, SR, 60), read(&y, SR, 60));
         assert!((a.level_db - b.level_db - db(4.0)).abs() < 1e-6);
         assert!((a.strike_hf_db - b.strike_hf_db).abs() < 1e-9);
         assert!((a.body_db - b.body_db).abs() < 1e-9);

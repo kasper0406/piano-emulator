@@ -1,6 +1,6 @@
 //! `piano-tuner register`: the register board — level by register across
-//! velocities, the strike's share above 4 kHz in its first 50 ms, and the body
-//! band under the note at 200-500 ms, engine against the recordings of the
+//! velocities, the strike's share above 4 kHz in its first 50 ms, and the board's
+//! band under the note's fundamental at 200-500 ms, engine against the recordings of the
 //! preset's **own** library, at soft velocities as well as loud ones.
 //!
 //! [`piano_tuner::register`] holds the measurement, the floors and the gate and
@@ -19,11 +19,15 @@
 //! A two-layer library (the Knight upright) is better read at its two layers'
 //! own midpoints, `--velocities 32,95`: at 30/45/60 the reference is one and
 //! the same recording three times, and only the engine moves.
+//!
+//! `--no-cache` renders both sides fresh: the reference cache is keyed on the
+//! instrument definition's bytes and not on the samples it names, so a library
+//! whose recordings changed under the same file names needs it.
 
 use std::path::PathBuf;
 
 use piano_emulator::preset::Preset;
-use piano_tuner::register::{measure, VELOCITIES};
+use piano_tuner::register::{measure, measure_uncached, VELOCITIES};
 use piano_tuner::renders::EngineRenders;
 
 pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
@@ -44,6 +48,12 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 if velocities.iter().any(|&v| v == 0 || v > 127) {
                     return Err("velocities are 1..=127".into());
                 }
+                let mut unique = velocities.clone();
+                unique.sort_unstable();
+                unique.dedup();
+                if unique.len() != velocities.len() {
+                    return Err("--velocities lists a velocity twice".into());
+                }
             }
             "--no-cache" => no_cache = true,
             _ => positional.push(a),
@@ -60,24 +70,32 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             .next()
             .unwrap_or_else(|| "presets/salamander-c5.toml".into()),
     );
+    if let Some(extra) = positional.next() {
+        return Err(format!("unexpected argument {extra:?}: register [data] [preset.toml]").into());
+    }
     let sfz = piano_tuner::adapter::instrument_path(&data)?;
     if !sfz.exists() {
         eprintln!("the reference piano is not here: {}", sfz.display());
         std::process::exit(2);
     }
     let preset = Preset::load(&preset_path)?;
-    let engine = if no_cache {
-        EngineRenders::off()
-    } else {
-        EngineRenders::at_data_root(&data)
-    };
+
     println!(
         "register board: engine on {}, reference {}\nevery recorded key at velocities {:?}",
         preset_path.display(),
         sfz.display(),
         velocities
     );
-    let board = measure(&preset, &sfz, &velocities, &engine)?;
+    let board = if no_cache {
+        measure_uncached(&preset, &sfz, &velocities)?
+    } else {
+        measure(
+            &preset,
+            &sfz,
+            &velocities,
+            &EngineRenders::at_data_root(&data),
+        )?
+    };
     print!("{}", board.report());
     Ok(())
 }
