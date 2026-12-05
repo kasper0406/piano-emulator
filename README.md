@@ -694,11 +694,11 @@ cargo build --profile dist -p piano-emulator-ffi   # what gets shipped: panic = 
 The header is committed at `ffi/include/piano_emulator.h`, generated from the
 Rust by `ffi/generate-header.sh` (cbindgen) and checked against it by
 `ffi/tests/header.rs`, so the Swift of M2 cannot drift from the library it
-links. Fourteen entry points — the nine below, plus five that only answer
+links. Sixteen entry points — the ten below, plus six that only answer
 questions (`pe_abi_version`, `pe_host_sample_rate`, `pe_is_bypassed`,
-`pe_max_frames`, `pe_active_voices`) — and every one of them states in the
-header **which thread it belongs on**, which is the reason the header is written
-by hand rather than exported as a flat surface:
+`pe_max_frames`, `pe_active_voices`, `pe_output_level`) — and every one of them
+states in the header **which thread it belongs on**, which is the reason the
+header is written by hand rather than exported as a flat surface:
 
 | | thread | |
 |---|---|---|
@@ -707,6 +707,7 @@ by hand rather than exported as a flat surface:
 | `pe_render` | audio | allocation-free, lock-free, syscall-free, any block length |
 | `pe_event` | audio | what a plugin uses: the host hands us MIDI *in* the render block |
 | `pe_post_event` | any one thread | what an app uses: the engine's pre-allocated SPSC queue |
+| `pe_set_output_level` | any, even mid-render | the master output level in dB, ahead of the safety limiter; one atomic, ramped over 20 ms |
 
 **Host sample rates.** The engine stays at 48 kHz forever (`DECISIONS.md` 17,
 380-381) and the rate conversion lives at the boundary, in `ffi`. At exactly
@@ -738,8 +739,23 @@ the boundary resampler doing its work.
 
 The host side is `app/`, below. The velocity widening `SHIPPING.md` §4 asks for
 has landed too — `pe_event_t` carries its velocity in 32 bits with the same two
-lanes the engine uses, and `PE_ABI_VERSION` is 2 because values above 127 mean
-something now.
+lanes the engine uses, and `PE_ABI_VERSION` went to 2 because values above 127
+mean something now. It is **3** since `pe_set_output_level` and
+`pe_output_level` were added (`DECISIONS.md` 533).
+
+**The output level.** The instrument's own level is calibrated, not chosen:
+`OUTPUT_GAIN` puts the loudest thing a pianist can do at the safety limiter's
+threshold, so ordinary playing sits far under full scale, and material played
+at moderate velocities — a transcribed performance, median velocity around 65
+— peaks 15-34 dB under full scale. `pe_set_output_level(engine, dB)` is the host's answer:
+a gain on the finished signal **ahead of the limiter**, so a chord it pushes
+past full scale is caught by the limiter rather than clipped by the host, and
+nothing upstream (the mechanism noise, the culling floors, the calibration)
+moves. 0 dB, the default, is bit-identical to an engine without it. +12 dB is
+the measured recommendation for transcribed material: on both voicings it
+measured, the limiter touches nothing played at velocity 100 or below, and
+only dense fortissimo chords reach it (`DECISIONS.md` 533 has the table; the CLI's
+`--level` and the C harness's `--level` render the same thing).
 
 ## The plugin and the app
 
@@ -777,7 +793,8 @@ open "app/build/Piano Emulator.app"
 Four playable octaves with an octave shift, velocity from where in the key you
 click (low on the key is a fast hammer, high is a slow one), a drag is a
 glissando, a continuous sustain slider, sostenuto, una corda, both factory
-presets, a peak meter and a live voice count. It takes Core MIDI in from any
+presets, an output trim (the engine's output level, ahead of its limiter), a
+peak meter and a live voice count. It takes Core MIDI in from any
 keyboard, and it publishes a virtual destination called **Piano Emulator** so
 another app on the same Mac can play it with no cable.
 
@@ -818,6 +835,7 @@ does. What each run checks:
 | rates | 44.1 and 96 kHz through the boundary resampler |
 | lifecycle | allocate / deallocate cycles with a sample-rate change between them |
 | state | `fullState` round-trip — the whole preset TOML, a schema version, and a refusal to read a state from a newer version |
+| level | the output trim at -6, +6 and +12 dB is exactly that gain on the parity render, sample for sample |
 | robustness | a parameter event under an address no parameter has, which is what a host reaching us through the AUv2 bridge actually sends |
 
 `auval -v aumu Pemu KsNi` passes with no warnings, out of process, at every

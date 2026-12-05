@@ -11,18 +11,27 @@
 //! this ABI, and a header that no compiler has ever read is a header that does
 //! not compile.
 
+use piano_emulator::midi;
 use piano_emulator::preset::Preset;
-use piano_emulator::{midi, render::render_to_wav};
+use piano_emulator::render::{render_to_wav, render_to_wav_at_level};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
 /// `target/<profile>`, found from the test binary rather than guessed: the same
 /// test has to work under `cargo test` and `cargo test --release`.
+///
+/// The profile directory is the ancestor holding cargo's `.cargo-lock`. Under
+/// the classic layout that is two levels up (`target/<profile>/deps/<test>`);
+/// under cargo's newer build-dir layout the test binary sits deeper
+/// (`target/<profile>/build/<crate>/<hash>/out/<test>`) while the cdylib still
+/// lands in `target/<profile>`, and counting levels finds the wrong directory.
 fn target_dir() -> PathBuf {
     let exe = std::env::current_exe().expect("the test binary has a path");
-    exe.parent()
-        .and_then(Path::parent)
+    exe.ancestors()
+        .skip(1)
+        .find(|dir| dir.join(".cargo-lock").exists())
+        .or_else(|| exe.parent().and_then(Path::parent))
         .expect("target/<profile>/deps/<test>")
         .to_path_buf()
 }
@@ -183,6 +192,94 @@ fn the_c_harness_renders_what_the_cli_renders() {
             );
         }
         println!("{label}: md5 {}", payload_md5(&samples));
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// The master output level through C (`DECISIONS.md` 533): `--level` calls
+/// `pe_set_output_level` before the preset loads, and the WAV is the CLI's
+/// `render --level` with the same preset, sample for sample — on both preset
+/// paths and through the queue. The reference for `-` is `Preset::default()`,
+/// which is what the CLI renders with no `--preset`; whether that still equals
+/// `presets/default.toml` is the previous test's question, not this one's.
+/// +9 dB keeps the phrase's loudest chord under the limiter's threshold, so
+/// this is the linear stage; the limiter's side is `abi.rs`'s.
+#[test]
+fn the_c_harness_sets_the_output_level_the_cli_sets() {
+    let scratch = scratch("level");
+    let binary = build_harness(&scratch);
+    let root = workspace_root();
+    let midi_path = root.join("ffi/harness/phrase.mid");
+    let preset_path = root.join("presets/default.toml");
+    let performance = midi::load(&midi_path).expect("the fixture parses");
+    let file_preset = Preset::load(&preset_path).expect("the shipped preset");
+    let built_in = Preset::default();
+
+    let render_cli = |preset: &Preset, level_db: f32, name: &str| {
+        let path = scratch.join(name);
+        render_to_wav_at_level(
+            &path,
+            preset,
+            &performance.events,
+            performance.duration_s(),
+            level_db,
+        )
+        .expect("the reference renders");
+        read_wav(&path).1
+    };
+    let unity = render_cli(&file_preset, 0.0, "unity.wav");
+    let file_reference = render_cli(&file_preset, 9.0, "file.wav");
+    let built_in_reference = render_cli(&built_in, 9.0, "built-in.wav");
+    let peak = |v: &[f32]| v.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+    let moved_db = 20.0 * (peak(&file_reference) / peak(&unity)).log10();
+    assert!(
+        (moved_db - 9.0).abs() < 1.0e-3,
+        "+9 dB moved the peak by {moved_db:.4} dB"
+    );
+    assert!(peak(&file_reference) < piano_emulator::soundboard::LIMIT_THRESHOLD);
+
+    for (label, preset_arg, queue, reference) in [
+        (
+            "preset file",
+            preset_path.to_str().unwrap(),
+            false,
+            &file_reference,
+        ),
+        ("built-in preset", "-", false, &built_in_reference),
+        (
+            "built-in preset, via the SPSC queue",
+            "-",
+            true,
+            &built_in_reference,
+        ),
+    ] {
+        let out = scratch.join(format!("{}.wav", label.replace([' ', ','], "-")));
+        let mut command = Command::new(&binary);
+        command
+            .arg(preset_arg)
+            .arg(&midi_path)
+            .arg(&out)
+            .arg("--level")
+            .arg("9");
+        if queue {
+            command.arg("--queue");
+        }
+        let run = command.output().expect("the harness runs");
+        assert!(
+            run.status.success(),
+            "the harness failed ({label}):\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let (_, samples) = read_wav(&out);
+        assert_eq!(samples.len(), reference.len(), "{label}: length");
+        for (i, (a, b)) in samples.iter().zip(reference.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "{label}: sample {i} differs ({a:e} against {b:e})"
+            );
+        }
+        println!("{label} at +9 dB: md5 {}", payload_md5(&samples));
     }
     let _ = std::fs::remove_dir_all(&scratch);
 }

@@ -132,6 +132,33 @@ impl Engine {
         self.voices.iter().filter(|v| !v.is_idle()).count()
     }
 
+    /// The host's master output level, in dB over the calibrated instrument —
+    /// what [`Self::set_output_level_db`] last asked for, after clamping.
+    pub fn output_level_db(&self) -> f32 {
+        self.soundboard.output_level_db()
+    }
+
+    /// Sets the master output level: a gain on the finished signal ahead of the
+    /// safety limiter (`DECISIONS.md` 533), ramped over 20 ms
+    /// ([`crate::soundboard::OUTPUT_LEVEL_RAMP`]) so that it can move under a
+    /// sounding chord without a click. Clamped to
+    /// [`crate::soundboard::OUTPUT_LEVEL_DB`]; NaN is ignored.
+    ///
+    /// 0 dB — the default — is exactly the instrument every render before this
+    /// control was written. Nothing the preset describes moves with it: the
+    /// mechanism noise, the culling floors and the voices are all upstream, so
+    /// a level is a level change and nothing else. Allocation-free and
+    /// lock-free: an audio-thread call, like [`Self::handle_event`].
+    pub fn set_output_level_db(&mut self, db: f32) {
+        self.soundboard.set_output_level_db(db);
+    }
+
+    /// As [`Self::set_output_level_db`] with no ramp: for an engine that has
+    /// not started sounding, such as one just built to replace another.
+    pub fn set_output_level_db_now(&mut self, db: f32) {
+        self.soundboard.set_output_level_db_now(db);
+    }
+
     /// Applies an event immediately. The audio thread reaches this through the
     /// queue; the offline renderer calls it directly at its scheduled times.
     pub fn handle_event(&mut self, event: Event) {
@@ -453,6 +480,238 @@ mod tests {
         );
         // ... and going back under it and over again is two.
         assert!(render(&[1.0, 0.0, 1.0, 1.0, 1.0]) > once);
+    }
+
+    // -----------------------------------------------------------------------
+    // The host's master output level (DECISIONS.md 533)
+    // -----------------------------------------------------------------------
+
+    /// Renders `blocks` blocks, calling `at_block(engine, block)` before each.
+    fn render_with(
+        blocks: usize,
+        mut at_block: impl FnMut(&mut Engine, usize),
+    ) -> (Vec<f32>, Vec<f32>) {
+        let (mut engine, _tx) = engine();
+        let (mut l, mut r) = (vec![0.0f32; blocks * BLOCK], vec![0.0f32; blocks * BLOCK]);
+        for b in 0..blocks {
+            at_block(&mut engine, b);
+            let span = b * BLOCK..(b + 1) * BLOCK;
+            engine.process(&mut l[span.clone()], &mut r[span]);
+        }
+        (l, r)
+    }
+
+    fn mf_chord(engine: &mut Engine, block: usize) {
+        if block == 0 {
+            engine.handle_event(Event::Pedal(PedalEvent::Sustain(1.0)));
+            for key in [48u8, 55, 60, 64] {
+                engine.handle_event(Event::NoteOn { key, vel: 80 });
+            }
+        }
+    }
+
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// The default is the instrument as it was: an engine nobody sets a level
+    /// on, one set to 0 dB at once, and one ramped to 0 dB in the middle of a
+    /// chord all render the same bits.
+    #[test]
+    fn the_output_level_at_0_db_changes_no_bit() {
+        let untouched = render_with(60, mf_chord);
+        assert!(untouched.0.iter().any(|&v| v.abs() > 1e-3));
+        assert_eq!(engine().0.output_level_db(), 0.0);
+        let now = render_with(60, |e, b| {
+            if b == 0 {
+                e.set_output_level_db_now(0.0);
+            }
+            mf_chord(e, b);
+        });
+        let ramped = render_with(60, |e, b| {
+            if b == 20 {
+                e.set_output_level_db(-0.0);
+            }
+            mf_chord(e, b);
+        });
+        for other in [&now, &ramped] {
+            assert_eq!(bits(&other.0), bits(&untouched.0));
+            assert_eq!(bits(&other.1), bits(&untouched.1));
+        }
+    }
+
+    /// Below the threshold the level is exactly a gain on what the instrument
+    /// would have written: every sample is `g * y`, bit for bit, because the
+    /// limiter is the identity there and `g * y` is the one multiplication
+    /// the chain added.
+    #[test]
+    fn a_level_scales_the_signal_into_the_limiter_by_exactly_that_amount() {
+        let unity = render_with(60, mf_chord);
+        let peak = unity
+            .0
+            .iter()
+            .chain(&unity.1)
+            .fold(0.0f32, |m, &v| m.max(v.abs()));
+        let headroom_db = crate::types::amp_to_db(crate::soundboard::LIMIT_THRESHOLD / peak);
+        assert!(
+            headroom_db > 6.5,
+            "the fixture is too loud: {headroom_db:.2} dB"
+        );
+        let g = crate::types::db_to_amp(6.0);
+        let raised = render_with(60, |e, b| {
+            if b == 0 {
+                e.set_output_level_db_now(6.0);
+            }
+            mf_chord(e, b);
+        });
+        assert_eq!(engine().0.output_level_db(), 0.0);
+        for (y, z) in [(&unity.0, &raised.0), (&unity.1, &raised.1)] {
+            let scaled: Vec<f32> = y.iter().map(|&v| g * v).collect();
+            assert_eq!(bits(z), bits(&scaled));
+        }
+    }
+
+    /// ... and above it the limiter still holds: the calibration chord of
+    /// `DECISIONS.md` 42 at the top of the range is bounded by full scale, and
+    /// every sample is `soft_clip` of what the level asked for — the level moves
+    /// what reaches the limiter and the limiter is unchanged.
+    #[test]
+    fn the_limiter_still_bounds_the_output_at_the_top_of_the_range() {
+        let chord = |e: &mut Engine, b: usize| {
+            if b == 0 {
+                for key in [36u8, 43, 48, 52, 55, 60, 64, 67, 72, 76] {
+                    e.handle_event(Event::NoteOn { key, vel: 127 });
+                }
+            }
+        };
+        // At -24 dB nothing reaches the threshold, so this is the pre-limiter
+        // signal itself, scaled.
+        let low = render_with(40, |e, b| {
+            if b == 0 {
+                e.set_output_level_db_now(-24.0);
+            }
+            chord(e, b);
+        });
+        let top = crate::soundboard::OUTPUT_LEVEL_DB.1;
+        let loud = render_with(40, |e, b| {
+            if b == 0 {
+                // Asking for more than the range is asking for the top of it.
+                e.set_output_level_db_now(top + 30.0);
+            }
+            chord(e, b);
+        });
+        let threshold = crate::soundboard::LIMIT_THRESHOLD;
+        let k = f64::from(crate::types::db_to_amp(top)) / f64::from(crate::types::db_to_amp(-24.0));
+        let mut over = 0;
+        for (x, y) in [(&low.0, &loud.0), (&low.1, &loud.1)] {
+            for (&x, &y) in x.iter().zip(y.iter()) {
+                assert!(
+                    x.abs() <= threshold,
+                    "the -24 dB render reached the limiter"
+                );
+                assert!(y.abs() <= 1.0, "{y} is past full scale");
+                let drive = f64::from(x) * k;
+                let expected = f64::from(crate::soundboard::soft_clip(drive as f32));
+                assert!(
+                    (f64::from(y) - expected).abs() < 1.0e-5,
+                    "{y} against {expected}"
+                );
+                if y.abs() > threshold {
+                    over += 1;
+                }
+            }
+        }
+        assert!(over > 1000, "the limiter engaged on only {over} samples");
+    }
+
+    /// A level moved under a sounding chord is a 20 ms ramp, not a step: the
+    /// samples before it are untouched, the samples after it are exactly the
+    /// new gain, and in between the gain is a straight line, one step per
+    /// sample.
+    #[test]
+    fn a_level_change_while_sounding_is_ramped() {
+        let at = 30;
+        let unity = render_with(60, mf_chord);
+        let g = crate::types::db_to_amp(6.0);
+        let moved = render_with(60, |e, b| {
+            if b == at {
+                e.set_output_level_db(6.0);
+            }
+            mf_chord(e, b);
+        });
+        assert_eq!(moved.0.len(), unity.0.len());
+        let start = at * BLOCK;
+        let end = start + crate::soundboard::OUTPUT_LEVEL_RAMP;
+        for (y, z) in [(&unity.0, &moved.0), (&unity.1, &moved.1)] {
+            assert_eq!(
+                bits(&z[..start]),
+                bits(&y[..start]),
+                "the ramp started early"
+            );
+            let after: Vec<f32> = y[end..].iter().map(|&v| g * v).collect();
+            assert_eq!(
+                bits(&z[end..]),
+                bits(&after),
+                "the ramp did not land on the level"
+            );
+            // A straight line in amplitude from 1 to g, one step per sample.
+            let step = (g - 1.0) / crate::soundboard::OUTPUT_LEVEL_RAMP as f32;
+            let mut checked = 0;
+            for i in start..end {
+                if y[i].abs() < 1e-3 {
+                    continue;
+                }
+                let gain = z[i] / y[i];
+                let expected = 1.0 + step * (i - start + 1) as f32;
+                assert!(
+                    (gain - expected).abs() < 1e-3,
+                    "gain {gain} at {i}, not {expected}"
+                );
+                checked += 1;
+            }
+            assert!(
+                checked > 100,
+                "only {checked} samples were loud enough to read"
+            );
+        }
+    }
+
+    /// The level is the host's: an `AllOff` keeps it (landing a ramp that was
+    /// in flight), NaN is ignored, and the range is enforced.
+    #[test]
+    fn the_level_survives_all_off_and_refuses_nonsense() {
+        let (mut engine, _tx) = engine();
+        engine.set_output_level_db(9.0);
+        engine.handle_event(Event::AllOff);
+        assert_eq!(engine.output_level_db(), 9.0);
+        engine.set_output_level_db(f32::NAN);
+        assert_eq!(engine.output_level_db(), 9.0);
+        engine.set_output_level_db(-1000.0);
+        assert_eq!(
+            engine.output_level_db(),
+            crate::soundboard::OUTPUT_LEVEL_DB.0
+        );
+        engine.set_output_level_db(f32::INFINITY);
+        assert_eq!(
+            engine.output_level_db(),
+            crate::soundboard::OUTPUT_LEVEL_DB.1
+        );
+
+        // After the AllOff the ramp has landed: a note struck straight after is
+        // at the new level from its first sample.
+        let fresh = |db: f32| {
+            let (mut e, _tx) = Engine::new(&Preset::default());
+            e.set_output_level_db(db);
+            e.handle_event(Event::AllOff);
+            e.handle_event(Event::NoteOn { key: 60, vel: 80 });
+            let (mut l, mut r) = (vec![0.0f32; 8 * BLOCK], vec![0.0f32; 8 * BLOCK]);
+            e.process(&mut l, &mut r);
+            l
+        };
+        let g = crate::types::db_to_amp(6.0);
+        let unity = fresh(0.0);
+        let scaled: Vec<f32> = unity.iter().map(|&v| g * v).collect();
+        assert_eq!(bits(&fresh(6.0)), bits(&scaled));
     }
 
     #[test]

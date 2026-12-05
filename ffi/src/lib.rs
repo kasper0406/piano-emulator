@@ -35,6 +35,12 @@
 //!   thread (the standalone app's CoreMIDI callback, or its UI) hands events to
 //!   the audio thread through the engine's pre-allocated SPSC queue. It touches
 //!   no state the audio thread owns.
+//! - `pe_set_output_level` and `pe_output_level` are the other: **any thread,
+//!   at any time, including while a render is in flight.** The level is one
+//!   atomic the caller stores and `pe_render` loads at the top of each call;
+//!   the engine ramps to it over 20 ms, so a fader dragged during a chord does
+//!   not click. It survives `pe_load_preset_toml` and `pe_reset`, because it is
+//!   the host's level and not the instrument's (`DECISIONS.md` 533).
 //!
 //! The plugin path does not use the queue at all: a host delivers MIDI to an
 //! AUv3 on the audio thread, in the render block's event list, so it calls
@@ -51,11 +57,17 @@ use resample::Boundary;
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::{c_char, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Version of this ABI. Bumped whenever a signature, a struct layout or the
-/// meaning of a field changes; a host that loads the library dynamically should
-/// compare it against `pe_abi_version` before calling anything else.
-pub const PE_ABI_VERSION: u32 = 2;
+/// meaning of a field changes, or an entry point is added; a host that loads
+/// the library dynamically should compare it against `pe_abi_version` before
+/// calling anything else.
+///
+/// 3 added `pe_set_output_level` and `pe_output_level`. Nothing that existed
+/// at 2 changed meaning, but a header that declares a function the library does
+/// not have is exactly the mismatch this number is for (`DECISIONS.md` 533).
+pub const PE_ABI_VERSION: u32 = 3;
 
 /// The engine's own sample rate, in Hz. A host running at exactly this rate
 /// gets the resampler bypassed and is sample-for-sample what the offline
@@ -81,6 +93,19 @@ pub const PE_ENGINE_SAMPLE_RATE: u32 = 48_000;
 /// that widening it would not move any struct offset; version 2 is the widening
 /// itself, and it only added meaning to values that used to be clamped.
 pub const PE_MAX_VELOCITY: u32 = 65_535;
+
+/// Lowest master output level `pe_set_output_level` takes, in dB; anything
+/// below it is clamped to it.
+pub const PE_OUTPUT_LEVEL_MIN_DB: f32 = -60.0;
+
+/// Highest master output level `pe_set_output_level` takes, in dB; anything
+/// above it is clamped to it. At this level the safety limiter is most of the
+/// sound of a fortissimo chord.
+///
+/// Both ends restate the engine's `soundboard::OUTPUT_LEVEL_DB`, because
+/// cbindgen cannot follow a constant into another crate; a unit test holds
+/// them equal.
+pub const PE_OUTPUT_LEVEL_MAX_DB: f32 = 24.0;
 
 /// Return codes. Zero is success and every failure is negative, so
 /// `if (pe_load_preset_toml(...) != PE_OK)` is the whole of a caller's error
@@ -203,6 +228,14 @@ impl pe_event_t {
 struct Audio {
     engine: Engine,
     boundary: Boundary,
+    /// The output level, in dB, last handed to `engine`. Compared with
+    /// `pe_engine::level_db` at the top of every render.
+    level_db: f32,
+    /// Whether `engine` has rendered since it was built, loaded or reset. A
+    /// level that arrives before the first render is applied at once rather
+    /// than ramped: there is nothing sounding to click, and a host that sets
+    /// its level and then plays gets the level from the first sample.
+    started: bool,
 }
 
 /// An engine, its boundary resampler and its preset. Opaque to C.
@@ -218,6 +251,9 @@ pub struct pe_engine {
     sender: UnsafeCell<EventSender>,
     preset_toml: UnsafeCell<String>,
     last_error: UnsafeCell<CString>,
+    /// The master output level the host asked for, in dB, as `f32` bits. The
+    /// one field any thread may write while the audio thread renders.
+    level_db: AtomicU32,
     host_sample_rate: f64,
     max_frames: u32,
     bypassed: bool,
@@ -244,10 +280,16 @@ impl pe_engine {
         let bypassed = matches!(boundary, Boundary::Bypass);
         let (engine, sender) = Engine::new(&preset);
         Some(pe_engine {
-            audio: UnsafeCell::new(Audio { engine, boundary }),
+            audio: UnsafeCell::new(Audio {
+                engine,
+                boundary,
+                level_db: 0.0,
+                started: false,
+            }),
             sender: UnsafeCell::new(sender),
             preset_toml: UnsafeCell::new(toml),
             last_error: UnsafeCell::new(CString::default()),
+            level_db: AtomicU32::new(0.0f32.to_bits()),
             host_sample_rate,
             max_frames,
             bypassed,
@@ -266,6 +308,11 @@ impl pe_engine {
     #[allow(clippy::mut_from_ref)]
     unsafe fn sender(&self) -> &mut EventSender {
         &mut *self.sender.get()
+    }
+
+    /// The output level the host last asked for, in dB.
+    fn level_db(&self) -> f32 {
+        f32::from_bits(self.level_db.load(Ordering::Relaxed))
     }
 
     /// # Safety
@@ -387,6 +434,7 @@ pub unsafe extern "C" fn pe_reset(engine: *mut pe_engine) {
         let mut discard = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
         audio.engine.process(&mut discard.0, &mut discard.1);
         audio.boundary.reset();
+        audio.started = false;
     });
 }
 
@@ -438,11 +486,17 @@ pub unsafe extern "C" fn pe_load_preset_toml(
                 return pe_status::PE_ERR_PRESET;
             }
         };
-        let (new_engine, new_sender) = Engine::new(&preset);
+        let (mut new_engine, new_sender) = Engine::new(&preset);
+        // The host's level is not the preset's: the new instrument starts at
+        // it, with no ramp, because it has not made a sound yet.
+        let level_db = state.level_db();
+        new_engine.set_output_level_db_now(level_db);
         // Only now, with a validated preset and a built engine in hand, is
         // anything the audio thread reads touched.
         let audio = state.audio();
         audio.engine = new_engine;
+        audio.level_db = level_db;
+        audio.started = false;
         audio.boundary.reset();
         *state.sender.get() = new_sender;
         *state.preset_toml.get() = preset.to_toml();
@@ -536,7 +590,24 @@ pub unsafe extern "C" fn pe_render(
         });
         let l = std::slice::from_raw_parts_mut(left, n);
         let r = std::slice::from_raw_parts_mut(right, n);
-        let Audio { engine, boundary } = state.audio();
+        let Audio {
+            engine,
+            boundary,
+            level_db,
+            started,
+        } = state.audio();
+        // One relaxed load per render: the level is a single value with no
+        // other memory hanging off it, so there is nothing to order.
+        let wanted = state.level_db();
+        if wanted.to_bits() != level_db.to_bits() {
+            if *started {
+                engine.set_output_level_db(wanted);
+            } else {
+                engine.set_output_level_db_now(wanted);
+            }
+            *level_db = wanted;
+        }
+        *started = true;
         boundary.render(
             &mut |l: &mut [f32], r: &mut [f32]| engine.process(l, r),
             l,
@@ -602,6 +673,71 @@ pub unsafe extern "C" fn pe_post_event(engine: *mut pe_engine, event: pe_event_t
         };
         state.sender().send(event)
     })
+}
+
+/// Sets the master output level, in dB over the calibrated instrument: a gain
+/// on the finished signal **ahead of the engine's safety limiter**, so a level
+/// that pushes a loud chord past full scale is caught by the limiter rather
+/// than clipped by the host. 0 dB — the default, and what a host that never
+/// calls this gets — leaves the output bit-identical to an engine without the
+/// control.
+///
+/// The instrument is calibrated so that ten fortissimo notes struck together
+/// reach the limiter's -1 dBFS threshold (`DECISIONS.md` 42), which leaves
+/// ordinary playing well under full scale; this is the control for a host
+/// whose material is quieter than that, such as a transcribed performance.
+/// `DECISIONS.md` 533 measures what each level costs.
+///
+/// `level_db` is clamped to `PE_OUTPUT_LEVEL_MIN_DB ..= PE_OUTPUT_LEVEL_MAX_DB`.
+/// A value that is not a finite number is refused with
+/// `PE_ERR_INVALID_ARGUMENT` and the level is left where it was; this call does
+/// not touch `pe_last_error`, because it is not a main-thread call.
+///
+/// The change takes effect at the start of the next `pe_render` and is ramped
+/// over 20 ms, so it may move while notes sound — except before the first
+/// render after `pe_create`, `pe_load_preset_toml` or `pe_reset`, where there
+/// is nothing sounding and it applies from the first sample. The level belongs to the
+/// handle, not to the preset: it survives `pe_load_preset_toml` (the new
+/// instrument starts at it) and `pe_reset`, and `pe_save_state` does not carry
+/// it — a host that wants it restored saves it beside the state, as it would
+/// any other parameter of its own.
+///
+/// Allocation-free, lock-free, syscall-free: one atomic store.
+///
+/// **Thread: any, including the audio thread, and including while a render is
+/// in flight.** Two threads setting it at once is not undefined, but which of
+/// them wins is.
+///
+/// # Safety
+/// `engine` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn pe_set_output_level(engine: *mut pe_engine, level_db: f32) -> pe_status {
+    guard(pe_status::PE_ERR_PANIC, || {
+        let Some(state) = engine.as_ref() else {
+            return pe_status::PE_ERR_NULL;
+        };
+        if !level_db.is_finite() {
+            return pe_status::PE_ERR_INVALID_ARGUMENT;
+        }
+        let level_db = level_db.clamp(PE_OUTPUT_LEVEL_MIN_DB, PE_OUTPUT_LEVEL_MAX_DB);
+        // -0.0 is 0 dB; store the one spelling of it.
+        let level_db = if level_db == 0.0 { 0.0 } else { level_db };
+        state.level_db.store(level_db.to_bits(), Ordering::Relaxed);
+        pe_status::PE_OK
+    })
+}
+
+/// The master output level last set by `pe_set_output_level`, in dB, after
+/// clamping; 0 for a fresh engine. During the 20 ms ramp that follows a change
+/// this is where the ramp is going, not where it is.
+///
+/// **Thread: any.**
+///
+/// # Safety
+/// `engine` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn pe_output_level(engine: *const pe_engine) -> f32 {
+    guard(0.0, || engine.as_ref().map_or(0.0, |state| state.level_db()))
 }
 
 /// Writes the engine's state — the whole preset, as TOML — into `buf`, and
@@ -714,6 +850,13 @@ mod tests {
         std::panic::set_hook(hook);
         assert_eq!(caught, pe_status::PE_ERR_PANIC);
         assert_eq!(passed_through, 42);
+    }
+
+    /// The header's level range is the engine's, restated for cbindgen.
+    #[test]
+    fn the_output_level_range_is_the_engines() {
+        let (lo, hi) = piano_emulator::soundboard::OUTPUT_LEVEL_DB;
+        assert_eq!((PE_OUTPUT_LEVEL_MIN_DB, PE_OUTPUT_LEVEL_MAX_DB), (lo, hi));
     }
 
     /// The range checks at the boundary, where C's word is not taken for

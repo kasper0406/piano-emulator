@@ -478,6 +478,40 @@ for rate in [44100.0, 96000.0] {
     check(peak > 0.001, "\(Int(rate)) Hz produces a signal (peak \(String(format: "%.4f", peak)))")
 }
 
+// The trim is the engine's master output level (`DECISIONS.md` 533), applied
+// ahead of the safety limiter. The phrase stays under the limiter's threshold
+// across the trim's whole range, so here the trim must be exactly a gain on
+// the parity render, sample for sample; that the limiter still bounds a level
+// that drives it is `ffi/tests/abi.rs`'s and the engine's tests' to show.
+print("\nlevel — the output trim, ahead of the limiter")
+do {
+    guard let reference else { fail("no reference render") }
+    let referencePeak = max(
+        reference.left.map(abs).max() ?? 0, reference.right.map(abs).max() ?? 0)
+    for trim: Float in [-6, 6, 12] {
+        let unit = try makeAudioUnit()
+        unit.parameterTree?.parameter(withAddress: PianoParameter.outputTrim)?.value = trim
+        let rendered = try render(
+            audioUnit: unit, performance: performance, sampleRate: 48000, blockSize: 128,
+            presetText: toml)
+        let gain = powf(10, trim / 20)
+        guard referencePeak * gain < 0.89 else {
+            fail("the phrase reaches the limiter at \(trim) dB; this check needs a quieter one")
+        }
+        var largest: Float = 0
+        for index in 0..<min(rendered.left.count, reference.left.count) {
+            largest = max(
+                largest, abs(rendered.left[index] - gain * reference.left[index]),
+                abs(rendered.right[index] - gain * reference.right[index]))
+        }
+        check(
+            largest <= 1e-6 * referencePeak * gain,
+            String(
+                format: "trim %+.0f dB is that gain on every sample (largest error %.1e)",
+                trim, largest))
+    }
+}
+
 print("\nlifecycle — allocate, deallocate, change rate, reset")
 do {
     let unit = try makeAudioUnit()

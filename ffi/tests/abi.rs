@@ -61,6 +61,11 @@ fn every_entry_point_survives_a_null_handle() {
         assert!(!pe_is_bypassed(std::ptr::null()));
         assert_eq!(pe_active_voices(std::ptr::null()), 0);
         assert_eq!(pe_max_frames(std::ptr::null()), 0);
+        assert_eq!(
+            pe_set_output_level(std::ptr::null_mut(), 0.0),
+            pe_status::PE_ERR_NULL
+        );
+        assert_eq!(pe_output_level(std::ptr::null()), 0.0);
         // Never null, so a caller can print it without checking.
         assert!(CStr::from_ptr(pe_last_error(std::ptr::null()))
             .to_bytes()
@@ -604,5 +609,211 @@ fn reset_during_damper_lift_matches_idle_reset_and_synchronous_all_off_clears_sp
 
         pe_destroy(a);
         pe_destroy(b);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The master output level (`DECISIONS.md` 533)
+// ---------------------------------------------------------------------------
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+/// A mezzo-forte chord, rendered for `frames` from a fresh engine at `rate`,
+/// with `setup` run on the handle before anything is played.
+unsafe fn chord_at(rate: f64, frames: usize, setup: impl Fn(*mut pe_engine)) -> (Vec<f32>, Vec<f32>) {
+    let engine = pe_create(rate, 256);
+    setup(engine);
+    for key in [48, 55, 60, 64] {
+        pe_event(engine, note_on(key, 80));
+    }
+    let out = render(engine, frames);
+    pe_destroy(engine);
+    out
+}
+
+/// The call's contract from C: a null handle, a value that is not a number,
+/// the two ends of the range, and the one spelling of 0 dB.
+#[test]
+fn the_output_level_is_range_checked_and_reads_back() {
+    unsafe {
+        assert_eq!(
+            pe_set_output_level(std::ptr::null_mut(), 6.0),
+            pe_status::PE_ERR_NULL
+        );
+        assert_eq!(pe_output_level(std::ptr::null()), 0.0);
+
+        let engine = pe_create(48_000.0, 256);
+        assert_eq!(pe_output_level(engine), 0.0, "a fresh engine is at unity");
+        assert_eq!(pe_set_output_level(engine, 9.0), pe_status::PE_OK);
+        assert_eq!(pe_output_level(engine), 9.0);
+        for nonsense in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                pe_set_output_level(engine, nonsense),
+                pe_status::PE_ERR_INVALID_ARGUMENT
+            );
+            assert_eq!(pe_output_level(engine), 9.0, "{nonsense} moved the level");
+        }
+        // Not a main-thread call, so it leaves the main thread's message alone.
+        assert!(last_error(engine).is_empty());
+        assert_eq!(pe_set_output_level(engine, 1000.0), pe_status::PE_OK);
+        assert_eq!(pe_output_level(engine), PE_OUTPUT_LEVEL_MAX_DB);
+        assert_eq!(pe_set_output_level(engine, -1000.0), pe_status::PE_OK);
+        assert_eq!(pe_output_level(engine), PE_OUTPUT_LEVEL_MIN_DB);
+        assert_eq!(pe_set_output_level(engine, -0.0), pe_status::PE_OK);
+        assert_eq!(pe_output_level(engine).to_bits(), 0.0f32.to_bits());
+        pe_destroy(engine);
+    }
+}
+
+/// 0 dB is the library as it was, bit for bit; a level set before the first
+/// render is a gain from the first sample on — exactly `g * y` at 48 kHz, where
+/// nothing stands between the engine and the host's buffer.
+#[test]
+fn the_output_level_scales_the_render_and_unity_changes_nothing() {
+    unsafe {
+        let untouched = chord_at(48_000.0, 8192, |_| {});
+        let unity = chord_at(48_000.0, 8192, |e| {
+            assert_eq!(pe_set_output_level(e, 0.0), pe_status::PE_OK);
+        });
+        assert_eq!(bits(&unity.0), bits(&untouched.0));
+        assert_eq!(bits(&unity.1), bits(&untouched.1));
+
+        let raised = chord_at(48_000.0, 8192, |e| {
+            assert_eq!(pe_set_output_level(e, 6.0), pe_status::PE_OK);
+        });
+        let g = 10.0f32.powf(6.0 / 20.0);
+        for (y, z) in [(&untouched.0, &raised.0), (&untouched.1, &raised.1)] {
+            let scaled: Vec<f32> = y.iter().map(|&v| g * v).collect();
+            assert_eq!(bits(z), bits(&scaled));
+        }
+
+        // Through the boundary resampler the level is applied ahead of it, at
+        // the engine's rate, and the resampler is linear: the same gain to
+        // f32 rounding.
+        let base = chord_at(44_100.0, 8192, |_| {});
+        let lifted = chord_at(44_100.0, 8192, |e| {
+            pe_set_output_level(e, 6.0);
+        });
+        let peak = base.0.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        for (y, z) in base.0.iter().zip(&lifted.0) {
+            assert!((z - g * y).abs() <= 1.0e-5 * peak, "{z} against {}", g * y);
+        }
+    }
+}
+
+/// The level is the handle's, not the preset's: a preset load starts the new
+/// instrument at it, a reset keeps it, and `pe_save_state` does not carry it.
+#[test]
+fn the_output_level_survives_a_preset_load_and_a_reset() {
+    let good = std::fs::read_to_string("../presets/default.toml").expect("the shipped preset");
+    unsafe {
+        let g = 10.0f32.powf(-6.0 / 20.0);
+        let reference = {
+            let e = pe_create(48_000.0, 256);
+            assert_eq!(
+                pe_load_preset_toml(e, good.as_ptr() as *const i8, good.len()),
+                pe_status::PE_OK
+            );
+            pe_event(e, note_on(60, 90));
+            let out = render(e, 4096);
+            pe_destroy(e);
+            out
+        };
+
+        let e = pe_create(48_000.0, 256);
+        pe_set_output_level(e, -6.0);
+        pe_event(e, note_on(60, 90));
+        render(e, 4096);
+        let before = pe_save_state(e, std::ptr::null_mut(), 0);
+        assert_eq!(
+            pe_load_preset_toml(e, good.as_ptr() as *const i8, good.len()),
+            pe_status::PE_OK
+        );
+        assert_eq!(pe_output_level(e), -6.0);
+        assert_eq!(pe_save_state(e, std::ptr::null_mut(), 0), before, "the level is in the state");
+        pe_event(e, note_on(60, 90));
+        let (l, _) = render(e, 4096);
+        let scaled: Vec<f32> = reference.0.iter().map(|&v| g * v).collect();
+        assert_eq!(bits(&l), bits(&scaled), "the loaded instrument is not at -6 dB");
+
+        pe_reset(e);
+        assert_eq!(pe_output_level(e), -6.0);
+        // A level changed while nothing has rendered since the reset lands at
+        // once, so the next note is at it from its first sample.
+        pe_set_output_level(e, 0.0);
+        pe_event(e, note_on(60, 90));
+        let (l, _) = render(e, 4096);
+        assert_eq!(bits(&l), bits(&reference.0), "after a reset the level ramped");
+        pe_destroy(e);
+    }
+}
+
+/// The level may be set from another thread while the audio thread renders.
+/// The render never sees a torn value — whatever it reads is one of the values
+/// set — and at the engine's own rate the limiter bounds every sample whatever
+/// the level was. (Through the boundary resampler a signal the limiter holds at
+/// full scale can overshoot it between samples; `DECISIONS.md` 533 measures
+/// by how much, and this test only asks that it stays finite there.)
+#[test]
+fn the_output_level_can_move_while_another_thread_renders() {
+    struct Handle(*mut pe_engine);
+    // SAFETY: `pe_set_output_level` is documented as callable from any thread
+    // concurrently with a render; that contract is what this test exercises.
+    unsafe impl Send for Handle {}
+    unsafe impl Sync for Handle {}
+    impl Handle {
+        // A method, so the closures capture the whole `Handle` (which is
+        // `Sync`) rather than its raw-pointer field (which is not).
+        fn get(&self) -> *mut pe_engine {
+            self.0
+        }
+    }
+    /// Stops the setter however the render loop ends, so a failed assertion
+    /// fails the test instead of leaving `scope` waiting on a spinning thread.
+    struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    for rate in [48_000.0, 44_100.0] {
+        unsafe {
+            let engine = pe_create(rate, 256);
+            let handle = Handle(engine);
+            let done = std::sync::atomic::AtomicBool::new(false);
+            let mut peak = 0.0f32;
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let mut i = 0u32;
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        let level = [0.0, 24.0, -12.0, 9.0][(i % 4) as usize];
+                        assert_eq!(pe_set_output_level(handle.get(), level), pe_status::PE_OK);
+                        i = i.wrapping_add(1);
+                        std::thread::yield_now();
+                    }
+                });
+                let _stop = Stop(&done);
+                for block in 0..200 {
+                    if block % 20 == 0 {
+                        for key in [36, 43, 48, 52, 55, 60, 64, 67, 72, 76] {
+                            pe_event(handle.get(), note_on(key, 127));
+                        }
+                    }
+                    let (l, r) = render(handle.get(), 256);
+                    assert!(l.iter().chain(&r).all(|v| v.is_finite()), "block {block}: not finite");
+                    peak = l.iter().chain(&r).fold(peak, |m, &v| m.max(v.abs()));
+                }
+            });
+            println!("{rate} Hz: peak {peak:.4} ({:+.2} dBFS)", 20.0 * peak.log10());
+            if rate == 48_000.0 {
+                assert!(peak <= 1.0, "{rate} Hz: the limiter let {peak} through");
+            }
+            pe_set_output_level(engine, 9.0);
+            assert_eq!(pe_output_level(engine), 9.0);
+            pe_destroy(engine);
+        }
     }
 }

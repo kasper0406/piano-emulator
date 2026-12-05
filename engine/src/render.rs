@@ -39,6 +39,18 @@ pub fn render_to_buffer(
     events: &[RenderEvent],
     duration_s: f32,
 ) -> (Vec<f32>, Vec<f32>) {
+    render_to_buffer_at_level(preset, events, duration_s, 0.0)
+}
+
+/// [`render_to_buffer`] with the host's master output level
+/// (`Engine::set_output_level_db`, `DECISIONS.md` 533) at `level_db` from the
+/// first sample. At 0 dB it is [`render_to_buffer`], bit for bit.
+pub fn render_to_buffer_at_level(
+    preset: &Preset,
+    events: &[RenderEvent],
+    duration_s: f32,
+    level_db: f32,
+) -> (Vec<f32>, Vec<f32>) {
     let mut schedule: Vec<RenderEvent> = events.to_vec();
     schedule.sort_by_key(|e| e.frame());
 
@@ -47,6 +59,7 @@ pub fn render_to_buffer(
     let mut right = vec![0.0f32; frames];
 
     let (mut engine, _sender) = Engine::new(preset);
+    engine.set_output_level_db_now(level_db);
     let mut next = 0usize;
     let mut start = 0usize;
     while start < frames {
@@ -68,7 +81,18 @@ pub fn render_to_wav(
     events: &[RenderEvent],
     duration_s: f32,
 ) -> Result<(), hound::Error> {
-    let (left, right) = render_to_buffer(preset, events, duration_s);
+    render_to_wav_at_level(path, preset, events, duration_s, 0.0)
+}
+
+/// [`render_to_wav`] at a master output level, as [`render_to_buffer_at_level`].
+pub fn render_to_wav_at_level(
+    path: &Path,
+    preset: &Preset,
+    events: &[RenderEvent],
+    duration_s: f32,
+    level_db: f32,
+) -> Result<(), hound::Error> {
+    let (left, right) = render_to_buffer_at_level(preset, events, duration_s, level_db);
     let spec = hound::WavSpec {
         channels: 2,
         sample_rate: SAMPLE_RATE as u32,

@@ -20,10 +20,15 @@
 
 /**
  * Version of this ABI. Bumped whenever a signature, a struct layout or the
- * meaning of a field changes; a host that loads the library dynamically should
- * compare it against `pe_abi_version` before calling anything else.
+ * meaning of a field changes, or an entry point is added; a host that loads
+ * the library dynamically should compare it against `pe_abi_version` before
+ * calling anything else.
+ *
+ * 3 added `pe_set_output_level` and `pe_output_level`. Nothing that existed
+ * at 2 changed meaning, but a header that declares a function the library does
+ * not have is exactly the mismatch this number is for (`DECISIONS.md` 533).
  */
-#define PE_ABI_VERSION 2
+#define PE_ABI_VERSION 3
 
 /**
  * The engine's own sample rate, in Hz. A host running at exactly this rate
@@ -53,6 +58,23 @@
  * itself, and it only added meaning to values that used to be clamped.
  */
 #define PE_MAX_VELOCITY 65535
+
+/**
+ * Lowest master output level `pe_set_output_level` takes, in dB; anything
+ * below it is clamped to it.
+ */
+#define PE_OUTPUT_LEVEL_MIN_DB -60.0
+
+/**
+ * Highest master output level `pe_set_output_level` takes, in dB; anything
+ * above it is clamped to it. At this level the safety limiter is most of the
+ * sound of a fortissimo chord.
+ *
+ * Both ends restate the engine's `soundboard::OUTPUT_LEVEL_DB`, because
+ * cbindgen cannot follow a constant into another crate; a unit test holds
+ * them equal.
+ */
+#define PE_OUTPUT_LEVEL_MAX_DB 24.0
 
 /**
  * What a `pe_event_t` is. Values outside this list are ignored rather than
@@ -358,6 +380,58 @@ void pe_event(struct pe_engine *engine, struct pe_event_t event);
  * `engine` must be live.
  */
 bool pe_post_event(struct pe_engine *engine, struct pe_event_t event);
+
+/**
+ * Sets the master output level, in dB over the calibrated instrument: a gain
+ * on the finished signal **ahead of the engine's safety limiter**, so a level
+ * that pushes a loud chord past full scale is caught by the limiter rather
+ * than clipped by the host. 0 dB — the default, and what a host that never
+ * calls this gets — leaves the output bit-identical to an engine without the
+ * control.
+ *
+ * The instrument is calibrated so that ten fortissimo notes struck together
+ * reach the limiter's -1 dBFS threshold (`DECISIONS.md` 42), which leaves
+ * ordinary playing well under full scale; this is the control for a host
+ * whose material is quieter than that, such as a transcribed performance.
+ * `DECISIONS.md` 533 measures what each level costs.
+ *
+ * `level_db` is clamped to `PE_OUTPUT_LEVEL_MIN_DB ..= PE_OUTPUT_LEVEL_MAX_DB`.
+ * A value that is not a finite number is refused with
+ * `PE_ERR_INVALID_ARGUMENT` and the level is left where it was; this call does
+ * not touch `pe_last_error`, because it is not a main-thread call.
+ *
+ * The change takes effect at the start of the next `pe_render` and is ramped
+ * over 20 ms, so it may move while notes sound — except before the first
+ * render after `pe_create`, `pe_load_preset_toml` or `pe_reset`, where there
+ * is nothing sounding and it applies from the first sample. The level belongs to the
+ * handle, not to the preset: it survives `pe_load_preset_toml` (the new
+ * instrument starts at it) and `pe_reset`, and `pe_save_state` does not carry
+ * it — a host that wants it restored saves it beside the state, as it would
+ * any other parameter of its own.
+ *
+ * Allocation-free, lock-free, syscall-free: one atomic store.
+ *
+ * **Thread: any, including the audio thread, and including while a render is
+ * in flight.** Two threads setting it at once is not undefined, but which of
+ * them wins is.
+ *
+ * # Safety
+ * `engine` must be live.
+ */
+pe_status pe_set_output_level(struct pe_engine *engine,
+                              float level_db);
+
+/**
+ * The master output level last set by `pe_set_output_level`, in dB, after
+ * clamping; 0 for a fresh engine. During the 20 ms ramp that follows a change
+ * this is where the ramp is going, not where it is.
+ *
+ * **Thread: any.**
+ *
+ * # Safety
+ * `engine` must be live.
+ */
+float pe_output_level(const struct pe_engine *engine);
 
 /**
  * Writes the engine's state — the whole preset, as TOML — into `buf`, and
