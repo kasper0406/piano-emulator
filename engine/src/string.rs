@@ -102,7 +102,7 @@
 //! [`Voicing`].
 
 use crate::modal::ModalBank;
-use crate::preset::{FalseBeat, StrikeDirection, Voicing, NOMINAL_STRIKE_VELOCITY};
+use crate::preset::{FalseBeat, StrikeDirection, UnisonField, Voicing, NOMINAL_STRIKE_VELOCITY};
 use crate::resonance::BridgeFilter;
 use crate::types::{
     db_to_amp, velocity_from_midi, BLOCK, MAX_PARTIALS, MAX_PARTIAL_RATIO, MAX_UNISON, SAMPLE_RATE,
@@ -823,6 +823,9 @@ fn project(mode: &BlockMode, u: &[Cx]) -> Cx {
 #[derive(Clone, Copy, Debug)]
 struct PartialSolution {
     lambda: [Cx; MAX_MODES_PER_PARTIAL],
+    /// Each mode's side read-out against its own mid, `h_m` (see
+    /// [`unison_side`]). All zero without a `[voicing.mics.unison_field]`.
+    side: [Cx; MAX_MODES_PER_PARTIAL],
     gain: [Cx; MAX_MODES_PER_PARTIAL],
     gain_tilt: [Cx; MAX_MODES_PER_PARTIAL],
     una_gain: [Cx; MAX_MODES_PER_PARTIAL],
@@ -835,6 +838,7 @@ impl PartialSolution {
     fn empty() -> PartialSolution {
         PartialSolution {
             lambda: [Cx::ZERO; MAX_MODES_PER_PARTIAL],
+            side: [Cx::ZERO; MAX_MODES_PER_PARTIAL],
             gain: [Cx::ZERO; MAX_MODES_PER_PARTIAL],
             gain_tilt: [Cx::ZERO; MAX_MODES_PER_PARTIAL],
             una_gain: [Cx::ZERO; MAX_MODES_PER_PARTIAL],
@@ -917,10 +921,7 @@ fn partial_modes(
     let sigma_int = (1.0 - share) * sigma;
     let gamma_v = share * sigma / n as f64;
     let c_v = Cx::new(gamma_v, gamma_v * beta);
-    let c_h = Cx::new(
-        gamma_v * rho,
-        gamma_v * beta * (1.0 - REACTIVE_ANISOTROPY),
-    );
+    let c_h = Cx::new(gamma_v * rho, gamma_v * beta * (1.0 - REACTIVE_ANISOTROPY));
     // The pull common to the whole partial is a tuning offset, not a beat: the
     // symmetric vertical mode would sit `N gamma_v beta / 2 pi` flat (0.9 cents
     // at C4 k=1), and `notes.f0` is fitted to recordings that already contain
@@ -987,9 +988,13 @@ fn partial_modes(
             }
         }
         let split_drive = extra[SPLIT_STRING] != Cx::ZERO;
+        let delta = unison_deltas(params, voicing, k, n, plane);
         for mode in &block[..found] {
             let i = solution.len;
             solution.lambda[i] = mode.lambda;
+            if let Some(delta) = &delta {
+                solution.side[i] = unison_side(mode, &delta[..n]);
+            }
             solution.gain[i] = project(mode, &u_full[..n]) * plane_gain;
             solution.gain_tilt[i] = project(mode, &d_full[..n]) * plane_gain;
             solution.una_gain[i] = project(mode, &u_una[..n]) * plane_gain;
@@ -1335,6 +1340,117 @@ fn beatless_t60(solution: &PartialSolution) -> f64 {
     0.5 * (lo + hi)
 }
 
+/// The largest side read-out a mode may carry against its own mid, `|h_m|`.
+///
+/// `h_m = (delta . v_m) / (1 . v_m)` is large exactly where it should be — a mode
+/// whose strings move against each other puts almost nothing on the bridge's
+/// sum and its full disagreement into the difference — and it is unbounded only
+/// where `1 . v_m` is a rounding error, a mode the strike cannot reach and that
+/// therefore has no state for `h` to multiply. The cap keeps that corner finite
+/// in `f32`; the largest `|h|` `presets/salamander-c5.toml` builds is about 27,
+/// a tenth of it.
+///
+/// `ModalBank::cull` drops a silent chunk on `|s|` alone, so a mode's side is
+/// dropped with its mid, at most `|h|` times — 29 dB on the shipped compass —
+/// above the cull floor (`types::CULL_AMPLITUDE`, 5.9e-7: −125 dB re a unit
+/// mode). The mid stays the parent's bit for bit
+/// because the cull does not look at the side.
+const MAX_UNISON_SIDE: f64 = 256.0;
+
+/// The pair's per-string departures `delta_j` for partial `k` of this key, one
+/// polarization block (`DECISIONS.md` 548), or `None` when the preset has no
+/// `[voicing.mics.unison_field]` or the key has one string.
+///
+/// Drawn, not fitted: a complex Gaussian per string from a fixed seed hashed
+/// from the key's own `f0`, the partial and the plane, with the group mean
+/// removed — **zero sum**, so the group's in-phase motion reads no departure —
+/// and scaled so its RMS over the group is [`unison_rms`].
+fn unison_deltas(
+    params: &StringParams,
+    voicing: &Voicing,
+    k: usize,
+    n: usize,
+    plane: usize,
+) -> Option<[Cx; MAX_UNISON]> {
+    let field = voicing.mics.as_ref()?.unison_field?;
+    if n < 2 || field.depth <= 0.0 {
+        return None;
+    }
+    let hz = f64::from(params.partial_freq(k)).max(1.0);
+    let rms = unison_rms(field, hz);
+    let mut state = u64::from(params.f0.to_bits())
+        ^ (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (plane as u64).wrapping_mul(0xD1B5_4A32_D192_ED03)
+        ^ 0x5DEE_CE66_D1CE_4E5B;
+    let mut uniform = || {
+        // splitmix64
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        ((z >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+    };
+    let mut d = [Cx::ZERO; MAX_UNISON];
+    let mut mean = Cx::ZERO;
+    for slot in d[..n].iter_mut() {
+        // Box-Muller: unit variance in the complex sense, a half per axis.
+        let (u1, u2) = (uniform(), uniform());
+        let r = (-u1.ln()).sqrt();
+        let phi = std::f64::consts::TAU * u2;
+        *slot = Cx::new(r * phi.cos(), r * phi.sin());
+        mean += *slot;
+    }
+    mean = mean * (1.0 / n as f64);
+    let mut power = 0.0;
+    for slot in d[..n].iter_mut() {
+        *slot -= mean;
+        power += slot.re * slot.re + slot.im * slot.im;
+    }
+    let have = (power / n as f64).sqrt();
+    if have <= 0.0 {
+        return None;
+    }
+    for slot in d[..n].iter_mut() {
+        *slot = *slot * (rms / have);
+    }
+    Some(d)
+}
+
+/// The RMS departure `depth (f / 1 kHz)^tilt`, held at one, under a
+/// fourth-order Butterworth edge at `lo_hz`.
+fn unison_rms(field: UnisonField, hz: f64) -> f64 {
+    let law = (f64::from(field.depth) * (hz / 1000.0).powf(f64::from(field.tilt))).min(1.0);
+    let x = (f64::from(field.lo_hz) / hz).powi(8);
+    law / (1.0 + x).sqrt()
+}
+
+/// One mode's side read-out against its own mid: `h_m = (delta . v_m) /
+/// (1 . v_m)`.
+///
+/// The mid of mode `m` is what its eigenvector puts on the bridge's sum,
+/// `1 . v_m` (the `radiated` term of [`project`]); the side is the same motion
+/// read through each string's departure, `delta . v_m`. Both multiply the same
+/// strike projection, so their ratio is a property of the mode alone — the
+/// hammer, the una corda and the velocity tilt all leave it where it is.
+fn unison_side(mode: &BlockMode, delta: &[Cx]) -> Cx {
+    let mut side = Cx::ZERO;
+    for (v, d) in mode.v.iter().zip(delta) {
+        side += *v * *d;
+    }
+    let mid = mode.radiated;
+    if mid.norm() <= 0.0 {
+        return Cx::ZERO;
+    }
+    let h = side / mid;
+    let size = h.norm();
+    if size > MAX_UNISON_SIDE {
+        h * (MAX_UNISON_SIDE / size)
+    } else {
+        h
+    }
+}
+
 /// The unison group belonging to one key: the coupled eigenmodes of every
 /// partial, in two banks split by polarization.
 pub struct PianoString {
@@ -1553,6 +1669,10 @@ impl PianoString {
                 let g = [solution.gain[i].re as f32, solution.gain[i].im as f32];
                 let bank = if i < n { &mut vertical } else { &mut horizontal };
                 bank.push_mode_complex(hz, sigma, g[0], g[1]);
+                let h = solution.side[i];
+                if h != Cx::ZERO {
+                    bank.set_mode_side(bank.len() - 1, h.re as f32, h.im as f32);
+                }
                 strike_gain.push(g);
                 una_corda_gain.push([
                     solution.una_gain[i].re as f32,
@@ -1808,6 +1928,42 @@ impl PianoString {
         self.excitation.fill(0.0);
     }
 
+    /// Whether the group reads a side of its own (`[voicing.mics.unison_field]`
+    /// on a key of two or three strings).
+    pub fn has_side(&self) -> bool {
+        self.vertical.has_side() || self.horizontal.has_side()
+    }
+
+    /// [`PianoString::process`], also **adding** the group's own side — every
+    /// eigenmode read through the strings' departures, `DECISIONS.md` 548 —
+    /// into `side`. `out` is bit for bit what `process` writes.
+    pub fn process_side(&mut self, out: &mut [f32], side: &mut [f32]) {
+        debug_assert_eq!(out.len(), BLOCK);
+        self.vertical.process_add_side(&self.excitation, out, side);
+        self.horizontal
+            .process_add_side(&self.excitation, out, side);
+        self.excitation.fill(0.0);
+    }
+
+    /// [`PianoString::process_split`] with each plane's side added into its own
+    /// buffer, `side_v` and `side_h`, so that each can be placed where its
+    /// plane's sum is.
+    pub fn process_split_side(
+        &mut self,
+        out_v: &mut [f32],
+        out_h: &mut [f32],
+        side_v: &mut [f32],
+        side_h: &mut [f32],
+    ) {
+        debug_assert_eq!(out_v.len(), BLOCK);
+        debug_assert_eq!(out_h.len(), BLOCK);
+        self.vertical
+            .process_add_side(&self.excitation, out_v, side_v);
+        self.horizontal
+            .process_add_side(&self.excitation, out_h, side_h);
+        self.excitation.fill(0.0);
+    }
+
     /// Renders one block with the two polarization blocks kept apart: the
     /// vertical block's modes are **added** into `out_v` and the horizontal
     /// one's into `out_h` (exactly `BLOCK` samples each).
@@ -1926,12 +2082,12 @@ fn partial_gain(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::f64::consts::LN_10;
     use crate::hammer::Hammer;
     use crate::preset::{
         BridgeAnchor, BridgePeak, BridgeVoicing, Preset, MAX_DETUNE_CENTS, MAX_FALSE_BEAT_DB,
         MAX_FALSE_BEAT_HZ, MAX_RADIATED_SHARE, MIN_FALSE_BEAT_DB, MIN_FALSE_BEAT_HZ,
     };
+    use std::f64::consts::LN_10;
 
     fn preset() -> Preset {
         let mut p = Preset::default();
@@ -2649,10 +2805,20 @@ mod tests {
             let mut preset = base.clone();
             preset.voicing.bridge = Some(BridgeVoicing {
                 backbone: vec![
-                    BridgeAnchor { hz: 20.0, gain_db: 0.0 },
-                    BridgeAnchor { hz: 16_000.0, gain_db: 0.0 },
+                    BridgeAnchor {
+                        hz: 20.0,
+                        gain_db: 0.0,
+                    },
+                    BridgeAnchor {
+                        hz: 16_000.0,
+                        gain_db: 0.0,
+                    },
                 ],
-                peaks: vec![BridgePeak { hz: f0, q: 30.0, gain_db: PEAK_DB }],
+                peaks: vec![BridgePeak {
+                    hz: f0,
+                    q: 30.0,
+                    gain_db: PEAK_DB,
+                }],
                 radiated_share: share,
             });
             preset.voicing.resonance_coupling = 0.0;
@@ -2993,9 +3159,8 @@ mod tests {
             // The partial's whole loss budget — the trace of `A_k`, i.e. the
             // sum of its modes' decay rates — moves by the table's entry, and
             // every partial the table leaves at 1 is untouched to the bit.
-            let total = |s: &PianoString| {
-                s.partial_modes(k + 1).iter().map(|m| m.sigma).sum::<f32>()
-            };
+            let total =
+                |s: &PianoString| s.partial_modes(k + 1).iter().map(|m| m.sigma).sum::<f32>();
             if want == 1.0 {
                 assert_eq!(total(&scaled), total(&plain), "partial {} moved", k + 1);
             } else {
@@ -3558,5 +3723,109 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The measured shape of `[voicing.mics]` with the strings' own side on it
+    /// (`DECISIONS.md` 548), on the default instrument.
+    fn with_unison_field(depth: f32, tilt: f32) -> Preset {
+        let mut p = preset();
+        p.voicing.mics = Some(crate::preset::MicVoicing {
+            spacing_m: 0.12,
+            height_m: 0.30,
+            span_m: 1.0,
+            width: 0.3,
+            diffuse_coherence: 1.0,
+            source_extent_m: 0.0,
+            modal: None,
+            unison_field: Some(crate::preset::UnisonField { depth, tilt, lo_hz: 140.0 }),
+        });
+        p
+    }
+
+    fn strike_side(preset: &Preset, key: u8, blocks: usize) -> (Vec<f32>, Vec<f32>) {
+        let mut string =
+            PianoString::new(preset.string_params(key), &preset.voicing, PartialShaping::default());
+        let mut hammer = Hammer::new(preset.hammer_params(key));
+        hammer.strike_midi(90);
+        let mut out = vec![0.0f32; blocks * BLOCK];
+        let mut side = vec![0.0f32; blocks * BLOCK];
+        for (o, s) in out.chunks_mut(BLOCK).zip(side.chunks_mut(BLOCK)) {
+            hammer.add_pulse(string.excitation_mut(), 0, 1.0);
+            hammer.advance(BLOCK);
+            string.process_side(o, s);
+        }
+        (out, side)
+    }
+
+    /// The strings' side is read beside their sum and never from it: the sum a
+    /// group with a unison field renders is bit for bit the sum it renders
+    /// without one, and the side it adds is not nothing.
+    #[test]
+    fn the_strings_side_leaves_their_sum_bit_for_bit() {
+        let key = 60;
+        let fielded = with_unison_field(0.6, 0.0);
+        assert_eq!(fielded.string_params(key).unison, 3, "C4 is three-strung");
+        let (out, side) = strike_side(&fielded, key, 200);
+        let plain = strike(key, 90, 200);
+        assert_eq!(out, plain, "the unison field moved the strings' own sum");
+        assert!(rms(&side) > 0.05 * rms(&out), "side {} against sum {}", rms(&side), rms(&out));
+    }
+
+    /// No group, no disagreement: a single-strung key reads no side at all,
+    /// and neither does any key of a preset without the section.
+    #[test]
+    fn only_a_unison_reads_a_side_of_its_own() {
+        let fielded = with_unison_field(0.6, 0.0);
+        let single = (21..=108u8)
+            .find(|&k| fielded.string_params(k).unison == 1)
+            .expect("the default compass has single-strung bass keys");
+        let build = |p: &Preset, key: u8| {
+            PianoString::new(p.string_params(key), &p.voicing, PartialShaping::default())
+        };
+        assert!(!build(&fielded, single).has_side());
+        assert!(build(&fielded, 60).has_side());
+        assert!(!build(&preset(), 60).has_side());
+        assert!(!build(&with_unison_field(0.0, 0.0), 60).has_side());
+    }
+
+    /// The departures are a **disagreement**: zero sum over the group, so the
+    /// strings' common motion reads none of them, and an RMS of exactly
+    /// `depth (f / 1 kHz)^tilt`, held at one, under the `lo_hz` edge.
+    #[test]
+    fn the_departures_sum_to_zero_and_hold_their_law() {
+        for (depth, tilt) in [(0.6f32, 0.0f32), (0.4, -0.5), (0.9, 0.8)] {
+            let p = with_unison_field(depth, tilt);
+            let params = p.string_params(60);
+            for k in [1usize, 4, 13] {
+                for plane in 0..2 {
+                    let d = unison_deltas(&params, &p.voicing, k, 3, plane).expect("a group");
+                    let sum = d[..3].iter().fold(Cx::ZERO, |a, &b| a + b);
+                    assert!(sum.norm() < 1e-12, "k {k}: sum {sum:?}");
+                    let rms = (d[..3].iter().map(|x| x.norm() * x.norm()).sum::<f64>() / 3.0).sqrt();
+                    let hz = f64::from(params.partial_freq(k));
+                    let want = (f64::from(depth) * (hz / 1000.0).powf(f64::from(tilt))).min(1.0)
+                        / (1.0 + (140.0 / hz).powi(8)).sqrt();
+                    assert!((rms - want).abs() < 1e-9, "k {k}: rms {rms} want {want}");
+                }
+            }
+            // The draw is the instrument's: the same key draws the same.
+            assert_eq!(
+                unison_deltas(&params, &p.voicing, 4, 3, 0),
+                unison_deltas(&params, &p.voicing, 4, 3, 0)
+            );
+        }
+    }
+
+    /// What makes it a decorrelation and not an image: at the strike the
+    /// strings move together and their disagreement is small; as the unison
+    /// beats it grows. The side's share of the note rises over the first
+    /// seconds rather than standing where the strike put it.
+    #[test]
+    fn the_strings_side_grows_as_the_unison_comes_apart() {
+        let (out, side) = strike_side(&with_unison_field(0.6, 0.0), 60, 4 * 375);
+        let share = |a: usize, b: usize| rms(&side[a..b]) / rms(&out[a..b]);
+        let early = share(0, 960); // 20 ms
+        let late = share(48_000, 96_000); // 1-2 s
+        assert!(late > 2.0 * early, "side share {early:.4} at the strike, {late:.4} at 1-2 s");
     }
 }

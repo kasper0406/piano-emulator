@@ -46,17 +46,35 @@ static ALLOCATOR: Counting = Counting;
 
 #[test]
 fn the_audio_path_never_allocates() {
+    // The default instrument, and the measured one: the second carries a
+    // microphone pair with the strings' own side (`DECISIONS.md` 548), whose
+    // read-out runs inside the modal banks on every block.
+    let measured = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../presets/salamander-c5.toml"),
+    )
+    .expect("the measured preset is in the tree");
     // Every rate: the bypass, a downsampling host, an upsampling host, and one
     // whose block size is not the one the engine works in.
-    for &(rate, max_frames) in &[
-        (48_000.0, 128u32),
-        (44_100.0, 512),
-        (96_000.0, 64),
-        (88_200.0, 480),
+    for &(rate, max_frames, preset) in &[
+        (48_000.0, 128u32, None),
+        (44_100.0, 512, None),
+        (96_000.0, 64, None),
+        (88_200.0, 480, None),
+        (48_000.0, 128, Some(measured.as_str())),
+        (44_100.0, 512, Some(measured.as_str())),
     ] {
         unsafe {
             let engine = pe_create(rate, max_frames);
             assert!(!engine.is_null());
+            if let Some(text) = preset {
+                // Loading allocates by contract; it is outside the window.
+                let status = pe_load_preset_toml(engine, text.as_ptr().cast(), text.len());
+                assert_eq!(
+                    status as u32,
+                    pe_status::PE_OK as u32,
+                    "the measured preset loads"
+                );
+            }
             let mut l = vec![0.0f32; 4096];
             let mut r = vec![0.0f32; 4096];
             // Warm up: the first render on a thread sets the FPCR and the first

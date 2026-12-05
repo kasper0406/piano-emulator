@@ -191,6 +191,15 @@ pub struct Voice {
     strike_noise_model: EventModel,
     /// Horizontal polarization's own block, used only while `spread`.
     horizontal_out: [f32; BLOCK],
+    /// The strings' own side (`DECISIONS.md` 548), used only while
+    /// `string_side`.
+    side_out: [f32; BLOCK],
+    /// The horizontal plane's side while `spread`: each plane's side is placed
+    /// where that plane's sum is, so the two keep their side-to-mid ratio.
+    side_h_out: [f32; BLOCK],
+    /// The group reads a side of its own: `[voicing.mics.unison_field]` on a key
+    /// of two or three strings. False is the voice it always was.
+    string_side: bool,
     /// This voice's output during the block the resonance bus was summed from.
     previous_out: [f32; BLOCK],
     previous_silent: bool,
@@ -274,9 +283,13 @@ impl Voice {
                 calibration.strike(key),
             ),
             horizontal_out: [0.0; BLOCK],
+            side_out: [0.0; BLOCK],
+            side_h_out: [0.0; BLOCK],
+            string_side: false,
             previous_out: [0.0; BLOCK],
             previous_silent: true,
         };
+        voice.string_side = voice.string.has_side();
         // Idle keys below G6 rest with their dampers down, already settled.
         voice.damper_current = if crate::pedal::has_damper(key) { 1.0 } else { 0.0 };
         voice.damper_target = voice.damper_current;
@@ -532,20 +545,42 @@ impl Voice {
             // and computing it twice would advance it twice.
             let felt = self.felt_ramp();
 
+            if self.string_side {
+                self.side_out.fill(0.0);
+            }
             if self.spread {
                 self.horizontal_out.fill(0.0);
-                self.string.process_split(out, &mut self.horizontal_out);
+                if self.string_side {
+                    self.side_h_out.fill(0.0);
+                    self.string.process_split_side(
+                        out,
+                        &mut self.horizontal_out,
+                        &mut self.side_out,
+                        &mut self.side_h_out,
+                    );
+                } else {
+                    self.string.process_split(out, &mut self.horizontal_out);
+                }
                 // The felt is one piece of cloth on one string: it sees the
                 // whole of it, both planes at once, so the limiter is computed
                 // from the sum and applied to the two halves as a common gain.
                 self.felt_limit_split(out, felt);
                 board.add_voice(out, self.pan_vertical);
                 board.add_voice(&self.horizontal_out, self.pan_horizontal);
+                if self.string_side {
+                    board.add_side(&self.side_out, self.pan_vertical);
+                    board.add_side(&self.side_h_out, self.pan_horizontal);
+                }
                 // ... and the mono sum, for the resonance bus and the next
                 // block's coupling, is the two of them back together.
                 for (o, &h) in out.iter_mut().zip(&self.horizontal_out) {
                     *o += h;
                 }
+            } else if self.string_side {
+                self.string.process_side(out, &mut self.side_out);
+                self.felt_limit_side(out, felt);
+                board.add_voice(out, self.pan);
+                board.add_side(&self.side_out, self.pan);
             } else {
                 self.string.process(out);
                 self.felt_limit(out, felt);
@@ -641,6 +676,26 @@ impl Voice {
         }
     }
 
+    /// [`Voice::felt_limit`] for a group that reads its own side: the limit is
+    /// computed from the mono sum, as always, and the gain it applies to each
+    /// sample is applied to the side as well, so the damper moves the note's
+    /// level and never its image.
+    fn felt_limit_side(&mut self, mono: &mut [f32], felt: Option<FeltRamp>) {
+        let Some(felt) = felt else { return };
+        let peak = mono.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        if peak <= felt.lowest {
+            return;
+        }
+        let mut threshold = felt.start;
+        for (x, s) in mono.iter_mut().zip(self.side_out.iter_mut()) {
+            let y = soft_limit(*x, threshold);
+            threshold *= felt.step;
+            let scale = if y == *x { 1.0 } else { y / *x };
+            *x = y;
+            *s *= scale;
+        }
+    }
+
     /// The same limit computed from the two polarizations' sum and applied to
     /// both of them, for the voices whose polarizations are panned apart.
     fn felt_limit_split(&mut self, vertical: &mut [f32], felt: Option<FeltRamp>) {
@@ -653,16 +708,26 @@ impl Voice {
             return;
         }
         let mut threshold = felt.start;
-        for (v, h) in vertical.iter_mut().zip(&mut self.horizontal_out) {
+        let side = self.string_side;
+        for (i, (v, h)) in vertical
+            .iter_mut()
+            .zip(&mut self.horizontal_out)
+            .enumerate()
+        {
             let x = *v + *h;
             let y = soft_limit(x, threshold);
             threshold *= felt.step;
             // A common gain, so the note's stereo image is not moved by the
             // damper: `x` is only zero where both planes are, and there the
-            // scale is 1 exactly.
+            // scale is 1 exactly. The strings' own side, when the group reads
+            // one, takes the same gain for the same reason.
             let scale = if y == x { 1.0 } else { y / x };
             *v *= scale;
             *h *= scale;
+            if side {
+                self.side_out[i] *= scale;
+                self.side_h_out[i] *= scale;
+            }
         }
     }
 
@@ -934,7 +999,10 @@ mod tests {
         assert!(struck > 0.0);
         v.note_off(DEFAULT_RELEASE_VELOCITY, &pedals, 0);
         // 0.5 s of damped decay must lose more than 40 dB.
-        let after = render(&mut v, (0.5 * crate::types::SAMPLE_RATE / BLOCK as f32) as usize);
+        let after = render(
+            &mut v,
+            (0.5 * crate::types::SAMPLE_RATE / BLOCK as f32) as usize,
+        );
         assert!(
             after < struck * 0.005,
             "after note-off {after} vs struck {struck}"
@@ -1190,7 +1258,10 @@ mod tests {
     /// taken from the note's own series rather than written as round numbers.
     fn duplex_hz() -> [f32; 2] {
         let p = Preset::default().string_params(DUPLEX_KEY);
-        [p.partial_freq(3), p.partial_freq(5) * 2.0f32.powf(25.0 / 1200.0)]
+        [
+            p.partial_freq(3),
+            p.partial_freq(5) * 2.0f32.powf(25.0 / 1200.0),
+        ]
     }
 
     fn duplex_preset(gain_db: f32) -> Preset {
@@ -1494,6 +1565,7 @@ mod tests {
         assert!(
             first.iter().any(|&x| x != 0.0),
             "the strike noise did not start in the hammer's own block"
+
         );
     }
 
@@ -1557,4 +1629,3 @@ mod tests {
         assert!(v.string().energy() >= before * 0.5);
     }
 }
-

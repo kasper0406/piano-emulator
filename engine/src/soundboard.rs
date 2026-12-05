@@ -262,6 +262,21 @@ pub const MIC_MODAL_LIFT: (f32, f32) = (0.0, 1.0);
 /// The values are `1 / (2 cos((2k+1) pi / 16))`, k = 0..3.
 const MIC_MODAL_HIGH_Q: [f32; 4] = [0.509_796_2, 0.601_344_9, 0.899_976_2, 2.562_915_4];
 
+/// Bounds on `UnisonField::depth`, the RMS per-string departure `|delta_j|` at
+/// 1 kHz (`DECISIONS.md` 548). One is a string read as differently by the two
+/// capsules as the key's sum is read by either: past it a single string could
+/// carry more difference than sum, which is item 486's ceiling.
+pub const MIC_UNISON_FIELD_DEPTH: (f32, f32) = (0.0, 1.0);
+
+/// Bounds on `UnisonField::tilt`, the exponent of its frequency law: a
+/// doubling of the departure per octave either way is far outside anything a
+/// bridge a few centimetres long does between two strings of one key.
+pub const MIC_UNISON_FIELD_TILT: (f32, f32) = (-1.0, 1.0);
+
+/// Bounds on `UnisonField::lo_hz`, Hz: the range the mode-controlled band's
+/// edges are held to ([`MIC_MODAL_HZ`]), for the same reason.
+pub const MIC_UNISON_FIELD_HZ: (f32, f32) = MIC_MODAL_HZ;
+
 /// Section `Q`s of the upper edge: a **fourth-order Butterworth** lowpass,
 /// `1 / (2 cos((2k+1) pi / 8))`. Twenty-four dB per octave, which is all the
 /// measured return to coherence asks for — from 320 Hz to 8 kHz every point of
@@ -1338,6 +1353,25 @@ impl Soundboard {
         }
     }
 
+    /// Accumulates a voice's **own side** — its strings read through their
+    /// per-string departures at the pair, `DECISIONS.md` 548 — into the
+    /// difference alone, at the same pan-law amplitude [`Soundboard::add_voice`]
+    /// gives the voice's sum. The mid, the mono sum and the board's drive are
+    /// not touched, so the fold-down is exactly what it was. Without a
+    /// microphone pair there is no difference to read and this is a no-op; a
+    /// preset can only ask for it inside `[voicing.mics]`.
+    pub fn add_side(&mut self, side: &[f32], pan: f32) {
+        debug_assert_eq!(side.len(), BLOCK);
+        if self.mics.is_none() {
+            return;
+        }
+        let angle = (pan.clamp(-1.0, 1.0) + 1.0) * std::f32::consts::FRAC_PI_4;
+        let centre = 0.5 * (angle.cos() + angle.sin());
+        for (d, &s) in self.side[..BLOCK].iter_mut().zip(side) {
+            *d += centre * s;
+        }
+    }
+
     /// Accumulates one voice's mono output at pan position `pan` (-1..1).
     ///
     /// With a microphone pair, `pan` is read as *where the source is* along the
@@ -2273,6 +2307,7 @@ mod tests {
             diffuse_coherence: 1.0,
             source_extent_m: 0.0,
             modal: None,
+            unison_field: None,
         }
     }
 
@@ -2398,6 +2433,7 @@ mod tests {
                 diffuse_coherence: coherence,
                 source_extent_m: extent,
                 modal,
+                unison_field: None,
             };
             for pan in [-1.0f32, -0.6, -0.13, 0.0, 0.37, 0.6, 1.0] {
                 let mut bare = Soundboard::new(&voicing());

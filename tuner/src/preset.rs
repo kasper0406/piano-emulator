@@ -109,6 +109,12 @@ pub const MAX_MIC_MODAL_HZ: f32 = 2_000.0;
 /// (`DECISIONS.md` 418). Both crates' schemas refuse the same preset, which is
 /// what `the_two_schemas_agree_on_every_bound` is for.
 pub const MAX_MIC_MODAL_LIFT: f32 = 1.0;
+/// Bounds on `[voicing.mics.unison_field]`, the per-string side
+/// (`soundboard::MIC_UNISON_FIELD_DEPTH`, `_TILT` and `_HZ`; `DECISIONS.md`
+/// 548).
+pub const MAX_MIC_UNISON_DEPTH: f32 = 1.0;
+pub const MIN_MIC_UNISON_TILT: f32 = -1.0;
+pub const MAX_MIC_UNISON_TILT: f32 = 1.0;
 
 /// Bounds on a per-partial correction to the *fitted* decay rate
 /// (`engine::string::{MIN,MAX}_PARTIAL_SIGMA_SCALE`).
@@ -346,6 +352,26 @@ pub struct MicVoicing {
     /// The board's mode-controlled band; absent is the diffuse coherence alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modal: Option<ModalBand>,
+    /// How differently the pair hears the strings of one unison; absent — the
+    /// default — is every string heard through the same transfer. See
+    /// `engine::preset::UnisonField`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unison_field: Option<UnisonField>,
+}
+
+/// The per-string side: `engine::preset::UnisonField`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnisonField {
+    /// RMS of a string's departure from its unison's mean transfer, at 1 kHz.
+    #[serde(serialize_with = "short::scalar")]
+    pub depth: f32,
+    /// Exponent of the departure's frequency law.
+    #[serde(serialize_with = "short::scalar")]
+    pub tilt: f32,
+    /// Bottom edge, Hz.
+    #[serde(serialize_with = "short::scalar")]
+    pub lo_hz: f32,
 }
 
 /// The board's mode-controlled band: where its modes put a nodal line between
@@ -1332,6 +1358,26 @@ impl Preset {
                         b.lo_hz, b.hi_hz
                     )));
                 }
+            }
+            if let Some(u) = &m.unison_field {
+                within(
+                    "voicing.mics.unison_field.depth",
+                    u.depth,
+                    0.0,
+                    MAX_MIC_UNISON_DEPTH,
+                )?;
+                within(
+                    "voicing.mics.unison_field.tilt",
+                    u.tilt,
+                    MIN_MIC_UNISON_TILT,
+                    MAX_MIC_UNISON_TILT,
+                )?;
+                within(
+                    "voicing.mics.unison_field.lo_hz",
+                    u.lo_hz,
+                    MIN_MIC_MODAL_HZ,
+                    MAX_MIC_MODAL_HZ,
+                )?;
             }
         }
         if v.horizontal_offset_hz.len() != MAX_UNISON {
@@ -2911,6 +2957,7 @@ mod tests {
                 hi_hz: 330.0,
                 lift: 0.95,
             }),
+            unison_field: None,
         });
         preset.soundboard.radiation = Some(piano_emulator::preset::Radiation {
             hz: vec![100.0, 112.2, 125.99, 141.42],
@@ -3083,6 +3130,11 @@ mod tests {
                 hi_hz: 330.0,
                 lift: 0.95,
             }),
+            unison_field: Some(UnisonField {
+                depth: 0.5,
+                tilt: -0.2,
+                lo_hz: 140.0,
+            }),
         };
         break_it(&mut mics);
         mics
@@ -3103,7 +3155,7 @@ mod tests {
 
     #[test]
     fn both_crates_refuse_the_same_broken_voicing() {
-        let breakages: [fn(&mut Preset); 147] = [
+        let breakages: [fn(&mut Preset); 155] = [
             // The two motion mechanisms, on the same bounds the engine states.
             |p| p.notes.false_beat = vec![Vec::new(); NUM_KEYS - 1],
             // The provenance list: real keys, in order, once each.
@@ -3183,6 +3235,35 @@ mod tests {
                         hi_hz: 250.0,
                         lift: 0.95,
                     })
+                }))
+            },
+            // The per-string side, on the engine's bounds.
+            |p| p.voicing.mics = Some(mics_with(|m| m.unison_field.as_mut().unwrap().depth = -0.01)),
+            |p| {
+                p.voicing.mics = Some(mics_with(|m| {
+                    m.unison_field.as_mut().unwrap().depth = MAX_MIC_UNISON_DEPTH + 0.01
+                }))
+            },
+            |p| p.voicing.mics = Some(mics_with(|m| m.unison_field.as_mut().unwrap().depth = f32::NAN)),
+            |p| {
+                p.voicing.mics = Some(mics_with(|m| {
+                    m.unison_field.as_mut().unwrap().tilt = MIN_MIC_UNISON_TILT - 0.01
+                }))
+            },
+            |p| {
+                p.voicing.mics = Some(mics_with(|m| {
+                    m.unison_field.as_mut().unwrap().tilt = MAX_MIC_UNISON_TILT + 0.01
+                }))
+            },
+            |p| p.voicing.mics = Some(mics_with(|m| m.unison_field.as_mut().unwrap().tilt = f32::NAN)),
+            |p| {
+                p.voicing.mics = Some(mics_with(|m| {
+                    m.unison_field.as_mut().unwrap().lo_hz = MIN_MIC_MODAL_HZ - 0.01
+                }))
+            },
+            |p| {
+                p.voicing.mics = Some(mics_with(|m| {
+                    m.unison_field.as_mut().unwrap().lo_hz = MAX_MIC_MODAL_HZ + 0.01
                 }))
             },
             |p| p.notes.false_beat = split_with(|e| e.k = 0),
