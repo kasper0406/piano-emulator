@@ -150,7 +150,13 @@ fn delays(preset: &Preset) -> Vec<KeyLag> {
 
 fn with_mics(base: &Preset, mics: MicVoicing) -> Preset {
     let mut preset = base.clone();
-    preset.voicing.mics = Some(mics);
+    // The geometry alone: every test here reads the pair's delays back out of
+    // its renders, and the strings' own side (`DECISIONS.md` 548) is a second
+    // side source with no delay in it that none of them models.
+    preset.voicing.mics = Some(MicVoicing {
+        unison_field: None,
+        ..mics
+    });
     preset.validate().expect("a legal geometry");
     preset
 }
@@ -353,6 +359,9 @@ fn the_known_bands_response_is_the_engines_own() {
     preset.voicing.mics = Some(MicVoicing {
         width: 0.0,
         modal: Some(band),
+        // The band alone: the strings' own side (`DECISIONS.md` 548) is a
+        // second side source this comparison does not model.
+        unison_field: None,
         ..shipped
     });
     preset.validate().expect("a legal instrument");

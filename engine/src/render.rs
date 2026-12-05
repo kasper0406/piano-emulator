@@ -441,4 +441,70 @@ mod tests {
             );
         }
     }
+
+    /// The strings' own side, end to end (`DECISIONS.md` 548): a chord through
+    /// a microphone pair renders the same mono fold-down with and without
+    /// `[voicing.mics.unison_field]` — to `f32` rounding in the master chain,
+    /// item 103's contract — while the two channels do move.
+    #[test]
+    fn the_unison_field_moves_the_channels_and_not_their_sum() {
+        let mics = crate::preset::MicVoicing {
+            spacing_m: 0.12,
+            height_m: 0.30,
+            span_m: 1.0,
+            width: 0.3,
+            diffuse_coherence: 1.0,
+            source_extent_m: 0.0,
+            modal: None,
+            unison_field: None,
+        };
+        let mut plain = Preset::default();
+        plain.voicing.mics = Some(mics);
+        let mut fielded = plain.clone();
+        fielded.voicing.mics = Some(crate::preset::MicVoicing {
+            unison_field: Some(crate::preset::UnisonField {
+                depth: 0.8,
+                tilt: -0.3,
+                lo_hz: 140.0,
+            }),
+            ..mics
+        });
+        // Quiet enough that the safety limiter stays out of it.
+        let events: Vec<RenderEvent> = [48u8, 55, 60, 64, 67, 72]
+            .iter()
+            .map(|&key| RenderEvent::new(0.0, Event::NoteOn { key, vel: 40 }))
+            .collect();
+        let (pl, pr) = render_to_buffer(&plain, &events, 2.0);
+        let (fl, fr) = render_to_buffer(&fielded, &events, 2.0);
+        let (mut worst, mut level, mut moved, mut channel) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for i in 0..pl.len() {
+            let (a, b) = (0.5 * (pl[i] + pr[i]), 0.5 * (fl[i] + fr[i]));
+            worst = worst.max((a - b).abs());
+            level = level.max(a.abs());
+            moved = moved.max((pl[i] - fl[i]).abs());
+            channel = channel
+                .max(pl[i].abs())
+                .max(pr[i].abs())
+                .max(fl[i].abs())
+                .max(fr[i].abs());
+        }
+        assert!(level > 0.01, "the probe is too quiet to prove anything");
+        // The contract is the linear range (`Soundboard::process`): every one
+        // of the four channels under the master limiter's knee, not only the
+        // sum.
+        assert!(
+            channel < crate::soundboard::LIMIT_THRESHOLD,
+            "the probe reached the limiter: {channel:.3} on a channel"
+        );
+        let mono_db = 20.0 * (worst / level).log10();
+        let moved_db = 20.0 * (moved / level).log10();
+        assert!(
+            mono_db < -100.0,
+            "the mono sum moved by {mono_db:.1} dB peak"
+        );
+        assert!(
+            moved_db > -30.0,
+            "the channels moved by only {moved_db:.1} dB"
+        );
+    }
 }

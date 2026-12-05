@@ -22,7 +22,7 @@
 //! block loop runs [`LANES`] modes at a time with the state held in registers:
 //! the mode axis is the one that vectorizes.
 
-use crate::types::{CULL_AMPLITUDE, IDLE_ENERGY, SAMPLE_RATE};
+use crate::types::{BLOCK, CULL_AMPLITUDE, IDLE_ENERGY, SAMPLE_RATE};
 use std::ops::Range;
 
 /// Modes processed simultaneously by the inner loop — one NEON f32 vector. The
@@ -38,6 +38,32 @@ struct Chunk {
     a_im: [f32; LANES],
     g_re: [f32; LANES],
     g_im: [f32; LANES],
+}
+
+/// A chunk's side read-out weights `h = h_re + i h_im`, held in registers
+/// beside it for a block (`DECISIONS.md` 548).
+struct SideWeights {
+    re: [f32; LANES],
+    im: [f32; LANES],
+}
+
+impl SideWeights {
+    /// Adds `Im(h_l s_l)` for the chunk's freshly stepped states into one
+    /// sample's per-lane accumulator. The lanes are summed once per sample at
+    /// the end of the block ([`reduce`]), not once per chunk per sample: the
+    /// side has no bit-exactness to keep, and the reduction is most of what a
+    /// per-chunk read would cost.
+    #[inline(always)]
+    fn accumulate(&self, c: &Chunk, acc: &mut [f32; LANES]) {
+        for l in 0..LANES {
+            acc[l] += self.re[l] * c.im[l] + self.im[l] * c.re[l];
+        }
+    }
+}
+
+#[inline(always)]
+fn reduce(a: &[f32; LANES]) -> f32 {
+    ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7]))
 }
 
 impl Chunk {
@@ -94,6 +120,11 @@ pub struct ModalBank {
     // eigenmodes of a coupled group.
     g_re: Vec<f32>,
     g_im: Vec<f32>,
+    // Side read-out weights, complex (`DECISIONS.md` 548): mode `k` adds
+    // `Im(h_k s_k)` to a second output beside the `Im(s_k)` it adds to the
+    // first. All zero, and never read, unless `has_side`.
+    h_re: Vec<f32>,
+    h_im: Vec<f32>,
     // Unit phasor e^(i*w_k), kept so the pole can be rebuilt from a new radius.
     cos_w: Vec<f32>,
     sin_w: Vec<f32>,
@@ -112,6 +143,12 @@ pub struct ModalBank {
     /// Cached `self.energy() < IDLE_ENERGY` updated at the end of every block
     /// so checking idle voices is O(1) instead of scanning all modes.
     idle: bool,
+    /// Some mode carries a non-zero side weight.
+    has_side: bool,
+    /// The side's per-sample, per-lane accumulator for one block: `BLOCK`
+    /// entries once the bank has a side, allocated when the first weight is
+    /// set (which is construction, never the render path), empty otherwise.
+    side_acc: Vec<[f32; LANES]>,
 }
 
 impl ModalBank {
@@ -127,6 +164,8 @@ impl ModalBank {
             a_im: z(),
             g_re: z(),
             g_im: z(),
+            h_re: z(),
+            h_im: z(),
             cos_w: z(),
             sin_w: z(),
             freq: z(),
@@ -138,6 +177,8 @@ impl ModalBank {
             len: 0,
             ramping: false,
             idle: true,
+            has_side: false,
+            side_acc: Vec::new(),
         }
     }
 
@@ -161,6 +202,7 @@ impl ModalBank {
         self.len = 0;
         self.ramping = false;
         self.idle = true;
+        self.has_side = false;
     }
 
     /// Appends a mode: `freq_hz` centre frequency, `sigma` decay rate in 1/s
@@ -182,6 +224,8 @@ impl ModalBank {
         self.re[k] = 0.0;
         self.im[k] = 0.0;
         self.sigma_extra[k] = 0.0;
+        self.h_re[k] = 0.0;
+        self.h_im[k] = 0.0;
         self.write_mode(k, freq_hz, sigma, g_re, g_im);
     }
 
@@ -244,6 +288,33 @@ impl ModalBank {
         self.g_im[k] = g_im;
     }
 
+    /// Sets mode `k`'s side read-out weight: from now on it adds `Im(h s_k)`,
+    /// `h = h_re + i h_im`, to the side output of
+    /// [`ModalBank::process_add_side`]. A bank none of whose modes has one is
+    /// exactly the bank it was, and `process_add_side` on it is `process_add`.
+    pub fn set_mode_side(&mut self, k: usize, h_re: f32, h_im: f32) {
+        debug_assert!(k < self.len);
+        self.h_re[k] = h_re;
+        self.h_im[k] = h_im;
+        self.has_side = self.h_re[..self.len]
+            .iter()
+            .zip(&self.h_im[..self.len])
+            .any(|(&r, &i)| r != 0.0 || i != 0.0);
+        if self.has_side && self.side_acc.is_empty() {
+            self.side_acc = vec![[0.0; LANES]; BLOCK];
+        }
+    }
+
+    /// Mode `k`'s side read-out weight, `(h_re, h_im)`.
+    pub fn mode_side(&self, k: usize) -> (f32, f32) {
+        (self.h_re[k], self.h_im[k])
+    }
+
+    /// Whether any mode carries a side weight.
+    pub fn has_side(&self) -> bool {
+        self.has_side
+    }
+
     /// Silences the resonators without changing the mode layout.
     pub fn reset_state(&mut self) {
         self.re.iter_mut().for_each(|v| *v = 0.0);
@@ -293,6 +364,31 @@ impl ModalBank {
     /// output is **added** into `out`, which lets a caller accumulate several
     /// banks into one buffer without a scratch copy.
     pub fn process_add(&mut self, input: &[f32], out: &mut [f32]) {
+        self.run::<false>(input, out, &mut []);
+    }
+
+    /// [`ModalBank::process_add`], also adding every mode's side read-out
+    /// `Im(h_k s_k)` into `side` (`DECISIONS.md` 548). The states, the culling
+    /// and `out` are exactly what `process_add` produces; on a bank with no
+    /// side weights it *is* `process_add` and `side` is untouched.
+    ///
+    /// At most [`BLOCK`] samples, which is what every caller in the engine
+    /// renders: the side's accumulator is one block long (a longer slice is a
+    /// caller's bug; in release it renders the mid and leaves `side` alone).
+    pub fn process_add_side(&mut self, input: &[f32], out: &mut [f32], side: &mut [f32]) {
+        debug_assert!(
+            out.len() <= BLOCK,
+            "process_add_side renders at most BLOCK samples"
+        );
+        if self.has_side && out.len() <= self.side_acc.len() {
+            debug_assert_eq!(side.len(), out.len());
+            self.run::<true>(input, out, side);
+        } else {
+            self.run::<false>(input, out, &mut []);
+        }
+    }
+
+    fn run<const SIDE: bool>(&mut self, input: &[f32], out: &mut [f32], side: &mut [f32]) {
         debug_assert_eq!(input.len(), out.len());
         let n = input.len();
         if n == 0 || self.len == 0 {
@@ -304,6 +400,15 @@ impl ModalBank {
         let ramping = self.ramping;
         let inv_n = 1.0 / n as f32;
         let mut total_energy = 0.0f32;
+        // Moved out for the block so the chunk loop can borrow `self`; an
+        // empty `Vec` in its place allocates nothing.
+        let mut acc = if SIDE {
+            let mut acc = std::mem::take(&mut self.side_acc);
+            acc[..n].fill([0.0; LANES]);
+            acc
+        } else {
+            Vec::new()
+        };
 
         for base in (0..self.re.len()).step_by(LANES) {
             if silent_input && self.cull(base) {
@@ -318,6 +423,17 @@ impl ModalBank {
                 g_re: read4(&self.g_re, base),
                 g_im: read4(&self.g_im, base),
             };
+            let h = if SIDE {
+                SideWeights {
+                    re: read4(&self.h_re, base),
+                    im: read4(&self.h_im, base),
+                }
+            } else {
+                SideWeights {
+                    re: [0.0; LANES],
+                    im: [0.0; LANES],
+                }
+            };
 
             if ramping {
                 // A step in pole radius is audible as a click, so the radius
@@ -329,23 +445,48 @@ impl ModalBank {
                     d_re[l] = dr * self.cos_w[base + l];
                     d_im[l] = dr * self.sin_w[base + l];
                 }
-                for (o, &x) in out.iter_mut().zip(input) {
-                    for l in 0..LANES {
-                        c.a_re[l] += d_re[l];
-                        c.a_im[l] += d_im[l];
+                if SIDE {
+                    for ((o, &x), a) in out.iter_mut().zip(input).zip(&mut acc[..n]) {
+                        for l in 0..LANES {
+                            c.a_re[l] += d_re[l];
+                            c.a_im[l] += d_im[l];
+                        }
+                        *o += c.step(x);
+                        h.accumulate(&c, a);
                     }
-                    *o += c.step(x);
+                } else {
+                    for (o, &x) in out.iter_mut().zip(input) {
+                        for l in 0..LANES {
+                            c.a_re[l] += d_re[l];
+                            c.a_im[l] += d_im[l];
+                        }
+                        *o += c.step(x);
+                    }
                 }
                 for l in 0..LANES {
                     self.snap_pole(base + l);
                 }
             } else if silent_input {
-                for o in out.iter_mut() {
-                    *o += c.step_free();
+                if SIDE {
+                    for (o, a) in out.iter_mut().zip(&mut acc[..n]) {
+                        *o += c.step_free();
+                        h.accumulate(&c, a);
+                    }
+                } else {
+                    for o in out.iter_mut() {
+                        *o += c.step_free();
+                    }
                 }
             } else {
-                for (o, &x) in out.iter_mut().zip(input) {
-                    *o += c.step(x);
+                if SIDE {
+                    for ((o, &x), a) in out.iter_mut().zip(input).zip(&mut acc[..n]) {
+                        *o += c.step(x);
+                        h.accumulate(&c, a);
+                    }
+                } else {
+                    for (o, &x) in out.iter_mut().zip(input) {
+                        *o += c.step(x);
+                    }
                 }
             }
 
@@ -354,6 +495,12 @@ impl ModalBank {
             }
             self.re[base..base + LANES].copy_from_slice(&c.re);
             self.im[base..base + LANES].copy_from_slice(&c.im);
+        }
+        if SIDE {
+            for (s, a) in side.iter_mut().zip(&acc[..n]) {
+                *s += reduce(a);
+            }
+            self.side_acc = acc;
         }
         self.ramping = false;
         self.idle = total_energy < IDLE_ENERGY;
@@ -444,7 +591,7 @@ impl ModalBank {
         self.a_im[k] = self.r_tgt[k] * self.sin_w[k];
     }
 
-    fn arrays_mut(&mut self) -> [&mut Vec<f32>; 14] {
+    fn arrays_mut(&mut self) -> [&mut Vec<f32>; 16] {
         [
             &mut self.re,
             &mut self.im,
@@ -452,6 +599,8 @@ impl ModalBank {
             &mut self.a_im,
             &mut self.g_re,
             &mut self.g_im,
+            &mut self.h_re,
+            &mut self.h_im,
             &mut self.cos_w,
             &mut self.sin_w,
             &mut self.freq,
@@ -490,7 +639,6 @@ fn decay_factor(u: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::BLOCK;
 
     /// Impulse response of a bank, `n` samples long, rendered the way the
     /// engine renders: one `BLOCK` at a time, so damping ramps and per-block
@@ -739,5 +887,64 @@ mod tests {
         assert!(bank.ramping);
         bank.snap_damping();
         assert!(!bank.ramping);
+    }
+
+    /// The side read-out is `Im(h s_k)` and nothing else: a bank whose modes
+    /// carry side weights `h` writes into `side` exactly what a second bank,
+    /// driven with gains `g h`, writes into its own output — because the
+    /// recurrence is linear and the second bank's state *is* `h s` — and its
+    /// own output is bit for bit the bank without any (`DECISIONS.md` 548).
+    #[test]
+    fn the_side_read_out_is_the_same_modes_driven_through_their_side_weights() {
+        let modes = [
+            (220.0f32, 3.0f32, 0.8f32, -0.3f32, 0.7f32, 1.9f32),
+            (220.4, 2.0, -0.2, 0.5, -1.4, 0.2),
+            (660.9, 6.0, 0.3, 0.1, 0.0, -0.6),
+            (1321.0, 9.0, 0.1, -0.4, 2.5, 0.0),
+        ];
+        let mut with_side = ModalBank::with_capacity(modes.len());
+        let mut plain = ModalBank::with_capacity(modes.len());
+        let mut through = ModalBank::with_capacity(modes.len());
+        for (k, &(f, sigma, gr, gi, hr, hi)) in modes.iter().enumerate() {
+            with_side.push_mode_complex(f, sigma, gr, gi);
+            with_side.set_mode_side(k, hr, hi);
+            plain.push_mode_complex(f, sigma, gr, gi);
+            through.push_mode_complex(f, sigma, gr * hr - gi * hi, gr * hi + gi * hr);
+        }
+        assert!(with_side.has_side() && !plain.has_side());
+        let mut x = vec![0.0f32; BLOCK];
+        let (mut worst, mut level) = (0.0f32, 0.0f32);
+        for b in 0..40 {
+            x.iter_mut().enumerate().for_each(|(i, v)| {
+                *v = if b < 2 {
+                    ((i * 7 + b * 13) % 11) as f32 / 11.0 - 0.5
+                } else {
+                    0.0
+                }
+            });
+            let (mut out, mut side) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+            let (mut ref_out, mut ref_side) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+            with_side.process_add_side(&x, &mut out, &mut side);
+            plain.process_add(&x, &mut ref_out);
+            through.process_add(&x, &mut ref_side);
+            assert_eq!(
+                out, ref_out,
+                "block {b}: the side read-out moved the bank's own output"
+            );
+            for (a, r) in side.iter().zip(&ref_side) {
+                worst = worst.max((a - r).abs());
+                level = level.max(r.abs());
+            }
+        }
+        assert!(level > 1e-3, "the probe is too quiet to prove anything");
+        assert!(
+            worst < 1e-5 * level,
+            "side read-out off by {worst} of {level}"
+        );
+        // And a bank with no side weights leaves the side buffer untouched.
+        let mut side = vec![0.25f32; BLOCK];
+        let mut out = vec![0.0f32; BLOCK];
+        plain.process_add_side(&x, &mut out, &mut side);
+        assert!(side.iter().all(|&v| v == 0.25));
     }
 }

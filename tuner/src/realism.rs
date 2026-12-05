@@ -3047,10 +3047,7 @@ impl MonoBands {
     pub fn span_over_take(&self) -> (f64, f64) {
         let mono: f64 = self.bands.iter().map(|e| e[2]).sum();
         let pair: f64 = self.bands.iter().map(|e| e[0] + e[1]).sum();
-        (
-            pair / (self.total[0] + self.total[1]),
-            mono / self.total[2],
-        )
+        (pair / (self.total[0] + self.total[1]), mono / self.total[2])
     }
 
     /// This take's whole [`MONO_SPAN_HZ`] mono energy — the level match.
@@ -3170,7 +3167,11 @@ pub fn mono_columns(grid: &[f64], takes: &[(MonoBands, MonoBands)]) -> Vec<MonoC
 /// generated rather than tabulated, and without the ±5 ms lag search, which is
 /// meaningless in a sixth-octave band (one band of a periodic signal correlates
 /// with itself at every period).
-pub fn stereo_profile(left: &[f32], right: &[f32], sample_rate: f64) -> Result<Vec<StereoProfilePoint>> {
+pub fn stereo_profile(
+    left: &[f32],
+    right: &[f32],
+    sample_rate: f64,
+) -> Result<Vec<StereoProfilePoint>> {
     if left.is_empty() || right.is_empty() {
         return Err(Error::Config("a stereo profile needs two channels".into()));
     }
@@ -3243,6 +3244,419 @@ pub fn stereo_profile_of(audio: &Audio) -> Result<Vec<StereoProfilePoint>> {
         &audio.channels[1],
         f64::from(audio.sample_rate),
     )
+}
+
+// ---------------------------------------------------------------------------
+// The per-partial interchannel statistic (the board field's target)
+// ---------------------------------------------------------------------------
+
+/// Where [`partial_side_ratios`] starts reading a note, seconds after its
+/// onset. The material is already onset-aligned (the strike is the first sample,
+/// after [`STEREO_PREROLL_SAMPLES`] of preroll is dropped by the engine renders
+/// and the recording is trimmed by its onset detector), so the window is
+/// `[0.1 s, 2.0 s)` of the signal as handed in.
+pub const PARTIAL_SIDE_START_S: f64 = 0.1;
+/// Where it stops, seconds after the onset.
+pub const PARTIAL_SIDE_END_S: f64 = 2.0;
+/// Spectral peaks further under the spectrum's own maximum than this, dB, are
+/// not partials.
+pub const PARTIAL_SIDE_FLOOR_DB: f64 = 60.0;
+/// Lowest frequency a partial is read at, Hz.
+pub const PARTIAL_SIDE_MIN_HZ: f64 = 40.0;
+/// Smallest zero-padded FFT length of the reading; longer when the window
+/// holds more samples than that (a sample rate above 48 kHz), so the whole
+/// window is always read.
+const PARTIAL_SIDE_FFT: usize = 1 << 18;
+/// Half-width, in Hz, of the neighbourhood a peak must be the maximum of: 2.2
+/// Hz, the Hann window's main lobe over a 1.9 s reading (2.1 Hz wide) and its
+/// first sidelobes, so a strong partial's own skirt is not read as more
+/// partials — twelve bins of the 2^18-point transform at 48 kHz. No two
+/// partials of the material are closer than that; a unison's strings, which
+/// are, are one partial to a microphone. A note shorter than the window
+/// widens it in proportion, because its main lobe widens.
+const PARTIAL_SIDE_NEIGHBOURHOOD_HZ: f64 = 2.2;
+
+/// One spectral peak of a stereo note, read in both channels at the same bin.
+///
+/// Writing the pair as `L = M(1 + T)`, `R = M(1 - T)` (which is what the
+/// engine's mono discipline forces), `side_over_mid` is `|T|`, `ild_db` is
+/// `20 log10 |1 + T| / |1 - T|` and `cos_dphi` is the cosine of the interchannel
+/// phase difference. Unlike [`StereoBand::r0`] it is a per-*partial* statistic:
+/// a band's `r0` is an energy-weighted average over partials and cannot tell a
+/// pair whose partials all carry half a side from one whose strongest partial
+/// is mono and whose weakest are anti-phase.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PartialSide {
+    pub hz: f64,
+    /// `|S/M|` with `M = (L+R)/2`, `S = (L-R)/2`.
+    pub side_over_mid: f64,
+    /// `20 log10 |L|/|R|`, signed.
+    pub ild_db: f64,
+    /// `Re(L R*) / (|L| |R|)`.
+    pub cos_dphi: f64,
+}
+
+/// The per-partial interchannel readings of one note.
+///
+/// A Hann window over `[0.1 s, 2.0 s)` of the note, zero-padded to at least
+/// 2^18 points, the
+/// maxima of `|L + R|` over ±[`PARTIAL_SIDE_NEIGHBOURHOOD_HZ`] that sit at
+/// most [`PARTIAL_SIDE_FLOOR_DB`] under the spectrum's own maximum and above
+/// [`PARTIAL_SIDE_MIN_HZ`]; at each, the three numbers of [`PartialSide`] from
+/// the two channels' complex bins (a window is a real, equal weight on both
+/// channels, so it cancels out of all three).
+pub fn partial_side_ratios(left: &[f32], right: &[f32], sample_rate: f64) -> Vec<PartialSide> {
+    use rustfft::num_complex::Complex;
+    let start = (PARTIAL_SIDE_START_S * sample_rate).round() as usize;
+    let end = ((PARTIAL_SIDE_END_S * sample_rate).round() as usize)
+        .min(left.len())
+        .min(right.len());
+    if end <= start {
+        return Vec::new();
+    }
+    let n = (end - start).next_power_of_two().max(PARTIAL_SIDE_FFT);
+    let mut planner = FftPlanner::<f64>::new();
+    let fft = planner.plan_fft_forward(n);
+    let len = end - start;
+    let transform = |x: &[f32]| -> Vec<Complex<f64>> {
+        let mut buf = vec![Complex::new(0.0, 0.0); n];
+        for (i, (slot, &v)) in buf.iter_mut().zip(&x[start..end]).enumerate() {
+            let w = 0.5 - 0.5 * (std::f64::consts::TAU * (i as f64 + 0.5) / len as f64).cos();
+            slot.re = w * f64::from(v);
+        }
+        fft.process(&mut buf);
+        buf
+    };
+    let a = transform(left);
+    let b = transform(right);
+    let half = n / 2;
+    let sum: Vec<f64> = (0..=half).map(|j| (a[j] + b[j]).norm()).collect();
+    let max = sum.iter().copied().fold(0.0f64, f64::max);
+    if max <= 0.0 {
+        return Vec::new();
+    }
+    let floor = max * 10f64.powf(-PARTIAL_SIDE_FLOOR_DB / 20.0);
+    let first = ((PARTIAL_SIDE_MIN_HZ * n as f64 / sample_rate).ceil() as usize).max(1);
+    // Local maxima over the floor that are also the largest bin within
+    // `PARTIAL_SIDE_NEIGHBOURHOOD_HZ` either side: under a Hann window that is
+    // one reading per partial rather than one per sidelobe of it.
+    // The neighbourhood is the window's main lobe and first sidelobes, so it
+    // widens when a short note shortens the window.
+    let window_s = (end - start) as f64 / sample_rate;
+    let reach_hz = PARTIAL_SIDE_NEIGHBOURHOOD_HZ
+        * (PARTIAL_SIDE_END_S - PARTIAL_SIDE_START_S)
+        / window_s.min(PARTIAL_SIDE_END_S - PARTIAL_SIDE_START_S);
+    let w = ((reach_hz * n as f64 / sample_rate).round() as usize).max(1);
+    let accepted: Vec<(usize, f64)> = (first.max(w)..half.saturating_sub(w))
+        .filter(|&j| {
+            sum[j] >= floor
+                && sum[j - w..j].iter().all(|&v| v < sum[j])
+                && sum[j + 1..=j + w].iter().all(|&v| v <= sum[j])
+        })
+        .map(|j| (j, sum[j]))
+        .collect();
+    let mut out = Vec::new();
+    for &(j, _) in &accepted {
+        let (l, r) = (a[j], b[j]);
+        let m = (l + r) * 0.5;
+        let s = (l - r) * 0.5;
+        let (nl, nr) = (l.norm().max(1e-300), r.norm().max(1e-300));
+        out.push(PartialSide {
+            hz: j as f64 * sample_rate / n as f64,
+            side_over_mid: s.norm() / m.norm().max(1e-300),
+            ild_db: 20.0 * (nl / nr).log10(),
+            cos_dphi: (l * r.conj()).re / (nl * nr),
+        });
+    }
+    out
+}
+
+/// [`partial_side_ratios`] of an [`Audio`]'s first two channels.
+pub fn partial_side_ratios_of(audio: &Audio) -> Result<Vec<PartialSide>> {
+    if audio.channel_count() < 2 {
+        return Err(Error::Config(
+            "a partial side reading needs two channels".into(),
+        ));
+    }
+    Ok(partial_side_ratios(
+        &audio.channels[0],
+        &audio.channels[1],
+        f64::from(audio.sample_rate),
+    ))
+}
+
+/// One [`STEREO_BANDS`] band of the per-partial readings, pooled over notes.
+#[derive(Clone, Copy, Debug)]
+pub struct PartialSideBand {
+    pub name: &'static str,
+    pub lo_hz: f64,
+    pub hi_hz: f64,
+    /// Partials in the band, over all the notes.
+    pub count: usize,
+    pub median_side_over_mid: f64,
+    /// Median `|ILD|`, dB.
+    pub median_abs_ild_db: f64,
+    /// 90th percentile of `|ILD|`, dB.
+    pub p90_abs_ild_db: f64,
+    pub median_cos_dphi: f64,
+}
+
+fn order_statistic(v: &mut Vec<f64>, fraction: f64) -> f64 {
+    v.retain(|x| x.is_finite());
+    if v.is_empty() {
+        return f64::NAN;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v[((v.len() - 1) as f64 * fraction).round() as usize]
+}
+
+/// Per [`STEREO_BANDS`] summary of the partials of a set of notes, pooled.
+pub fn partial_side_summary(notes: &[Vec<PartialSide>]) -> Vec<PartialSideBand> {
+    STEREO_BANDS
+        .iter()
+        .map(|&(name, lo_hz, hi_hz)| {
+            let in_band: Vec<&PartialSide> = notes
+                .iter()
+                .flatten()
+                .filter(|p| p.hz >= lo_hz && p.hz < hi_hz)
+                .collect();
+            let pick =
+                |f: fn(&PartialSide) -> f64| -> Vec<f64> { in_band.iter().map(|p| f(p)).collect() };
+            PartialSideBand {
+                name,
+                lo_hz,
+                hi_hz,
+                count: in_band.len(),
+                median_side_over_mid: order_statistic(&mut pick(|p| p.side_over_mid), 0.5),
+                median_abs_ild_db: order_statistic(&mut pick(|p| p.ild_db.abs()), 0.5),
+                p90_abs_ild_db: order_statistic(&mut pick(|p| p.ild_db.abs()), 0.9),
+                median_cos_dphi: order_statistic(&mut pick(|p| p.cos_dphi), 0.5),
+            }
+        })
+        .collect()
+}
+
+/// Where [`partial_drift`] starts tracking a note, seconds after its onset.
+pub const PARTIAL_DRIFT_START_S: f64 = 0.05;
+/// Where it stops.
+pub const PARTIAL_DRIFT_END_S: f64 = 3.0;
+/// Length of one tracking frame, seconds: a Hann window of 100 ms resolves
+/// 20 Hz, under the spacing of any two partials the readings pick (the lowest
+/// keys' fundamentals, 27.5 Hz apart, are under [`PARTIAL_SIDE_MIN_HZ`]'s
+/// partner floor anyway), and is short against any unison beat.
+pub const PARTIAL_DRIFT_FRAME_S: f64 = 0.1;
+/// Hop between frames, seconds: half a frame, so every sample is read twice
+/// under the window and none is lost to its taper.
+pub const PARTIAL_DRIFT_HOP_S: f64 = 0.05;
+/// A frame further under the partial's own loudest frame than this, dB, is not
+/// read: a partial that has died into the floor has no interchannel relation
+/// left to drift.
+pub const PARTIAL_DRIFT_FLOOR_DB: f64 = 30.0;
+
+/// One partial's side, split into the part a **fixed** interchannel transfer
+/// explains and the part that **drifts** over the note (`DECISIONS.md` 548).
+///
+/// Tracked as `M_t`, `S_t` (mid and side, heterodyned at the partial's
+/// frequency, one complex number per frame); the fixed transfer is the
+/// least-squares `T = sum S_t M_t* / sum |M_t|^2`, and the drift is what it
+/// leaves, `sum |S_t − T M_t|^2`. A static stereo stage — any filter on the
+/// sum — puts all of its side in the first; a side that beats against the sum
+/// puts it in the second. Energies are summed over the frames, so pooling them
+/// over partials is an energy-weighted average.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PartialDrift {
+    pub hz: f64,
+    /// `sum |M_t|^2`.
+    pub mid: f64,
+    /// `|T|^2 sum |M_t|^2`.
+    pub fixed_side: f64,
+    /// `sum |S_t − T M_t|^2`.
+    pub drift_side: f64,
+}
+
+/// [`PartialDrift`] for every partial [`partial_side_ratios`] finds in a note.
+pub fn partial_drift(left: &[f32], right: &[f32], sample_rate: f64) -> Vec<PartialDrift> {
+    partial_drift_at(left, right, sample_rate, &partial_side_ratios(left, right, sample_rate))
+}
+
+/// [`partial_drift`] at partials already found by [`partial_side_ratios`].
+pub fn partial_drift_at(
+    left: &[f32],
+    right: &[f32],
+    sample_rate: f64,
+    peaks: &[PartialSide],
+) -> Vec<PartialDrift> {
+    let start = (PARTIAL_DRIFT_START_S * sample_rate).round() as usize;
+    let end = ((PARTIAL_DRIFT_END_S * sample_rate).round() as usize)
+        .min(left.len())
+        .min(right.len());
+    let frame = (PARTIAL_DRIFT_FRAME_S * sample_rate).round() as usize;
+    let hop = (PARTIAL_DRIFT_HOP_S * sample_rate).round() as usize;
+    if end < start + frame || hop == 0 {
+        return Vec::new();
+    }
+    let window: Vec<f64> = (0..frame)
+        .map(|i| 0.5 - 0.5 * (std::f64::consts::TAU * (i as f64 + 0.5) / frame as f64).cos())
+        .collect();
+    let mut out = Vec::with_capacity(peaks.len());
+    for p in peaks {
+        let w = std::f64::consts::TAU * p.hz / sample_rate;
+        let mut frames: Vec<(f64, f64, f64, f64)> = Vec::new();
+        let mut at = start;
+        while at + frame <= end {
+            let (mut mr, mut mi, mut sr, mut si) = (0.0, 0.0, 0.0, 0.0);
+            for (i, &g) in window.iter().enumerate() {
+                let n = at + i;
+                let (sn, cs) = (w * n as f64).sin_cos();
+                let (l, r) = (f64::from(left[n]), f64::from(right[n]));
+                let (m, s) = (0.5 * (l + r) * g, 0.5 * (l - r) * g);
+                mr += m * cs;
+                mi -= m * sn;
+                sr += s * cs;
+                si -= s * sn;
+            }
+            frames.push((mr, mi, sr, si));
+            at += hop;
+        }
+        // Frames are kept on the partial's whole power, mid and side: at a beat
+        // null the strings can cancel in the mid while the side is at its
+        // largest, and a floor on the mid alone would drop exactly the frames
+        // that disagree most.
+        let power = |f: &(f64, f64, f64, f64)| f.0 * f.0 + f.1 * f.1 + f.2 * f.2 + f.3 * f.3;
+        let loudest = frames.iter().map(power).fold(0.0f64, f64::max);
+        if loudest <= 0.0 {
+            continue;
+        }
+        let floor = loudest * 10f64.powf(-PARTIAL_DRIFT_FLOOR_DB / 10.0);
+        let kept: Vec<_> = frames.into_iter().filter(|f| power(f) >= floor).collect();
+        let (mut mm, mut cr, mut ci, mut ss) = (0.0, 0.0, 0.0, 0.0);
+        for &(mr, mi, sr, si) in &kept {
+            mm += mr * mr + mi * mi;
+            // S M*
+            cr += sr * mr + si * mi;
+            ci += si * mr - sr * mi;
+            ss += sr * sr + si * si;
+        }
+        if mm <= 0.0 {
+            continue;
+        }
+        let (tr, ti) = (cr / mm, ci / mm);
+        let fixed = (tr * tr + ti * ti) * mm;
+        out.push(PartialDrift {
+            hz: p.hz,
+            mid: mm,
+            fixed_side: fixed,
+            // `sum |S − T M|^2 = sum |S|^2 − |T|^2 sum |M|^2` for the
+            // least-squares `T`; held at zero against rounding.
+            drift_side: (ss - fixed).max(0.0),
+        });
+    }
+    // One reading per resolvable component: two peaks closer than the frame's
+    // main lobe (`2 / PARTIAL_DRIFT_FRAME_S`, 20 Hz) are tracked through the
+    // same frames — a unison split into two lines by the long transform reads
+    // the same beat twice — so, loudest first, a peak is pooled only if no
+    // peak already pooled is that close to it.
+    let lobe = 2.0 / PARTIAL_DRIFT_FRAME_S;
+    out.sort_by(|a, b| b.mid.total_cmp(&a.mid).then(a.hz.total_cmp(&b.hz)));
+    let mut kept: Vec<PartialDrift> = Vec::with_capacity(out.len());
+    for p in out {
+        if kept.iter().all(|q| (q.hz - p.hz).abs() >= lobe) {
+            kept.push(p);
+        }
+    }
+    kept.sort_by(|a, b| a.hz.total_cmp(&b.hz));
+    kept
+}
+
+/// [`partial_drift`] of an [`Audio`]'s first two channels.
+pub fn partial_drift_of(audio: &Audio) -> Result<Vec<PartialDrift>> {
+    if audio.channel_count() < 2 {
+        return Err(Error::Config("a partial drift reading needs two channels".into()));
+    }
+    Ok(partial_drift(
+        &audio.channels[0],
+        &audio.channels[1],
+        f64::from(audio.sample_rate),
+    ))
+}
+
+/// One [`STEREO_BANDS`] band of [`partial_drift`] readings, energy-pooled over
+/// partials and notes.
+#[derive(Clone, Copy, Debug)]
+pub struct PartialDriftBand {
+    pub name: &'static str,
+    pub count: usize,
+    /// Fixed side over mid, dB.
+    pub fixed_db: f64,
+    /// Drifting side over mid, dB.
+    pub drift_db: f64,
+}
+
+/// Per [`STEREO_BANDS`] pooling of [`partial_drift`] readings.
+pub fn partial_drift_summary(notes: &[Vec<PartialDrift>]) -> Vec<PartialDriftBand> {
+    STEREO_BANDS
+        .iter()
+        .map(|&(name, lo, hi)| {
+            let (mut n, mut m, mut f, mut d) = (0usize, 0.0, 0.0, 0.0);
+            for p in notes.iter().flatten().filter(|p| p.hz >= lo && p.hz < hi) {
+                n += 1;
+                m += p.mid;
+                f += p.fixed_side;
+                d += p.drift_side;
+            }
+            // A band with mid energy and no side reads minus infinity, not
+            // "unreadable": only an empty band is NaN.
+            let db = |x: f64| if m > 0.0 { 10.0 * (x / m).log10() } else { f64::NAN };
+            PartialDriftBand {
+                name,
+                count: n,
+                fixed_db: db(f),
+                drift_db: db(d),
+            }
+        })
+        .collect()
+}
+
+/// A [`partial_drift_summary`] side by side, as a markdown table.
+pub fn partial_drift_report(rows: &[(&str, &[PartialDriftBand])]) -> String {
+    let mut out = String::from("| band | source | n | fixed side/mid dB | drifting side/mid dB |\n|---|---|---:|---:|---:|\n");
+    if let Some((_, first)) = rows.first() {
+        for i in 0..first.len() {
+            for (label, bands) in rows {
+                let b = &bands[i];
+                out.push_str(&format!(
+                    "| {} | {} | {} | {:+.1} | {:+.1} |\n",
+                    b.name, label, b.count, b.fixed_db, b.drift_db
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// A [`partial_side_summary`] as a markdown table.
+pub fn partial_side_report(rows: &[(&str, &[PartialSideBand])]) -> String {
+    let mut out = String::new();
+    out.push_str("| band | source | n | med S/M | med \\|ILD\\| dB | p90 \\|ILD\\| dB | med cos dphi |\n");
+    out.push_str("|---|---|---:|---:|---:|---:|---:|\n");
+    if let Some((_, first)) = rows.first() {
+        for i in 0..first.len() {
+            for (label, bands) in rows {
+                let b = &bands[i];
+                out.push_str(&format!(
+                    "| {} | {} | {} | {:.3} | {:.2} | {:.2} | {:+.3} |\n",
+                    b.name,
+                    label,
+                    b.count,
+                    b.median_side_over_mid,
+                    b.median_abs_ild_db,
+                    b.p90_abs_ild_db,
+                    b.median_cos_dphi
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// One thing — a phrase, or a key — measured three ways.
@@ -4227,6 +4641,142 @@ mod tests {
 
     const SR: f64 = 48_000.0;
 
+    /// `L = M(1 + T)`, `R = M(1 - T)` from a few sinusoids with a known complex
+    /// `T` each, three seconds long.
+    fn tone_pair(tones: &[(f64, f64, f64, f64)]) -> (Vec<f32>, Vec<f32>) {
+        // (hz, amplitude, |T|, arg T)
+        let n = (3.0 * SR) as usize;
+        let mut l = vec![0.0f32; n];
+        let mut r = vec![0.0f32; n];
+        for &(hz, amp, t_abs, t_arg) in tones {
+            let t = rustfft::num_complex::Complex::from_polar(t_abs, t_arg);
+            let (gl, gr) = (1.0 + t, 1.0 - t);
+            for i in 0..n {
+                let w = 2.0 * PI * hz * i as f64 / SR;
+                l[i] += (amp * (gl.norm() * (w + gl.arg()).cos())) as f32;
+                r[i] += (amp * (gr.norm() * (w + gr.arg()).cos())) as f32;
+            }
+        }
+        (l, r)
+    }
+
+    /// The tones sit on multiples of 750 Hz, where the 91 200-sample window's
+    /// zeros and the 2^18 grid coincide, so a tone's rectangular-window leakage
+    /// is exactly zero at every other tone's peak bin.
+    #[test]
+    fn partial_drift_splits_a_fixed_side_from_one_that_beats() {
+        // A fixed T on one tone: all of its side is fixed.
+        let (l, r) = tone_pair(&[(750.0, 1.0, 0.5, 0.7)]);
+        let got = partial_drift(&l, &r, SR);
+        assert_eq!(got.len(), 1, "{got:?}");
+        let g = got[0];
+        assert!((g.fixed_side / g.mid - 0.25).abs() < 0.01, "{g:?}");
+        assert!(g.drift_side / g.mid < 1e-4, "{g:?}");
+        // Two strings 0.8 Hz apart, read through departures +d and −d: the sum
+        // beats and the side is their disagreement, so it drifts.
+        let n = (3.0 * SR) as usize;
+        let (mut l, mut r) = (vec![0.0f32; n], vec![0.0f32; n]);
+        let d = 0.4;
+        for i in 0..n {
+            let t = i as f64 / SR;
+            let a = (2.0 * PI * 750.0 * t).cos();
+            let b = (2.0 * PI * 750.8 * t + 0.3).cos();
+            let (m, s) = (a + b, d * (a - b));
+            l[i] = (m + s) as f32;
+            r[i] = (m - s) as f32;
+        }
+        let got = partial_drift(&l, &r, SR);
+        assert_eq!(got.len(), 1, "{got:?}");
+        let g = got[0];
+        assert!(g.drift_side > 4.0 * g.fixed_side, "{g:?}");
+    }
+
+    #[test]
+    fn partial_drift_reads_two_lines_inside_one_frame_once() {
+        // Two lines 4 Hz apart — further apart than the long transform's peak
+        // picker merges, closer than one 100 ms frame resolves — are one
+        // component to the tracker, and pool once.
+        let (l, r) = tone_pair(&[(750.0, 1.0, 0.4, 0.0), (754.0, 1.0, 0.4, std::f64::consts::PI)]);
+        assert_eq!(partial_side_ratios(&l, &r, SR).len(), 2);
+        let got = partial_drift(&l, &r, SR);
+        assert_eq!(got.len(), 1, "{got:?}");
+    }
+
+    #[test]
+    fn a_short_note_is_still_one_partial_per_tone() {
+        let n = (0.3 * SR) as usize;
+        let l: Vec<f32> = (0..n)
+            .map(|i| (2.0 * PI * 750.0 * i as f64 / SR).cos() as f32)
+            .collect();
+        let r: Vec<f32> = l.iter().map(|x| 0.5 * x).collect();
+        let got = partial_side_ratios(&l, &r, SR);
+        assert_eq!(got.len(), 1, "{got:?}");
+    }
+
+    #[test]
+    fn a_suppressed_peak_does_not_suppress_its_other_neighbour() {
+        // 750, 765 and 780 Hz, falling: 765 is inside the louder 750's frame
+        // lobe and goes; 780 is not, and is kept even though it is inside
+        // 765's.
+        let (l, r) = tone_pair(&[(750.0, 1.0, 0.3, 0.0), (765.0, 0.7, 0.3, 1.0), (780.0, 0.5, 0.3, 2.0)]);
+        let got: Vec<f64> = partial_drift(&l, &r, SR).iter().map(|p| p.hz.round()).collect();
+        assert_eq!(got, vec![750.0, 780.0]);
+    }
+
+    #[test]
+    fn partial_side_ratios_read_back_a_known_complex_transfer() {
+        let tones = [
+            (750.0, 1.0, 0.30, 0.4),
+            (1500.0, 0.7, 0.85, -1.9),
+            (3000.0, 0.5, 1.20, 2.6),
+            (4500.0, 0.4, 0.55, 0.0),
+        ];
+        let (l, r) = tone_pair(&tones);
+        let got = partial_side_ratios(&l, &r, SR);
+        // One reading per tone: the window's own skirt is not more partials.
+        assert_eq!(got.len(), tones.len(), "{got:?}");
+        for &(hz, _, t_abs, t_arg) in &tones {
+            let g = got
+                .iter()
+                .min_by(|a, b| (a.hz - hz).abs().total_cmp(&(b.hz - hz).abs()))
+                .expect("peaks");
+            assert!((g.hz - hz).abs() < 0.1, "{} vs {hz}", g.hz);
+            let t = rustfft::num_complex::Complex::from_polar(t_abs, t_arg);
+            let ild = 20.0 * ((1.0 + t).norm() / (1.0 - t).norm()).log10();
+            let cos = (1.0 - t_abs * t_abs) / ((1.0 + t).norm() * (1.0 - t).norm());
+            assert!(
+                (g.side_over_mid - t_abs).abs() < 1e-3,
+                "|T| {} vs {t_abs}",
+                g.side_over_mid
+            );
+            assert!((g.ild_db - ild).abs() < 1e-3, "ILD {} vs {ild}", g.ild_db);
+            assert!(
+                (g.cos_dphi - cos).abs() < 1e-3,
+                "cos {} vs {cos}",
+                g.cos_dphi
+            );
+        }
+        let summary = partial_side_summary(&[got]);
+        let band = summary.iter().find(|b| b.name == "500-2k").unwrap();
+        assert!(band.count >= 2);
+    }
+
+    #[test]
+    fn partial_side_ratios_of_identical_channels_are_mono() {
+        let (l, _) = tone_pair(&[
+            (440.0, 1.0, 0.0, 0.0),
+            (1330.0, 0.5, 0.0, 0.0),
+            (3100.0, 0.3, 0.0, 0.0),
+        ]);
+        let got = partial_side_ratios(&l, &l.clone(), SR);
+        assert!(got.len() >= 3);
+        for g in &got {
+            assert!(g.side_over_mid.abs() < 1e-9, "{g:?}");
+            assert!(g.ild_db.abs() < 1e-9, "{g:?}");
+            assert!((g.cos_dphi - 1.0).abs() < 1e-9, "{g:?}");
+        }
+    }
+
     fn sine(freq: f64, amplitude: f64, sample_rate: f64, n: usize) -> Vec<f32> {
         (0..n)
             .map(|i| {
@@ -5087,9 +5637,7 @@ mod tests {
         let at = |hz: f64| -> StereoProfilePoint {
             *profile
                 .iter()
-                .min_by(|p, q| {
-                    (p.hz / hz).ln().abs().total_cmp(&(q.hz / hz).ln().abs())
-                })
+                .min_by(|p, q| (p.hz / hz).ln().abs().total_cmp(&(q.hz / hz).ln().abs()))
                 .expect("a point")
         };
         let (below, inside, above) = (at(63.0), at(320.0), at(4_000.0));

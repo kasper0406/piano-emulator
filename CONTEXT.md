@@ -509,6 +509,19 @@ mechanism is an **incoherent early board field in 125-500 Hz present from the
 first sample**, and it does not exist. D485-488 is the decision to spend that
 budget rather than the mechanism that would have made it free.
 
+**The strings' own side exists since D547-549, and it is not that mechanism.**
+`[voicing.mics.unison_field]` reads each string of a unison through its own
+small, zero-mean departure from the pair's common transfer, so a partial's side
+is the strings' disagreement and drifts as they beat; it is fitted on the part
+of the recording's per-partial side that drifts (`piano-tuner mics --stage
+unison`) and leaves the mono fold-down the parent's to rounding below the master limiter. It brings the
+drifting side within 3 dB of the recording's at 250 Hz-6 kHz (from 10-13 dB
+short; 125-250 is 3.3 dB short, a known gap) and moves the sustain's
+interchannel correlation toward the recording's, but not the attack's: over the
+first 100 ms the recording's decorrelation is between-partial energy, and most
+of its side is a fixed per-partial image the neutral policy keeps out. So the
+whole-note `r0` at 125-500 Hz is where it was.
+
 **The rest of the stereo line is closed** (D417-425). **Read what follows as
 history: the band it describes is deleted and the width it quotes is illegal
 since D485-488** — what survives is the account of what a nodal-line lobe does,

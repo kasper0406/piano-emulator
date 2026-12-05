@@ -56,6 +56,7 @@ fn mic_preset() -> Preset {
             // lift is a fixture that is not a preset.
             lift: 0.99,
         }),
+        unison_field: None,
     });
     preset.validate().expect("a legal fixture");
     preset
