@@ -7,7 +7,7 @@
 //!     --preset presets/salamander-c5.toml --out presets/salamander-c5.toml
 //! ```
 //!
-//! Four fits, in the order they must run in, because each later one is measured
+//! Six fits, in the order they must run in, because each later one is measured
 //! against a render that already contains the earlier ones:
 //!
 //! 1. **`notes.false_beat`** — per key and per partial, the companion the
@@ -45,6 +45,10 @@
 //!    closed on the render too, by `close_splits_on_the_render`, against the
 //!    recordings' own beat depth by register and partial — the half item 284
 //!    left open and both boards found (`DECISIONS.md` 289, 298, 300).
+//! 6. **The unsampled keys' colour** — the drawn rows' octave balance over the
+//!    first 100 ms, closed on the render against the recorded keys either side
+//!    (`super::colour`, `DECISIONS.md` 544). After the texture, because the
+//!    texture stage redraws the rows it corrects.
 //!
 //! Without `--out` it measures and prints and writes nothing.
 //! `--draw-over-measured` is item 290's control and not a way to build an
@@ -607,6 +611,11 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             &shaping,
             &config,
         );
+    }
+
+    // ---- 6. the unsampled keys' colour, closed on the render ----------------
+    if wants("colour") {
+        super::colour::close_colour(&mut preset, &library, &only);
     }
 
     if let Some(path) = out {

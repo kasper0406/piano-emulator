@@ -401,6 +401,20 @@ through the same rails, the same power pin and the same close-on-the-render the 
 `notes.synthesized_texture` so a library that later samples one of those keys can replace them
 without guessing. `DECISIONS.md` 284-291.
 
+Its sixth stage, `--stage colour`, closes what the draw leaves standing on purpose: a drawn row
+carries no tilt, so above C5, where every drawn row is shorter than eight cells, the unsampled keys
+kept the engine's own excitation colour — **12.5 dB too much 4-8 kHz** through the reference piece,
+85 % of it from those keys. For every unsampled key from C5 up the stage renders the note at
+velocity 90, groups its partials by their own frequency into the octaves 1-2, 2-4, 4-8 and 8-16 kHz,
+and closes each group's share of the first 100 ms on the **same partial numbers** of the two recorded
+keys either side, interpolated in key, with a correction that is smooth in log frequency so it adds
+no step between neighbouring partials; the key's level is put back where the level stage left it,
+read the way that stage reads it. Recorded keys are not touched. Through the piece the 4-8 kHz share
+goes from +12.5 to −0.8 dB of the sampled library's; 2-4 kHz goes from −1.0 to −2.7 and 8-16 kHz
+from +14.3 to +11.8, the top octave's decay, which no stage fits yet. A key the draw left with no row and
+this stage writes one for is added to `notes.synthesized_texture`, because the texture stage clears
+that list before it draws. `DECISIONS.md` 543-546.
+
 `survey` is stage 1: everything an isolated recorded note can identify.
 `sympathetic` is the other half of stage 2, which is render-and-measure — it fits the duplex
 segments from the library's release-resonance recordings, the sympathetic
@@ -595,11 +609,17 @@ hand-set value, had tilted the compass against the bass and hardened the
 strike, and no board was reading either. `piano-tuner register`
 is the board that reads them — level by register at five velocities, the
 strike's share above 4 kHz and the band under a sounding note's fundamental — and
-`tuner/tests/register.rs` gates salamander-c5 on it. The hand-voiced presets
+`tuner/tests/register.rs` gates salamander-c5 on it. Every column of that board reads only the
+keys the library recorded, so it could not see the unsampled treble's colour; `register --upper`
+adds the board that does: the shares of 2-4, 4-8 and 8-16 kHz over 0-30, 30-100 and 100-500 ms at
+**every** key from C3 up, the unsampled ones against the reference player's transposition of their
+neighbour, gated on the same take-to-take floors in the treble's 2-4 and 4-8 kHz and the tenor's 4-8 kHz
+over the first 100 ms, with the top octave's 8-16 kHz and the tenor's 2-4 kHz as measured known
+gaps (`DECISIONS.md` 545). The hand-voiced presets
 keep PR 7's values; there is nothing to measure them against.
 
 - `presets/default.toml` — the hand-tuned v1 instrument, written out in full.
-- `presets/salamander-c5.toml` — the same instrument with everything stage 1 could measure off a real Yamaha C5 written into it. Its `notes.partial_gains` and `notes.false_beat` tables now cover the whole compass: 28 keys measured against their own recordings and 50 **drawn** from those keys' distributions, named in `notes.synthesized_texture` (`DECISIONS.md` 284-291, 300). Both halves of a drawn key are closed on the **render** — the row against the recordings' own roughness of that register, the splits against their own beat depth — which is what a fitted key's row and a fitted key's splits are each closed against too.
+- `presets/salamander-c5.toml` — the same instrument with everything stage 1 could measure off a real Yamaha C5 written into it. Its `notes.partial_gains` and `notes.false_beat` tables now cover the whole compass: 28 keys measured against their own recordings and 56 **not measured on the key itself**, named in `notes.synthesized_texture`: drawn from the measured keys' distributions (`DECISIONS.md` 284-291, 300) and, from C5 up, their octave balance closed on the recorded keys either side (`DECISIONS.md` 543-544). Both halves of a drawn key are closed on the **render** — the row against the recordings' own roughness of that register and its neighbours' colour, the splits against their own beat depth — which is what a fitted key's row and a fitted key's splits are each closed against too.
 
 ## Licence
 

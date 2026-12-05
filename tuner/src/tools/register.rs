@@ -20,6 +20,12 @@
 //! own midpoints, `--velocities 32,95`: at 30/45/60 the reference is one and
 //! the same recording three times, and only the engine moves.
 //!
+//! `--upper` adds the upper-band board (`DECISIONS.md` 545): the shares of
+//! 2-4, 4-8 and 8-16 kHz over 0-30, 30-100 and 100-500 ms at **every** key
+//! from C3 up, the unsampled ones against the reference player's transposition
+//! of their neighbour — the board that would have seen the drawn treble's
+//! colour, which no board reading only the recorded keys can.
+//!
 //! `--no-cache` renders both sides fresh: the reference cache is keyed on the
 //! instrument definition's bytes and not on the samples it names, so a library
 //! whose recordings changed under the same file names needs it.
@@ -27,13 +33,16 @@
 use std::path::PathBuf;
 
 use piano_emulator::preset::Preset;
-use piano_tuner::register::{measure, measure_uncached, VELOCITIES};
+use piano_tuner::register::{
+    measure, measure_uncached, measure_upper, measure_upper_uncached, UPPER_LOWEST_KEY, VELOCITIES,
+};
 use piano_tuner::renders::EngineRenders;
 
 pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut positional = Vec::new();
     let mut velocities: Vec<u8> = VELOCITIES.to_vec();
     let mut no_cache = false;
+    let mut upper = false;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -56,6 +65,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             "--no-cache" => no_cache = true,
+            "--upper" => upper = true,
             _ => positional.push(a),
         }
     }
@@ -97,5 +107,19 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         )?
     };
     print!("{}", board.report());
+    if upper {
+        println!("\nupper-band board: every key from {UPPER_LOWEST_KEY} up, recorded or not");
+        let board = if no_cache {
+            measure_upper_uncached(&preset, &sfz, &velocities)?
+        } else {
+            measure_upper(
+                &preset,
+                &sfz,
+                &velocities,
+                &EngineRenders::at_data_root(&data),
+            )?
+        };
+        print!("{}", board.report());
+    }
     Ok(())
 }

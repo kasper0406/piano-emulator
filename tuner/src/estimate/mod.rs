@@ -35,6 +35,7 @@
 pub mod attack;
 pub mod brilliance;
 pub mod chain;
+pub mod colour;
 pub mod compass;
 pub mod damper;
 pub mod decay;
