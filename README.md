@@ -752,10 +752,16 @@ a gain on the finished signal **ahead of the limiter**, so a chord it pushes
 past full scale is caught by the limiter rather than clipped by the host, and
 nothing upstream (the mechanism noise, the culling floors, the calibration)
 moves. 0 dB, the default, is bit-identical to an engine without it. +12 dB is
-the measured recommendation for transcribed material: on both voicings it
-measured, the limiter touches nothing played at velocity 100 or below, and
-only dense fortissimo chords reach it (`DECISIONS.md` 533 has the table; the CLI's
-`--level` and the C harness's `--level` render the same thing).
+the measured recommendation for transcribed material: on the two voicings and
+the fixtures measured, moderate material keeps at least 2.2 dB of headroom,
+the bass-and-middle velocity-100 chord and passage are untouched, the same
+chord an octave up is shaped by under 1 dB in one or two 10 ms windows, and
+fortissimo chords are limited by 1.4-5.3 dB (`DECISIONS.md` 534 has the table;
++9 dB is the conservative choice; the CLI's `--level` and the C harness's
+`--level` render the same thing). The limiter bounds the engine's 48 kHz
+samples; at another host rate the resampler can overshoot full scale by a
+few thousandths of a dB at +12 on the loudest passage, more at the top of the
+range.
 
 ## The plugin and the app
 
@@ -835,7 +841,7 @@ does. What each run checks:
 | rates | 44.1 and 96 kHz through the boundary resampler |
 | lifecycle | allocate / deallocate cycles with a sample-rate change between them |
 | state | `fullState` round-trip — the whole preset TOML, a schema version, and a refusal to read a state from a newer version |
-| level | the output trim at -6, +6 and +12 dB is exactly that gain on the parity render, sample for sample |
+| level | the output trim at -6, +6 and +12 dB is exactly that gain on the parity render, sample for sample, and a ten-note ff chord at +12 reaches the limiter, stays inside full scale and matches `pe_render` at the same level |
 | robustness | a parameter event under an address no parameter has, which is what a host reaching us through the AUv2 bridge actually sends |
 
 `auval -v aumu Pemu KsNi` passes with no warnings, out of process, at every

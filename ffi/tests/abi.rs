@@ -722,17 +722,34 @@ fn the_output_level_survives_a_preset_load_and_a_reset() {
             out
         };
 
+        let save = |e: *mut pe_engine| {
+            let mut buf = vec![0u8; pe_save_state(e, std::ptr::null_mut(), 0)];
+            assert_eq!(pe_save_state(e, buf.as_mut_ptr(), buf.len()), buf.len());
+            buf
+        };
+
         let e = pe_create(48_000.0, 256);
         pe_set_output_level(e, -6.0);
         pe_event(e, note_on(60, 90));
         render(e, 4096);
-        let before = pe_save_state(e, std::ptr::null_mut(), 0);
         assert_eq!(
             pe_load_preset_toml(e, good.as_ptr() as *const i8, good.len()),
             pe_status::PE_OK
         );
         assert_eq!(pe_output_level(e), -6.0);
-        assert_eq!(pe_save_state(e, std::ptr::null_mut(), 0), before, "the level is in the state");
+        // The state is the preset's alone: moving only the level, or never
+        // having set one, writes the same bytes.
+        let at_minus_6 = save(e);
+        pe_set_output_level(e, 3.0);
+        assert_eq!(save(e), at_minus_6, "the level is in the state");
+        pe_set_output_level(e, -6.0);
+        let unity = pe_create(48_000.0, 256);
+        assert_eq!(
+            pe_load_preset_toml(unity, good.as_ptr() as *const i8, good.len()),
+            pe_status::PE_OK
+        );
+        assert_eq!(save(unity), at_minus_6, "the level is in the state");
+        pe_destroy(unity);
         pe_event(e, note_on(60, 90));
         let (l, _) = render(e, 4096);
         let scaled: Vec<f32> = reference.0.iter().map(|&v| g * v).collect();
@@ -750,11 +767,52 @@ fn the_output_level_survives_a_preset_load_and_a_reset() {
     }
 }
 
+/// An all-off is an all-off whichever way it arrives: with a level change
+/// pending, `pe_event` and `pe_post_event` both leave the next note at the new
+/// level from its first sample, as after `pe_reset`, rather than one of them
+/// ramping into it.
+#[test]
+fn a_pending_level_lands_the_same_through_either_all_off() {
+    let all_off = pe_event_t {
+        kind: pe_event_kind::PE_EVENT_ALL_OFF as u32,
+        key: 0,
+        vel: 0,
+        value: 0.0,
+    };
+    unsafe {
+        let play = |level: f32, queued: bool| {
+            let e = pe_create(48_000.0, 512);
+            pe_event(e, note_on(48, 100));
+            render(e, 4096);
+            pe_set_output_level(e, level);
+            if queued {
+                assert!(pe_post_event(e, all_off));
+                assert!(pe_post_event(e, note_on(60, 90)));
+            } else {
+                pe_event(e, all_off);
+                pe_event(e, note_on(60, 90));
+            }
+            let out = render(e, 4096);
+            pe_destroy(e);
+            out
+        };
+        let g = 10.0f32.powf(12.0 / 20.0);
+        let scaled = |v: &[f32]| bits(&v.iter().map(|&x| g * x).collect::<Vec<_>>());
+        let (unity_l, unity_r) = play(0.0, false);
+        assert!(unity_l.iter().any(|&v| v != 0.0));
+        for queued in [false, true] {
+            let (l, r) = play(12.0, queued);
+            assert_eq!(bits(&l), scaled(&unity_l), "queued: {queued}");
+            assert_eq!(bits(&r), scaled(&unity_r), "queued: {queued}");
+        }
+    }
+}
+
 /// The level may be set from another thread while the audio thread renders.
 /// The render never sees a torn value — whatever it reads is one of the values
 /// set — and at the engine's own rate the limiter bounds every sample whatever
 /// the level was. (Through the boundary resampler a signal the limiter holds at
-/// full scale can overshoot it between samples; `DECISIONS.md` 533 measures
+/// full scale can overshoot it between samples; `DECISIONS.md` 534 measures
 /// by how much, and this test only asks that it stays finite there.)
 #[test]
 fn the_output_level_can_move_while_another_thread_renders() {

@@ -489,15 +489,19 @@ do {
     let referencePeak = max(
         reference.left.map(abs).max() ?? 0, reference.right.map(abs).max() ?? 0)
     for trim: Float in [-6, 6, 12] {
+        let gain = powf(10, trim / 20)
+        // "Exactly that gain" is the right expectation only where the limiter
+        // leaves the phrase alone; a phrase loud enough to reach it is covered
+        // by the chord below instead.
+        guard referencePeak * gain < 0.89 else {
+            print(String(format: "  skip  trim %+.0f dB: the phrase reaches the limiter", trim))
+            continue
+        }
         let unit = try makeAudioUnit()
         unit.parameterTree?.parameter(withAddress: PianoParameter.outputTrim)?.value = trim
         let rendered = try render(
             audioUnit: unit, performance: performance, sampleRate: 48000, blockSize: 128,
             presetText: toml)
-        let gain = powf(10, trim / 20)
-        guard referencePeak * gain < 0.89 else {
-            fail("the phrase reaches the limiter at \(trim) dB; this check needs a quieter one")
-        }
         var largest: Float = 0
         for index in 0..<min(rendered.left.count, reference.left.count) {
             largest = max(
@@ -510,6 +514,85 @@ do {
                 format: "trim %+.0f dB is that gain on every sample (largest error %.1e)",
                 trim, largest))
     }
+
+    // The case that tells the two placements apart: item 42's ten-note chord at
+    // velocity 127 with the trim at its +12 dB top drives the limiter. Ahead of
+    // the limiter the output stays within full scale and is what `pe_render`
+    // writes at the same level; a trim after it would carry the chord past
+    // full scale by the whole gain.
+    var chord = Performance(events: [], lastEventSeconds: 0)
+    for (order, key) in [36, 43, 48, 52, 55, 60, 64, 67, 72, 76].enumerated() {
+        chord.events.append(
+            TimedEvent(
+                tick: 0, order: UInt32(order),
+                event: MIDITranslation.event(
+                    MIDITranslation.Kind.noteOn, key: UInt32(key), vel: 127)))
+    }
+    func direct(level: Float) -> (left: [Float], right: [Float]) {
+        guard let engine = pe_create(Double(PE_ENGINE_SAMPLE_RATE), 128) else {
+            fail("pe_create refused the engine rate")
+        }
+        defer { pe_destroy(engine) }
+        if !toml.isEmpty {
+            var bytes = Array(toml.utf8)
+            let status = bytes.withUnsafeMutableBufferPointer { buffer -> Int32 in
+                buffer.baseAddress!.withMemoryRebound(to: CChar.self, capacity: buffer.count) {
+                    pe_load_preset_toml(engine, $0, buffer.count)
+                }
+            }
+            guard status == PE_OK.rawValue else { fail("the preset was refused") }
+        }
+        guard pe_set_output_level(engine, level) == PE_OK.rawValue else {
+            fail("pe_set_output_level refused \(level) dB")
+        }
+        for timed in chord.events { pe_event(engine, timed.event) }
+        let frames = chord.engineFrames
+        var left = [Float](repeating: 0, count: frames)
+        var right = [Float](repeating: 0, count: frames)
+        left.withUnsafeMutableBufferPointer { l in
+            right.withUnsafeMutableBufferPointer { r in
+                var position = 0
+                while position < frames {
+                    let n = min(128, frames - position)
+                    pe_render(engine, l.baseAddress! + position, r.baseAddress! + position, UInt32(n))
+                    position += n
+                }
+            }
+        }
+        return (left, right)
+    }
+    let trim: Float = 12
+    let unit = try makeAudioUnit()
+    unit.parameterTree?.parameter(withAddress: PianoParameter.outputTrim)?.value = trim
+    let rendered = try render(
+        audioUnit: unit, performance: chord, sampleRate: 48000, blockSize: 128, presetText: toml)
+    let expected = direct(level: trim)
+    let unity = direct(level: 0)
+    func peak(_ v: (left: [Float], right: [Float])) -> Float {
+        max(v.left.map(abs).max() ?? 0, v.right.map(abs).max() ?? 0)
+    }
+    var largest: Float = 0
+    for index in 0..<min(rendered.left.count, expected.left.count) {
+        largest = max(
+            largest, abs(rendered.left[index] - expected.left[index]),
+            abs(rendered.right[index] - expected.right[index]))
+    }
+    let threshold: Float = 0.891_251
+    check(
+        peak(unity) * powf(10, trim / 20) > 1,
+        String(
+            format: "the ff chord would pass full scale with the trim after the limiter (%.2f)",
+            peak(unity) * powf(10, trim / 20)))
+    check(
+        peak(rendered) > threshold && peak(rendered) <= 1,
+        String(
+            format: "at %+.0f dB the ff chord reaches the limiter and stays in full scale (peak %.4f)",
+            trim, peak(rendered)))
+    check(
+        largest <= 1e-6,
+        String(
+            format: "at %+.0f dB the ff chord is what pe_render writes (largest error %.1e)",
+            trim, largest))
 }
 
 print("\nlifecycle — allocate, deallocate, change rate, reset")

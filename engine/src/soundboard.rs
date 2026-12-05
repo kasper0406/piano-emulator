@@ -303,7 +303,9 @@ pub const LIMIT_THRESHOLD: f32 = 0.891_251;
 /// instrument (`DECISIONS.md` 533). A level outside it is clamped into it.
 ///
 /// The top is where the safety limiter has long since become the sound: at
-/// +24 dB the calibration chord of item 42 drives it 25 dB past the threshold.
+/// +24 dB the ten-note calibration chord, which peaks at -10.1 dBFS at unity on
+/// today's default preset (`DECISIONS.md` 534), drives it 15 dB past the
+/// threshold.
 /// The bottom is a fader's, not a mute's — a host that wants silence stops
 /// rendering.
 pub const OUTPUT_LEVEL_DB: (f32, f32) = (-60.0, 24.0);
@@ -1198,6 +1200,12 @@ impl OutputLevel {
         // 0 dB is exactly unity, not whatever `powf` rounds 10^0 to.
         let target = if db == 0.0 { 1.0 } else { db_to_amp(db) };
         self.db = db;
+        // Asking again for where a ramp is already heading leaves it running:
+        // a host that restates its level every block must not keep pushing
+        // the arrival 20 ms into the future.
+        if ramp && target == self.target {
+            return;
+        }
         self.target = target;
         if !ramp || target == self.gain {
             self.settle();

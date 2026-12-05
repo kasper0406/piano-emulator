@@ -16,9 +16,10 @@
 //! scaling is exact and continuous, through the velocity's fine lane). **Loud
 //! material** is played as written: the demo's own fortissimo crescendo, the
 //! `arpeggio_dynamics` phrase, thirty seconds of the acceptance suite's dense
-//! random playing, the calibration chord itself, and a pedalled fortissimo
-//! chord passage written here — and the same chord and passage with their
-//! loudest velocity at 100, the top of a transcription's usual range.
+//! random playing, the calibration chord itself and the same chord an octave
+//! up, and a pedalled fortissimo chord passage written here — and the chords
+//! and passage with their loudest velocity at 100, the top of a
+//! transcription's usual range.
 //!
 //! **How hard the limiter works is read exactly, not estimated.** Everything
 //! between the voices and `soft_clip` is linear and the level is a scalar on
@@ -226,7 +227,8 @@ fn materials(root: &Path) -> Vec<Material> {
     let (phrase, seconds) = RenderSource::Midi(root.join("ffi/harness/phrase.mid"))
         .resolve()
         .expect("ffi/harness/phrase.mid");
-    out.push(material("phrase.mid", true, phrase, seconds + 2.0));
+    // `resolve` already counts the CLI's release tail in `seconds`.
+    out.push(material("phrase.mid", true, phrase, seconds));
     for p in realism::phrase_set() {
         out.push(material(
             p.name,
@@ -251,13 +253,26 @@ fn materials(root: &Path) -> Vec<Material> {
     out.push(material("dense random, 30 s", false, dense_playing(), 31.0));
     // The loud end of a transcription (velocities "mostly 30-100") and the
     // loud end of a pianist, on the same two gestures.
-    for (vel, name) in [
-        (100u16, "ten-note chord, vel 100"),
-        (127, "ten-note ff chord"),
+    // The same chord an octave up as well: the treble's brighter, less damped
+    // attack reaches the threshold sooner, so one voicing does not speak for
+    // every chord at a velocity.
+    for (vel, octave, name) in [
+        (100u16, 0u8, "ten-note chord, vel 100"),
+        (127, 0, "ten-note ff chord"),
+        (100, 12, "ten-note chord 8va, vel 100"),
+        (127, 12, "ten-note ff chord 8va"),
     ] {
         let chord = CHORD
             .iter()
-            .map(|&key| RenderEvent::new(0.0, Event::NoteOn { key, vel }))
+            .map(|&key| {
+                RenderEvent::new(
+                    0.0,
+                    Event::NoteOn {
+                        key: key + octave,
+                        vel,
+                    },
+                )
+            })
             .collect();
         out.push(material(name, false, chord, 3.0));
     }

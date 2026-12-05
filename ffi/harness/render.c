@@ -461,7 +461,18 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--queue") == 0) {
             use_queue = 1;
         } else if (strcmp(argv[i], "--level") == 0 && i + 1 < argc) {
-            level_db = (float)atof(argv[++i]);
+            /* Refused, as the CLI refuses it, rather than read as 0 or
+             * clamped: a harness that silently rendered at another level
+             * would compare the wrong thing. */
+            const char *text = argv[++i];
+            char *end = NULL;
+            level_db = strtof(text, &end);
+            if (end == text || *end != '\0' || !isfinite(level_db) ||
+                level_db < PE_OUTPUT_LEVEL_MIN_DB ||
+                level_db > PE_OUTPUT_LEVEL_MAX_DB) {
+                die("--level wants a number of dB within "
+                    "PE_OUTPUT_LEVEL_MIN_DB ..= PE_OUTPUT_LEVEL_MAX_DB");
+            }
         } else if (positional == 0) {
             preset_path = argv[i];
             positional++;

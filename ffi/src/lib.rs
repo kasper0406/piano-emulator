@@ -645,6 +645,11 @@ pub unsafe extern "C" fn pe_event(engine: *mut pe_engine, event: pe_event_t) {
         audio.engine.handle_event(event);
         if matches!(event, Event::AllOff) {
             audio.boundary.reset();
+            // Nothing is sounding, so a level change pending for the next
+            // render applies from its first sample, as after `pe_reset` —
+            // and as it does when the same `AllOff` arrives through the
+            // queue, where the render picks the level up before draining it.
+            audio.started = false;
         }
     });
 }
@@ -686,18 +691,30 @@ pub unsafe extern "C" fn pe_post_event(engine: *mut pe_engine, event: pe_event_t
 /// reach the limiter's -1 dBFS threshold (`DECISIONS.md` 42), which leaves
 /// ordinary playing well under full scale; this is the control for a host
 /// whose material is quieter than that, such as a transcribed performance.
-/// `DECISIONS.md` 533 measures what each level costs.
+/// `DECISIONS.md` 534 measures what each level costs.
 ///
 /// `level_db` is clamped to `PE_OUTPUT_LEVEL_MIN_DB ..= PE_OUTPUT_LEVEL_MAX_DB`.
 /// A value that is not a finite number is refused with
 /// `PE_ERR_INVALID_ARGUMENT` and the level is left where it was; this call does
 /// not touch `pe_last_error`, because it is not a main-thread call.
 ///
-/// The change takes effect at the start of the next `pe_render` and is ramped
-/// over 20 ms, so it may move while notes sound — except before the first
-/// render after `pe_create`, `pe_load_preset_toml` or `pe_reset`, where there
-/// is nothing sounding and it applies from the first sample. The level belongs to the
-/// handle, not to the preset: it survives `pe_load_preset_toml` (the new
+/// Each `pe_render` reads the level once, on entry. A change is ramped over
+/// 20 ms, so it may move while notes sound — except at the first render after
+/// `pe_create`, `pe_load_preset_toml`, `pe_reset` or an all-off event, where
+/// there is nothing sounding and it applies from the first sample. The ramp
+/// runs on the frames the engine synthesizes from then on; the engine works in
+/// 128-frame blocks, so a host that renders in other sizes, or at a rate other
+/// than 48 kHz, can have up to 127 frames already synthesized at the previous
+/// gain waiting from an earlier call, and those come out first.
+///
+/// The limiter bounds the engine's own 48 kHz samples by full scale. At any
+/// other host rate the resampler reconstructs between those samples and can
+/// overshoot one the limiter held near the ceiling: by under 0.01 dB on a
+/// dense fortissimo passage at +12 dB, by a few tenths of a dB with the level
+/// at the top of the range (`DECISIONS.md` 534). A host that needs a hard
+/// ceiling at its own rate clips after this.
+///
+/// The level belongs to the handle, not to the preset: it survives `pe_load_preset_toml` (the new
 /// instrument starts at it) and `pe_reset`, and `pe_save_state` does not carry
 /// it — a host that wants it restored saves it beside the state, as it would
 /// any other parameter of its own.

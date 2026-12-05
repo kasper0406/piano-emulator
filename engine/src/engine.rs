@@ -640,6 +640,16 @@ mod tests {
             mf_chord(e, b);
         });
         assert_eq!(moved.0.len(), unity.0.len());
+        // A host that restates the level every block gets the same ramp, not
+        // one that restarts each time and never arrives.
+        let restated = render_with(60, |e, b| {
+            if b >= at {
+                e.set_output_level_db(6.0);
+            }
+            mf_chord(e, b);
+        });
+        assert_eq!(bits(&restated.0), bits(&moved.0));
+        assert_eq!(bits(&restated.1), bits(&moved.1));
         let start = at * BLOCK;
         let end = start + crate::soundboard::OUTPUT_LEVEL_RAMP;
         for (y, z) in [(&unity.0, &moved.0), (&unity.1, &moved.1)] {

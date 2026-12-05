@@ -117,7 +117,7 @@ fn play(preset: Preset, midi_in: Option<MidiIn>, level_db: f32) -> Result<(), St
         None => None,
     };
 
-    repl::run(&input, &preset).map_err(|e| format!("input error: {e}"))
+    repl::run(&input, &preset, level_db).map_err(|e| format!("input error: {e}"))
 }
 
 /// `--midi-in`, on the one platform that has it.
