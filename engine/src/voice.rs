@@ -1680,7 +1680,7 @@ mod tests {
         plain.voicing.mics.as_mut().expect("a pair").unison_field = None;
         let pedals = PedalState::new();
         let bus = bus();
-        let mut tail_blocks = 0;
+        let (mut tail_blocks, mut tail_moved) = (0, 0);
         for key in [48u8, 60, 72] {
             let mut a = voice_from(key, &fielded);
             let mut b = voice_from(key, &plain);
@@ -1726,6 +1726,7 @@ mod tests {
                     // ... and while it is a tail, it is on the board — but
                     // for the block in which it is found under the floor.
                     let moved = (0..BLOCK).any(|i| (la[i] - ra[i]) != (lb[i] - rb[i]));
+                    tail_moved += usize::from(moved);
                     assert!(
                         moved || !a.side_tail(),
                         "key {key} block {block}: a side tail that never reached the board"
@@ -1740,5 +1741,9 @@ mod tests {
             assert!(ended, "key {key}: the note never ended");
         }
         assert!(tail_blocks > 0, "no key's side outlived its sum");
+        assert!(
+            tail_moved > 0,
+            "{tail_blocks} tail blocks and none reached the board"
+        );
     }
 }

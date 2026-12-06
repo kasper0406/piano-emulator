@@ -178,6 +178,12 @@ pub struct ModalBank {
     /// what a bank without side weights holds there is kept in `rest_*` and
     /// put back when the chunk stops, so the mid is to the bit that bank's.
     side_only: Vec<bool>,
+    /// Per chunk: its side has been rendered to the floor by the tail, and
+    /// its state is the residue the bank without side weights froze there.
+    /// That residue's side is the one just rendered, so the next silent block
+    /// culls the chunk on its mid alone rather than play it again; anything
+    /// that drives the bank first clears it.
+    side_spent: Vec<bool>,
     /// Some chunk is running for its side alone: the bank's side outlives its
     /// mid, and `idle` — which is the mid's, to the bit a bank without side
     /// weights — does not say so.
@@ -216,6 +222,7 @@ impl ModalBank {
             has_side: false,
             side_acc: Vec::new(),
             side_only: Vec::with_capacity(n / LANES),
+            side_spent: Vec::with_capacity(n / LANES),
             side_tail: false,
         }
     }
@@ -238,6 +245,7 @@ impl ModalBank {
             v.clear();
         }
         self.side_only.clear();
+        self.side_spent.clear();
         self.side_tail = false;
         self.len = 0;
         self.ramping = false;
@@ -260,6 +268,7 @@ impl ModalBank {
                 v.resize(v.len() + LANES, 0.0);
             }
             self.side_only.push(false);
+            self.side_spent.push(false);
         }
         self.len = k + 1;
         self.re[k] = 0.0;
@@ -404,6 +413,7 @@ impl ModalBank {
                 tail = true;
             } else {
                 self.leave_side_only(base);
+                self.side_spent[chunk] = true;
             }
         }
         for (s, a) in side.iter_mut().zip(&acc[..n]) {
@@ -426,6 +436,7 @@ impl ModalBank {
         self.rest_re.iter_mut().for_each(|v| *v = 0.0);
         self.rest_im.iter_mut().for_each(|v| *v = 0.0);
         self.side_only.iter_mut().for_each(|v| *v = false);
+        self.side_spent.iter_mut().for_each(|v| *v = false);
         self.side_tail = false;
         self.idle = true;
     }
@@ -532,8 +543,12 @@ impl ModalBank {
                 // there.
                 self.leave_side_only(base);
             }
+            let spent = self.has_side && self.side_spent[chunk];
+            if spent {
+                self.side_spent[chunk] = false;
+            }
             let side_only = if silent_input {
-                match self.cull::<SIDE>(base) {
+                match self.cull::<SIDE>(base, spent) {
                     Fate::Dropped => continue,
                     Fate::SideOnly => true,
                     Fate::Live => false,
@@ -738,21 +753,23 @@ impl ModalBank {
     /// its side is read. When the block reads the side (`SIDE`), a chunk whose
     /// mid has fallen under the floor while some mode's side `|h s|` — `|h|`
     /// times larger, up to 48 dB — has not is kept for the side alone
-    /// ([`Fate::SideOnly`]) rather than cut off there (`DECISIONS.md` 590).
-    fn cull<const SIDE: bool>(&mut self, base: usize) -> Fate {
+    /// ([`Fate::SideOnly`]) rather than cut off there (`DECISIONS.md` 590) —
+    /// unless its side is `spent`, already rendered to the floor by the tail
+    /// from the very residue the chunk now holds.
+    fn cull<const SIDE: bool>(&mut self, base: usize, spent: bool) -> Fate {
         let mut peak = 0.0f32;
         let mut any_nonzero = false;
         let mut any_nonfinite = false;
         for k in base..base + LANES {
-            let re = self.re[k];
-            let im = self.im[k];
-            let e = re * re + im * im;
-            if !e.is_finite() {
-                any_nonfinite = true;
-            }
-            if re != 0.0 || im != 0.0 {
+            let r = self.re[k];
+            let i = self.im[k];
+            if r != 0.0 || i != 0.0 {
                 any_nonzero = true;
             }
+            if !r.is_finite() || !i.is_finite() {
+                any_nonfinite = true;
+            }
+            let e = r * r + i * i;
             if e > peak {
                 peak = e;
             }
@@ -770,7 +787,7 @@ impl ModalBank {
             self.rest_re[base..base + LANES].fill(0.0);
             self.rest_im[base..base + LANES].fill(0.0);
         }
-        if SIDE && !any_nonfinite {
+        if SIDE && !any_nonfinite && !spent {
             let (side_peak, _) = self.side_peak(base);
             if side_peak >= floor {
                 if !side_only {
@@ -791,15 +808,18 @@ impl ModalBank {
     }
 
     /// The larger of each mode's two read-outs over one chunk, squared — the
-    /// mid's `|s|^2` and the side's bound `|h|^2 |s|^2` — and whether all of
-    /// it is finite.
+    /// mid's `|s|^2` and the side's bound `|h|^2 |s|^2` — and whether the
+    /// state is finite, as the cull reads it.
     fn side_peak(&self, base: usize) -> (f32, bool) {
         let mut peak = 0.0f32;
         let mut finite = true;
         for k in base..base + LANES {
-            let e = (self.re[k] * self.re[k] + self.im[k] * self.im[k]) * self.floor_weight[k];
-            finite &= e.is_finite();
-            peak = peak.max(e);
+            let (r, i) = (self.re[k], self.im[k]);
+            finite &= r.is_finite() && i.is_finite();
+            let e = (r * r + i * i) * self.floor_weight[k];
+            if e > peak {
+                peak = e;
+            }
         }
         (peak, finite)
     }
@@ -1446,5 +1466,39 @@ mod tests {
         fielded.process_add(&x, &mut out);
         plain.process_add(&x, &mut want);
         assert_eq!(out, want, "the tail reached the mid");
+    }
+
+    /// ... and once that tail has been rendered to the floor, the frozen
+    /// residue the chunk holds again is the mid's, whose side has been heard:
+    /// the next silent block culls it as the side-less bank's cull does, and
+    /// does not play the tail a second time.
+    #[test]
+    fn a_spent_tail_does_not_play_again() {
+        let (mut fielded, mut plain) = two_chunk_banks(256.0, 5.0e-9, 0.0);
+        let faint = vec![1.0e-15f32; BLOCK];
+        both(&mut fielded, &mut plain, &faint, "the driven block");
+        assert!(fielded.has_side_tail());
+        while fielded.has_side_tail() {
+            let mut side = vec![0.0f32; BLOCK];
+            fielded.process_side_tail(&mut side);
+        }
+        let silent = vec![0.0f32; BLOCK];
+        for block in 0..3 {
+            let side = both(
+                &mut fielded,
+                &mut plain,
+                &silent,
+                &format!("silent block {block}"),
+            );
+            assert!(
+                side.iter().all(|&v| v == 0.0),
+                "silent block {block}: the spent tail played again"
+            );
+            assert!(!fielded.has_side_tail());
+        }
+        assert!(
+            plain.re[0] == 0.0 && plain.im[0] == 0.0,
+            "the residue was not culled"
+        );
     }
 }
