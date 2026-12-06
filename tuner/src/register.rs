@@ -1490,6 +1490,10 @@ pub struct PresenceVerdict {
     pub floor: f64,
     pub bar: f64,
     pub read: usize,
+    /// The cells the recording and its neighbouring layer read
+    /// ([`PresenceBoard::eligible`]); the verdict passes only when the engine
+    /// read every one of them, as the upper-band board's does.
+    pub cells: usize,
     pub pass: bool,
 }
 
@@ -1500,14 +1504,20 @@ pub struct PresenceBoard {
 }
 
 impl PresenceBoard {
-    /// Whether a cell is read in a column: every side finite, and the
-    /// recording and its neighbouring layer both over [`PRESENCE_NOISE_DB`].
-    pub fn reads(cell: &PresenceCell, column: usize) -> bool {
-        cell.engine.value_db[column].is_finite()
-            && cell.recording.value_db[column].is_finite()
+    /// Whether a cell is on the board in a column, decided by the recording
+    /// and its neighbouring layer alone: both finite and over
+    /// [`PRESENCE_NOISE_DB`]. Never by the engine, so that a render that reads
+    /// nothing there cannot take its cell out of the verdict.
+    pub fn eligible(cell: &PresenceCell, column: usize) -> bool {
+        cell.recording.value_db[column].is_finite()
             && cell.take.value_db[column].is_finite()
             && cell.recording.level_db[column] >= PRESENCE_NOISE_DB
             && cell.take.level_db[column] >= PRESENCE_NOISE_DB
+    }
+
+    /// Whether a cell is read in a column: eligible, and the engine finite.
+    pub fn reads(cell: &PresenceCell, column: usize) -> bool {
+        Self::eligible(cell, column) && cell.engine.value_db[column].is_finite()
     }
 
     pub fn error(cell: &PresenceCell, column: usize) -> f64 {
@@ -1563,6 +1573,11 @@ impl PresenceBoard {
                     }
                     let (value, signed, floor, read) = self.stats(register, None, column);
                     let bar = (BAR_FACTOR * floor).max(MIN_BAR_DB);
+                    let cells = self
+                        .cells
+                        .iter()
+                        .filter(|c| Register::of(c.key) == register && Self::eligible(c, column))
+                        .count();
                     out.push(PresenceVerdict {
                         register,
                         column,
@@ -1571,8 +1586,10 @@ impl PresenceBoard {
                         floor,
                         bar,
                         read,
-                        // a register on the board that read nothing fails
-                        pass: read > 0 && value <= bar,
+                        cells,
+                        // a register on the board that read nothing fails, and
+                        // so does one whose engine left an eligible cell unread
+                        pass: read > 0 && read == cells && value <= bar,
                     });
                 }
             }
@@ -1644,7 +1661,7 @@ impl PresenceBoard {
             let gate = gated.contains(&(v.register, v.column));
             let _ = writeln!(
                 s,
-                "  {:<14} {:<22} {:>6.2} ({:>+6.2})  bar {:>5.2} (floor {:>4.2}, {:>3} cells)  {}{}",
+                "  {:<14} {:<22} {:>6.2} ({:>+6.2})  bar {:>5.2} (floor {:>4.2}, {:>3} cells)  {}{}{}",
                 v.register.name(),
                 presence_column_name(v.column),
                 v.value,
@@ -1657,6 +1674,11 @@ impl PresenceBoard {
                     if v.pass { "  * pass" } else { "  * FAIL" }
                 } else {
                     ""
+                },
+                if v.read < v.cells {
+                    format!("  (engine read {} of {} cells)", v.read, v.cells)
+                } else {
+                    String::new()
                 }
             );
         }
@@ -1993,5 +2015,39 @@ mod tests {
         let v = UpperBoard { cells: vec![dark] }.verdicts();
         assert_eq!(v.len(), 4);
         assert!(v.iter().all(|v| !v.pass && v.read == 0 && v.cells == 1));
+    }
+
+    #[test]
+    fn a_presence_verdict_whose_engine_left_a_cell_unread_does_not_pass() {
+        // Two tenor cells the recording and its layer both read. The engine
+        // reads the first on the recording and nothing in the second: the
+        // mean over what it read is 0 dB, inside any bar, and the gate must
+        // still not pass.
+        let reading = |v: f64| PresenceReading {
+            value_db: [v; PRESENCE_COLUMNS],
+            level_db: [-10.0; PRESENCE_COLUMNS],
+        };
+        let cell = |key: u8, engine: f64| PresenceCell {
+            key,
+            velocity: 80,
+            engine: reading(engine),
+            recording: reading(-20.0),
+            take: reading(-21.0),
+        };
+        let both = PresenceBoard {
+            cells: vec![cell(60, -20.0), cell(62, -20.0)],
+        };
+        let one = PresenceBoard {
+            cells: vec![cell(60, -20.0), cell(62, f64::NAN)],
+        };
+        for v in both.verdicts() {
+            assert_eq!((v.read, v.cells), (2, 2));
+            assert!(v.pass, "{v:?}");
+        }
+        for v in one.verdicts() {
+            assert!(v.value.abs() < 1e-12 && v.value <= v.bar);
+            assert_eq!((v.read, v.cells), (1, 2));
+            assert!(!v.pass, "{v:?}");
+        }
     }
 }

@@ -205,7 +205,9 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
                 Some((error, drop))
             })
             .collect();
-        // Mean over keys of the mean |error| over partials 1-6 that read.
+        // Mean over keys of the mean, over partials 1-6 that read, of
+        // |the velocities' mean error|: what one row can still close (a
+        // partial +6 dB at one velocity and -6 at another reads 0 here).
         let summary = |w: usize| -> f64 {
             let v: Vec<f64> = measured
                 .iter()
@@ -230,7 +232,7 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
             .map(|(c, l)| (l - c.level_db).abs())
             .fold(0.0f64, f64::max);
         println!(
-            "pass {pass}: mean |render - recording| over partials 1-6, dB, by window {}: {}; \
+            "pass {pass}: mean |velocity-mean render - recording| over partials 1-6, dB, by window {}: {}; \
              level moved at most {worst_level:.2} dB",
             WINDOWS_S
                 .iter()
