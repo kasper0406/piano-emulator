@@ -8659,7 +8659,7 @@ db = -45.6083
 centroid_hz = 3304.422
 decay_s = 0.25768575
 bandwidth_hz = 6400.0
-velocity_db = 43.903404
+velocity_db = 34.855698
 
 [[noise.strike.level_db]]
 key = 45

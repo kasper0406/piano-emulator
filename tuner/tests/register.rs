@@ -44,11 +44,16 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use piano_emulator::preset::{Preset, RegisterVelocityCurve, VelocityCurve};
+use piano_tuner::realism::STEREO_PREROLL_SAMPLES;
 use piano_tuner::register::{
-    body_band, measure_presence_uncached, measure_uncached, measure_upper_uncached,
-    presence_column_name, Board, Keys, PresenceBoard, PresenceVerdict, Register, Statistic,
-    UpperBoard, PRESENCE_LOWEST_KEY, UPPER_BANDS_HZ, UPPER_LOWEST_KEY, UPPER_WINDOWS_S, VELOCITIES,
+    body_band, fit_law, law_cost, law_errors, law_slope, measure_law, measure_presence_uncached,
+    measure_uncached, measure_upper_uncached, presence_column_name, read_from_onset,
+    without_strike, Board, Keys, LawCell, LawRefusal, PresenceBoard, PresenceVerdict, Register,
+    Statistic, UpperBoard, LAW_REACH_DB, PRESENCE_LOWEST_KEY, RENDER_S, UPPER_BANDS_HZ,
+    UPPER_LOWEST_KEY, UPPER_WINDOWS_S, VELOCITIES,
 };
+use piano_tuner::renders::{EngineRenders, NoteSpec};
+use piano_tuner::SAMPLE_RATE;
 
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -590,4 +595,200 @@ fn every_recorded_keys_sustain_presence_is_inside_its_bar() {
         .map(|v| presence_line(&v))
         .collect();
     assert!(failed.is_empty(), "{}\n{report}", failed.join("\n"));
+}
+
+// ---------------------------------------------------------------------------
+// The strike's velocity law (`DECISIONS.md` 583-585)
+// ---------------------------------------------------------------------------
+
+/// The `[noise.strike] velocity_db` the shipped preset carried before the law
+/// was fitted: the one `piano-tuner noise`'s balance stage wrote in item 340,
+/// on attack tonality read off the mono sum, and nothing had re-read since.
+const VELOCITY_DB_BEFORE_THE_LAW: f32 = 43.903404;
+
+/// How far from the recording's the shipped preset's strike column may stand
+/// across velocity, as the change to `velocity_db` the fit would still ask for, dB
+/// per unit of drive. One is half a decibel of event at velocity 30 — a fifth
+/// of the tenor's take-to-take floor on that column. The recipe runs the law
+/// last, and over its own output it asks for a hundredth of this
+/// (`DECISIONS.md` 584).
+const LAW_TOLERANCE_DB: f64 = 1.0;
+
+fn law_cells(preset: &Preset, board: &Board) -> Vec<LawCell> {
+    measure_law(board, preset, &EngineRenders::off())
+}
+
+/// **The law is the recording's**: over its own preset, the fit asks for
+/// nothing.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+fn the_strikes_velocity_law_is_the_recordings() {
+    let Some(board) = shipped() else {
+        eprintln!("no data/salamander in this tree; skipping the strike-law gate");
+        return;
+    };
+    let preset = shipped_preset();
+    let cells = law_cells(&preset, board);
+    // every recorded key of the bass, tenor and treble at every velocity
+    assert_eq!(cells.len(), 25 * VELOCITIES.len());
+    let errors = law_errors(&cells, 0.0);
+    let delta = fit_law(&cells).expect("a law inside the reach");
+    assert!(
+        delta.abs() <= LAW_TOLERANCE_DB,
+        "the strike column is not on the recording's across velocity: the fit asks \
+         velocity_db to move {delta:+.2} dB per unit of drive (rms {:.2} dB, slope {:+.2} dB \
+         per 60 velocity steps); engine minus recording by velocity {errors:?}",
+        law_cost(&cells, 0.0).sqrt(),
+        law_slope(&cells, 0.0) * 60.0 / 127.0
+    );
+}
+
+/// Its falsification: the shipped preset with nothing changed but the
+/// `velocity_db` it carried before the fit, which the same fit must refuse.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+fn the_strike_law_gate_fails_on_the_law_that_was_never_fitted() {
+    if sfz().is_none() {
+        eprintln!("no data/salamander in this tree; skipping the strike-law falsification");
+        return;
+    }
+    let mut before = shipped_preset();
+    before.noise.strike.velocity_db = VELOCITY_DB_BEFORE_THE_LAW;
+    let cells = law_cells(&before, &board(&before));
+    let delta = fit_law(&cells).expect("a law inside the reach");
+    assert!(
+        delta.abs() > LAW_TOLERANCE_DB,
+        "velocity_db {VELOCITY_DB_BEFORE_THE_LAW} passes the strike-law gate (the fit asks \
+         for {delta:+.2}), so the gate does not test what it was written for"
+    );
+    // And it asks for the law that shipped, not merely for a change: a fit
+    // that returned the wrong sign, or no minimum at all, fails here.
+    let shipped = f64::from(shipped_preset().noise.strike.velocity_db);
+    let landed = f64::from(VELOCITY_DB_BEFORE_THE_LAW) + delta;
+    assert!(
+        (landed - shipped).abs() <= LAW_TOLERANCE_DB,
+        "from velocity_db {VELOCITY_DB_BEFORE_THE_LAW} the fit lands on {landed:.2}, not on the \
+         shipped {shipped:.2}"
+    );
+    assert!(law_cost(&cells, delta) < law_cost(&cells, 0.0));
+}
+
+/// One engine note split the way the law splits it, without a recording: the
+/// arithmetic below is the engine's alone and needs no library.
+fn engine_cell(preset: &Preset, key: u8, velocity: u8) -> LawCell {
+    let spec = NoteSpec::new(key, velocity, RENDER_S, STEREO_PREROLL_SAMPLES);
+    let renders = EngineRenders::off();
+    let engine = renders.note(preset, spec);
+    let tone = renders.note(&without_strike(preset), spec).channels;
+    let burst = engine
+        .channels
+        .iter()
+        .zip(&tone)
+        .map(|(e, t)| e.iter().zip(t).map(|(&a, &b)| a - b).collect())
+        .collect();
+    LawCell {
+        key,
+        velocity,
+        recording: f64::NAN,
+        tone,
+        burst,
+    }
+}
+
+/// **The fit's arithmetic is the engine's**: re-levelling the event inside the
+/// fit reads what a render of the re-levelled preset reads, because the event
+/// is linear in its own level all the way to the capsules (`DECISIONS.md` 338).
+/// One soft note, where the slope acts most.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "a render comparison is only meaningful in --release"
+)]
+fn re_levelling_the_event_reads_what_a_render_of_it_reads() {
+    let preset = shipped_preset();
+    let cell = engine_cell(&preset, 60, VELOCITIES[0]);
+    let delta = 12.0;
+    let mut moved = preset.clone();
+    moved.noise.strike.velocity_db -= delta as f32;
+    let render = EngineRenders::off().note(
+        &moved,
+        NoteSpec::new(cell.key, cell.velocity, RENDER_S, STEREO_PREROLL_SAMPLES),
+    );
+    let rendered = read_from_onset(&render.channels, f64::from(SAMPLE_RATE), cell.key).strike_hf_db;
+    let predicted = cell.engine_at(-delta);
+    assert!(
+        (rendered - predicted).abs() < 0.05,
+        "C4 at velocity {}: the fit predicts {predicted:+.3} dB with velocity_db moved by \
+         {:+.1} and a render of that preset reads {rendered:+.3}",
+        cell.velocity,
+        -delta
+    );
+    // and the move is not nothing, or the comparison above shows nothing
+    assert!((predicted - cell.engine_at(0.0)).abs() > 0.5);
+}
+
+/// Past the safety limiter the re-levelling no longer stands for a render, and
+/// the fit neither answers from such a sum nor is stopped by one: one C4,
+/// scaled as a whole (the strike share is a ratio, so its reading does not
+/// move until the limiter bends it) and fitted against its own reading, whose
+/// law is therefore the one it has.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "a render comparison is only meaningful in --release"
+)]
+fn the_law_refuses_cells_the_limiter_would_bend() {
+    let limit = piano_emulator::soundboard::LIMIT_THRESHOLD;
+    let mut cell = engine_cell(&shipped_preset(), 60, VELOCITIES[0]);
+    cell.recording = cell.engine_at(0.0);
+    let unbent = fit_law(std::slice::from_ref(&cell)).expect("the unbent cell fits");
+    assert!(unbent.abs() < 0.5, "it fits its own law, not {unbent:+.2}");
+    let scaled = |cell: &LawCell, by: f32| {
+        let mut out = cell.clone();
+        for channel in out.tone.iter_mut().chain(out.burst.iter_mut()) {
+            for x in channel.iter_mut() {
+                *x *= by;
+            }
+        }
+        out
+    };
+
+    // A cell whose own render reached the limiter stands for no render at all.
+    let bent = scaled(&cell, 1.2 * limit / cell.peak_at(0.0));
+    assert!(bent.peak_at(0.0) > limit);
+    assert_eq!(
+        fit_law(std::slice::from_ref(&bent)),
+        Err(LawRefusal::UnusableCell)
+    );
+
+    // One whose render is clear but whose louder laws would reach it is still
+    // fitted: those laws are not candidates, and the answer is among the rest.
+    // Its event is made to carry its peak, so that a louder law moves the peak.
+    let peak = |channels: &[Vec<f32>]| channels.iter().flatten().fold(0f32, |m, &x| m.max(x.abs()));
+    let by = 10.0 * peak(&cell.tone) / peak(&cell.burst);
+    let mut loud_event = cell.clone();
+    for channel in &mut loud_event.burst {
+        for x in channel.iter_mut() {
+            *x *= by;
+        }
+    }
+    loud_event.recording = loud_event.engine_at(0.0);
+    let own = fit_law(std::slice::from_ref(&loud_event)).expect("it fits its own law");
+    let soft_loud = -LAW_REACH_DB;
+    let near = scaled(&loud_event, 1.1 * limit / loud_event.peak_at(soft_loud));
+    assert!(near.peak_at(soft_loud) > limit && near.peak_at(0.0) < limit);
+    assert!(near.engine_at(soft_loud).is_nan());
+    let delta = fit_law(std::slice::from_ref(&near)).expect("the clear laws are fitted");
+    assert!((delta - own).abs() < 0.05, "{delta:+.3} against {own:+.3}");
+
+    // And a cell whose event is silent cannot show what a louder law would
+    // trigger.
+    let mut silent = cell.clone();
+    for channel in &mut silent.burst {
+        channel.fill(0.0);
+    }
+    assert_eq!(
+        fit_law(std::slice::from_ref(&silent)),
+        Err(LawRefusal::UnusableCell)
+    );
 }

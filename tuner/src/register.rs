@@ -860,6 +860,342 @@ fn render_cells<R: Send>(
 }
 
 // ---------------------------------------------------------------------------
+// The strike's velocity law, fitted on the strike column
+// ---------------------------------------------------------------------------
+
+/// How far either way of the preset's own `[noise.strike] velocity_db` the
+/// law is searched, dB per unit of drive. The fitted value moved by 9 on
+/// Salamander (`DECISIONS.md` 584); a slope that needs more than this is not
+/// a velocity law the event's one field can carry, and nothing is written.
+pub const LAW_REACH_DB: f64 = 30.0;
+
+/// One recorded key at one velocity, split the way `piano-tuner noise` splits
+/// a render: the engine with `[noise.strike]` silenced, and the sample-wise
+/// difference of the engine as given from that, which **is** the event through
+/// the board, the master gain and the microphone pair (`DECISIONS.md` 338).
+/// Every channel, never the fold-down.
+#[derive(Clone, Debug)]
+pub struct LawCell {
+    pub key: u8,
+    pub velocity: u8,
+    /// The recording's [`Statistic::StrikeHf`], dB.
+    pub recording: f64,
+    /// The engine with the event silenced.
+    pub tone: Vec<Vec<f32>>,
+    /// The engine as given, minus [`LawCell::tone`].
+    pub burst: Vec<Vec<f32>>,
+}
+
+impl LawCell {
+    /// The engine's [`Statistic::StrikeHf`] with `velocity_db` moved by
+    /// `delta_db`: the event's amplitude is `db_to_amp(velocity_db · (drive −
+    /// nominal))` (`engine/src/noise.rs`), so moving the slope multiplies this
+    /// velocity's burst by `db_to_amp(delta_db · (drive − nominal))` and leaves
+    /// the nominal velocity where it was. Read exactly as the board reads a
+    /// render — from the onset the board's own detector finds in it. NaN where
+    /// the re-levelled render would reach the safety limiter: there the sum
+    /// stands for no render the engine makes.
+    pub fn engine_at(&self, delta_db: f64) -> f64 {
+        let mixed = self.mixed(delta_db);
+        if peak(&mixed) >= piano_emulator::soundboard::LIMIT_THRESHOLD {
+            return f64::NAN;
+        }
+        read_from_onset(&mixed, f64::from(SAMPLE_RATE), self.key).strike_hf_db
+    }
+
+    /// The largest sample of any channel with `velocity_db` moved by
+    /// `delta_db`. The re-levelling is exact only while no render it stands
+    /// for reaches the safety limiter, which bends everything over
+    /// [`LIMIT_THRESHOLD`](piano_emulator::soundboard::LIMIT_THRESHOLD).
+    pub fn peak_at(&self, delta_db: f64) -> f32 {
+        peak(&self.mixed(delta_db))
+    }
+
+    /// Whether the cell can stand for renders at all: the event sounds in it
+    /// (a burst under the engine's trigger floor renders as nothing, and no
+    /// gain on nothing predicts what a louder law would trigger), and neither
+    /// render it was split from reached the limiter.
+    fn usable(&self) -> bool {
+        let limit = piano_emulator::soundboard::LIMIT_THRESHOLD;
+        self.burst.iter().flatten().any(|&x| x != 0.0)
+            && peak(&self.tone) < limit
+            && self.peak_at(0.0) < limit
+    }
+
+    fn mixed(&self, delta_db: f64) -> Vec<Vec<f32>> {
+        let drive = (f64::from(self.velocity)
+            - f64::from(piano_emulator::preset::NOMINAL_STRIKE_VELOCITY))
+            / 127.0;
+        let gain = 10f64.powf(delta_db * drive / 20.0) as f32;
+        self.tone
+            .iter()
+            .zip(&self.burst)
+            .map(|(t, b)| t.iter().zip(b).map(|(&x, &y)| x + gain * y).collect())
+            .collect()
+    }
+}
+
+/// The largest |sample| over every channel.
+fn peak(channels: &[Vec<f32>]) -> f32 {
+    channels
+        .iter()
+        .flatten()
+        .fold(0.0f32, |m, &x| m.max(x.abs()))
+}
+
+/// Why [`fit_law`] wrote nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LawRefusal {
+    /// No cell to fit on.
+    NoCells,
+    /// A cell's event is silent, or a render it was split from reached the
+    /// limiter, so re-levelling it stands for no render.
+    UnusableCell,
+    /// Every law in the reach reads the same: the column cannot see the slope.
+    Flat,
+    /// The best law is at the edge of ±[`LAW_REACH_DB`].
+    AtTheEdge,
+}
+
+impl std::fmt::Display for LawRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            LawRefusal::NoCells => "no recorded cell to fit on",
+            LawRefusal::UnusableCell => {
+                "a cell's event is silent or its render reached the limiter, so re-levelling \
+                 it stands for no render"
+            }
+            LawRefusal::Flat => "every law in the reach reads the same: the slope is not seen",
+            LawRefusal::AtTheEdge => "the best law is at the edge of the reach",
+        })
+    }
+}
+
+/// The registers the law is fitted over: the bass, the tenor and the treble.
+///
+/// The tenor and the treble are where [`GATED`] gates the strike column. The
+/// bass is the register that column is *not* gated in, and for the reason that
+/// makes it the law's best witness: above 4 kHz a bass note's strike is the
+/// event and the longitudinal modes rather than string, so there the event's
+/// velocity law is read with the least of the felt's under it. Fitted on the
+/// tenor and treble alone, the law fills the tenor's mid-velocity dip, which
+/// is the felt's (item 577), from the soft end, and puts the bass's velocity
+/// 30 strike about 3.4 dB over the recording's (`DECISIONS.md` 583). The top
+/// octave is left out as [`GATED`] leaves it out: its band is the partial
+/// envelope's.
+pub const LAW_REGISTERS: [Register; 3] = [Register::Bass, Register::Tenor, Register::Treble];
+
+/// Engine minus recording on the strike column at each velocity, the mean of
+/// the [`LAW_REGISTERS`]' own register means, with the event's slope moved by
+/// `delta_db`: `(velocity, dB)`. Empty when any cell does not read at this
+/// `delta_db`: a candidate that loses a cell is not scored on the rest.
+pub fn law_errors(cells: &[LawCell], delta_db: f64) -> Vec<(u8, f64)> {
+    let mut velocities: Vec<u8> = cells.iter().map(|c| c.velocity).collect();
+    velocities.sort_unstable();
+    velocities.dedup();
+    let errors: Vec<(u8, u8, f64)> = cells
+        .iter()
+        .map(|c| (c.key, c.velocity, c.engine_at(delta_db) - c.recording))
+        .collect();
+    if errors.iter().any(|(_, _, e)| !e.is_finite()) {
+        return Vec::new();
+    }
+    velocities
+        .into_iter()
+        .filter_map(|v| {
+            let per_register: Vec<f64> = LAW_REGISTERS
+                .iter()
+                .filter_map(|&r| {
+                    mean(
+                        errors
+                            .iter()
+                            .filter(|(k, vel, _)| *vel == v && Register::of(*k) == r)
+                            .map(|(_, _, e)| *e),
+                    )
+                })
+                .collect();
+            mean(per_register.into_iter()).map(|e| (v, e))
+        })
+        .collect()
+}
+
+/// The least-squares slope of [`law_errors`] over drive, dB per unit of drive:
+/// how much brighter the engine's strike gets from soft to loud than the
+/// recording's does. Reported beside the fit; see [`fit_law`] for why it is
+/// not what is fitted.
+pub fn law_slope(cells: &[LawCell], delta_db: f64) -> f64 {
+    let points: Vec<(f64, f64)> = law_errors(cells, delta_db)
+        .into_iter()
+        .map(|(v, e)| (f64::from(v) / 127.0, e))
+        .collect();
+    let n = points.len() as f64;
+    if n < 2.0 {
+        return f64::NAN;
+    }
+    let mx = points.iter().map(|p| p.0).sum::<f64>() / n;
+    let my = points.iter().map(|p| p.1).sum::<f64>() / n;
+    let sxy: f64 = points.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
+    let sxx: f64 = points.iter().map(|p| (p.0 - mx) * (p.0 - mx)).sum();
+    sxy / sxx
+}
+
+/// The mean square of [`law_errors`] over velocity, dB²: what the fit
+/// minimises. NaN where [`law_errors`] is empty.
+pub fn law_cost(cells: &[LawCell], delta_db: f64) -> f64 {
+    let errors = law_errors(cells, delta_db);
+    if errors.is_empty() {
+        return f64::NAN;
+    }
+    errors.iter().map(|(_, e)| e * e).sum::<f64>() / errors.len() as f64
+}
+
+/// The change to `velocity_db` that minimises [`law_cost`] within
+/// ±[`LAW_REACH_DB`]: a whole-decibel scan, then a golden-section search
+/// around the best step, keeping the best point it evaluated; on a tie the
+/// smaller change wins. A law under which any cell's render would reach the
+/// safety limiter is not a candidate ([`LawCell::engine_at`]). Refused
+/// ([`LawRefusal`]) when there are no cells, when a cell cannot stand for
+/// renders, when the column reads the same under every law, or when the
+/// answer is at the edge of the reach (a law the event's one field cannot
+/// carry).
+///
+/// **Least squares over the velocities, not a flat line through them.** The
+/// event moves every velocity under the nominal one in one direction, and the
+/// engine's strike column is not a line in velocity: on the instrument this
+/// was written for it reads high at velocity 30, lowest at 60 and high again
+/// at 90 (`DECISIONS.md` 583). The dip is the felt's (item 577), and a law
+/// fitted to a zero slope fills it from the soft end, putting velocity 30 over
+/// the recording by as much as velocity 60 is under. The least-squares law
+/// weighs each velocity's own error and stops where the next decibel of event
+/// costs the soft end what it gives the middle.
+pub fn fit_law(cells: &[LawCell]) -> std::result::Result<f64, LawRefusal> {
+    if cells.is_empty() {
+        return Err(LawRefusal::NoCells);
+    }
+    if !cells.iter().all(LawCell::usable) {
+        return Err(LawRefusal::UnusableCell);
+    }
+    let cost = |d: f64| {
+        let c = law_cost(cells, d);
+        if c.is_finite() { c } else { f64::INFINITY }
+    };
+    let reach = LAW_REACH_DB.round() as i32;
+    let scan: Vec<(f64, f64)> = (-reach..=reach)
+        .map(|d| (f64::from(d), cost(f64::from(d))))
+        .collect();
+    let mut best = *scan
+        .iter()
+        .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.abs().total_cmp(&b.0.abs())))
+        .ok_or(LawRefusal::NoCells)?;
+    if !best.1.is_finite() {
+        return Err(LawRefusal::UnusableCell);
+    }
+    let worst = scan
+        .iter()
+        .map(|p| p.1)
+        .filter(|c| c.is_finite())
+        .fold(best.1, f64::max);
+    if worst - best.1 <= 1e-9 {
+        return Err(LawRefusal::Flat);
+    }
+    let ratio = 0.5 * (5f64.sqrt() - 1.0);
+    let (mut lo, mut hi) = (
+        (best.0 - 1.0).max(-LAW_REACH_DB),
+        (best.0 + 1.0).min(LAW_REACH_DB),
+    );
+    for _ in 0..40 {
+        let a = hi - ratio * (hi - lo);
+        let b = lo + ratio * (hi - lo);
+        let (ca, cb) = (cost(a), cost(b));
+        for point in [(a, ca), (b, cb)] {
+            if point.1 < best.1 {
+                best = point;
+            }
+        }
+        if ca <= cb {
+            hi = b;
+        } else {
+            lo = a;
+        }
+    }
+    // At the edge only when the search ran into the bound itself (the
+    // golden-section points close on it to well inside a thousandth).
+    if best.0.abs() >= LAW_REACH_DB - 1e-3 {
+        return Err(LawRefusal::AtTheEdge);
+    }
+    Ok(best.0)
+}
+
+/// The same preset with `[noise.strike]` silenced outright: every anchor at
+/// [`SILENT_LEVEL_DB`](piano_emulator::preset::SILENT_LEVEL_DB) and no
+/// velocity slope, so no velocity can lift the event back over the engine's
+/// trigger floor.
+pub fn without_strike(preset: &Preset) -> Preset {
+    let mut out = preset.clone();
+    out.noise.strike.level_db = vec![piano_emulator::preset::NoiseAnchor {
+        key: 21,
+        db: piano_emulator::preset::SILENT_LEVEL_DB,
+    }];
+    out.noise.strike.velocity_db = 0.0;
+    out
+}
+
+/// Renders the cells [`fit_law`] reads: every recorded key of the
+/// [`LAW_REGISTERS`] at every velocity `board` read, on `preset` and on the
+/// same preset [`without_strike`], with the recording's strike share taken
+/// from `board`, which must be the register board of `preset` ([`measure`] or
+/// [`measure_uncached`]).
+pub fn measure_law(board: &Board, preset: &Preset, engine_cache: &EngineRenders) -> Vec<LawCell> {
+    let quiet = &without_strike(preset);
+    let wanted: Vec<(u8, u8, f64)> = board
+        .cells
+        .iter()
+        .filter(|c| LAW_REGISTERS.contains(&Register::of(c.key)))
+        .filter(|c| board.reads(c, Statistic::StrikeHf))
+        .map(|c| (c.key, c.velocity, c.recording.strike_hf_db))
+        .collect();
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(wanted.len().max(1));
+    let chunk = wanted.len().div_ceil(threads).max(1);
+    let cells: Vec<LawCell> = std::thread::scope(|scope| {
+        let handles: Vec<_> = wanted
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .map(|&(key, velocity, recording)| {
+                            let spec = NoteSpec::new(key, velocity, RENDER_S, PREROLL);
+                            let engine = engine_cache.note(preset, spec);
+                            let tone = engine_cache.note(quiet, spec).channels;
+                            let burst = engine
+                                .channels
+                                .iter()
+                                .zip(&tone)
+                                .map(|(e, t)| e.iter().zip(t).map(|(&a, &b)| a - b).collect())
+                                .collect();
+                            LawCell {
+                                key,
+                                velocity,
+                                recording,
+                                tone,
+                                burst,
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("a strike-law worker panicked"))
+            .collect()
+    });
+    cells
+}
+
+// ---------------------------------------------------------------------------
 // The upper bands, by time, at every key
 // ---------------------------------------------------------------------------
 

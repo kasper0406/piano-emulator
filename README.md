@@ -296,7 +296,10 @@ cargo run --release -p piano-tuner -- level \
     --passes 3 --out presets/salamander-c5.toml   # `fit` re-pins what it writes
 cargo run --release -p piano-tuner -- fit \
     data/salamander/SalamanderGrandPiano-V3+20200602.sfz --stage presence \
-    --preset presets/salamander-c5.toml --out presets/salamander-c5.toml   # last: opt-in, per channel, pins each key's level
+    --preset presets/salamander-c5.toml --out presets/salamander-c5.toml   # opt-in, per channel, pins each key's level
+cargo run --release -p piano-tuner -- noise \
+    data/salamander presets/salamander-c5.toml --stage law \
+    --out presets/salamander-c5.toml   # last: the strike's velocity law, read on the presence-closed colour
 cargo run --release -p piano-tuner -- ab      # A/B renders into renders/
 cargo run --release -p piano-tuner -- stereo  # the stereo A/B into renders/stereo/
 cargo run --release -p forensics --bin verify_milestone_b -- [old-preset.toml]
