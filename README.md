@@ -71,8 +71,8 @@ mics                       stage 2: the microphone pair, [voicing.mics]
 bench / compass / melody / chain
                            the standing boards, each writing its own document
                            into renders/
-score / brilliance / residuals / ab
-                           the audits: print, print, print, render
+score / brilliance / register / residuals / ab
+                           the audits: print, print, print, print, render
 ```
 
 **One of those gates is red, on purpose and by name** — and the other one, the
@@ -580,11 +580,23 @@ preset's own `description` field.
 The two new presets carry **five of the seven factory stages** — survey,
 sympathetic, fit, tail, level. `noise` refuses on both libraries (its inversion
 rails: their mechanism recordings sit far louder against their own note than
-Salamander's attenuated key-off group) so `[noise.strike]` is inherited from the
-default and is not a measurement of either piano, and `mics` has no
-`[voicing.mics]` section to move, so both ship with the engine's pan-pot rather
-than a fitted capsule pair. `DECISIONS.md` 528-530 has the numbers and the
+Salamander's attenuated key-off group) so `[noise.strike]` is not a measurement
+of either piano (PR 7 gave both a hand-set one; `DECISIONS.md` 540 measures
+what it does and leaves it), and `mics` had no
+`[voicing.mics]` section to move, so neither carries a fitted capsule pair (the
+pair both declare since PR 7 is hand-set, not measured). `DECISIONS.md` 528-530 has the numbers and the
 reasons; neither was forced.
+
+The three measured presets run on the hammer speed law and the compass
+`bridge_gain` table their recordings were fitted under, with the soundboard's LF
+corner and LF decay chosen by grid against those recordings (`DECISIONS.md` 535-542).
+PR 7's hammer law, bridge ramp and LF corner, on a board decay left at a
+hand-set value, had tilted the compass against the bass and hardened the
+strike, and no board was reading either. `piano-tuner register`
+is the board that reads them — level by register at five velocities, the
+strike's share above 4 kHz and the band under a sounding note's fundamental — and
+`tuner/tests/register.rs` gates salamander-c5 on it. The hand-voiced presets
+keep PR 7's values; there is nothing to measure them against.
 
 - `presets/default.toml` — the hand-tuned v1 instrument, written out in full.
 - `presets/salamander-c5.toml` — the same instrument with everything stage 1 could measure off a real Yamaha C5 written into it. Its `notes.partial_gains` and `notes.false_beat` tables now cover the whole compass: 28 keys measured against their own recordings and 50 **drawn** from those keys' distributions, named in `notes.synthesized_texture` (`DECISIONS.md` 284-291, 300). Both halves of a drawn key are closed on the **render** — the row against the recordings' own roughness of that register, the splits against their own beat depth — which is what a fitted key's row and a fitted key's splits are each closed against too.
@@ -756,7 +768,8 @@ moves. 0 dB, the default, is bit-identical to an engine without it. +12 dB is
 the measured recommendation for transcribed material: on the two voicings and
 the fixtures measured, moderate material keeps at least 2.2 dB of headroom,
 the bass-and-middle velocity-100 chord and passage are untouched, the same
-chord an octave up is shaped by under 1 dB in one or two 10 ms windows, and
+chord an octave up is shaped by under 1 dB in one or two 10 ms windows (on
+salamander-c5 since its recalibration, not at all: `DECISIONS.md` 539), and
 fortissimo chords are limited by 1.4-5.3 dB (`DECISIONS.md` 534 has the table;
 +9 dB is the conservative choice; the CLI's `--level` and the C harness's
 `--level` render the same thing). The limiter bounds the engine's 48 kHz

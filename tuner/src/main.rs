@@ -11,7 +11,8 @@
 //!   are stage 2, which is render-and-measure.
 //! - **The standing boards and audits**: `bench`, `compass`, `melody` and
 //!   `chain` each write a document into `renders/` that a milestone is read
-//!   off; `score`, `brilliance` and `residuals` print; `ab` renders.
+//!   off; `score`, `brilliance`, `register` and `residuals` print; `ab`
+//!   renders.
 //!
 //! The drivers themselves are [`tools`]; `track`, `estimate` and `survey` are
 //! still below, because they predate the split and have no engine in them.
@@ -119,6 +120,12 @@ the audits:
   brilliance [data] [preset.toml] [shelf_db] [shelf_hz] [--trim <n>]
                                           2-6 and 6-12 kHz against the
                                           recordings, per key and phrase
+  register [data] [preset.toml] [--velocities 30,45,60,75,90] [--no-cache]
+                                          by register and velocity, soft ones
+                                          included: level, the strike's share
+                                          above 4 kHz in 0-50 ms, and 50-250 Hz
+                                          under the note's fundamental at
+                                          200-500 ms (DECISIONS.md 541)
   residuals [data] [preset.toml] [cache]  the whole residual census
   ab [data] [renders/salamander-ab]       A/B renders of both presets
 
@@ -193,6 +200,7 @@ fn run(args: Vec<String>) -> Exit {
         Some("stereo") => tools::stereo::run(rest()),
         Some("score") => tools::score::run(rest()),
         Some("brilliance") => tools::brilliance::run(rest()),
+        Some("register") => tools::register::run(rest()),
         Some("residuals") => tools::residuals::run(rest()),
         Some("ab") => tools::ab::run(rest()),
         Some("help") | Some("--help") | Some("-h") | None => {
