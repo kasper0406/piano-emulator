@@ -6,7 +6,9 @@
 //! shape; this is the driver. It renders every key of the compass and, at the
 //! thirty the library recorded, the recording of the same key and the same key
 //! out of the neighbouring velocity layer; measures the A-weighted energy of the
-//! note's head on the **mono fold-down**; and writes the shrunk, smoothed,
+//! note's head **per channel** (the mean of the two channels' energies, never
+//! the fold-down, which cancels a spaced pair's partials: `DECISIONS.md` 571);
+//! and writes the shrunk, smoothed,
 //! capped per-key level into `notes.partial_gains` through the field's own
 //! pinning, [`flatten_row`].
 //!
@@ -51,7 +53,7 @@ use piano_emulator::render::{render_to_buffer, RenderEvent};
 use piano_emulator::types::Event;
 use piano_tuner::cache;
 use piano_tuner::estimate::level::{LevelCurve, LevelPoint, MAX_LEVEL_DB};
-use piano_tuner::estimate::melody::a_weighted_db;
+use piano_tuner::estimate::melody::a_weighted_channels_db;
 use piano_tuner::estimate::shaping::{flatten_row, ShapingConfig};
 use piano_tuner::realism::VelocityLayers;
 use piano_tuner::sampler::SAMPLER_VERSION;
@@ -106,7 +108,7 @@ fn with_sampler<T>(
     })
 }
 
-fn render_engine(preset: &Preset, key: u8) -> Vec<f32> {
+fn render_engine(preset: &Preset, key: u8) -> Audio {
     let events = [RenderEvent::new(
         PREROLL_S as f32,
         Event::NoteOn {
@@ -121,14 +123,20 @@ fn render_engine(preset: &Preset, key: u8) -> Vec<f32> {
         vec![left[skip..].to_vec(), right[skip..].to_vec()],
     )
     .expect("the engine renders stereo")
-    .mono()
 }
 
 fn render_reference(sampler: &mut Sampler, key: u8, vel: u8) -> Result<Audio, piano_tuner::Error> {
     let events = [TimedEvent::new(0.0, SamplerEvent::NoteOn { key, vel })];
     let rendered = sampler.render(&events, RENDER_S + 0.2)?;
-    let mono = rendered.mono();
-    let onset = piano_tuner::detect_onset(&mono, SR);
+    // The onset on the channels' RMS, as every per-channel reader finds it.
+    let frames = rendered.channels.iter().map(Vec::len).min().unwrap_or(0);
+    let rms: Vec<f32> = (0..frames)
+        .map(|i| {
+            let e: f32 = rendered.channels.iter().map(|c| c[i] * c[i]).sum();
+            (e / rendered.channels.len() as f32).sqrt()
+        })
+        .collect();
+    let onset = piano_tuner::detect_onset(&rms, SR);
     let skip = (onset * SR).round() as usize;
     let frames = (RENDER_S * SR) as usize;
     let cut = |c: &Vec<f32>| -> Vec<f32> {
@@ -139,10 +147,14 @@ fn render_reference(sampler: &mut Sampler, key: u8, vel: u8) -> Result<Audio, pi
     Audio::new(SAMPLE_RATE, rendered.channels.iter().map(cut).collect())
 }
 
-/// The A-weighted energy of a note's head, dB.
-fn head_db(mono: &[f32]) -> f64 {
-    let n = ((HEAD_S * SR) as usize).min(mono.len());
-    a_weighted_db(&mono[..n], SR)
+/// The A-weighted energy of a note's head, dB, per channel.
+fn head_db(audio: &Audio) -> f64 {
+    let channels: Vec<&[f32]> = audio
+        .channels
+        .iter()
+        .map(|c| &c[..((HEAD_S * SR) as usize).min(c.len())])
+        .collect();
+    a_weighted_channels_db(&channels, SR)
 }
 
 fn note_name(key: u8) -> String {
@@ -188,7 +200,10 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let alt_velocity = layers.alternate(VELOCITY);
     let fingerprint = |what: &str, vel: u8| -> Result<cache::Fingerprint, piano_tuner::Error> {
         let mut k = cache::Fingerprint::new();
+        // The cut is made at an onset found on the channels' RMS (it was the
+        // fold-down's before `DECISIONS.md` 571), so the key says so.
         k.str(what)
+            .str("rms-onset")
             .u64(u64::from(SAMPLER_VERSION))
             .file(&sfz)?
             .u64(u64::from(SAMPLE_RATE))
@@ -201,7 +216,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
 
     println!(
         "per-key level: engine on {}, reference {}\n\
-         {} keys at velocity {VELOCITY}, A-weighted over the first {HEAD_S} s of the mono sum",
+         {} keys at velocity {VELOCITY}, A-weighted over the first {HEAD_S} s, per channel",
         preset_path.display(),
         sfz.display(),
         keys.len(),
@@ -220,7 +235,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 cache::audio(&path, || {
                     with_sampler(&sfz, |s| render_reference(s, key, vel))
                 })
-                .map(|a| head_db(&a.mono()))
+                .map(|a| head_db(&a))
             };
             let own = read("level", own_key, VELOCITY)?;
             let alt = read("level-alt", alt_key, alt_velocity)?;

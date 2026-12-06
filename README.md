@@ -633,10 +633,12 @@ adds the board that does: the shares of 2-4, 4-8 and 8-16 kHz over 0-30, 30-100 
 **every** key from C3 up, the unsampled ones against the reference player's transposition of their
 neighbour, gated on the same take-to-take floors in the treble's 2-4 and 4-8 kHz and the tenor's 4-8 kHz
 over the first 100 ms, with the top octave's 8-16 kHz and the tenor's 2-4 kHz as measured known
-gaps (`DECISIONS.md` 545). Every one of those boards folds the two channels down before it reads,
-and Salamander's spaced pair cancels partials there by up to 18 dB, so `register --presence` reads
-each recorded key **per channel** — its 1-2, 2-5, 5-8 and 8-16 kHz shares and its partials 2-4
-against its fundamental, over the strike and the sustain, per key and velocity — and gates the
+gaps (`DECISIONS.md` 545). Those boards first folded the two channels down before they read, and
+Salamander's spaced pair cancels partials there by up to 18 dB; every column of all three now reads
+**per channel** — each channel's power spectrum summed, the level the mean of the channels'
+energies, the onset found on their RMS (`DECISIONS.md` 571) — and so does `level`. `register
+--presence` reads each recorded key's 1-2, 2-5, 5-8 and 8-16 kHz shares and its partials 2-4
+against its fundamental, over the strike and the sustain, per key and velocity, and gates the
 strike's 2-5 kHz in tenor and treble (`DECISIONS.md` 564). The hand-voiced presets
 keep PR 7's values; there is nothing to measure them against.
 

@@ -1307,6 +1307,22 @@ pub fn a_weighted_db(window: &[f32], sample_rate: f64) -> f64 {
     10.0 * (sum / (n as f64 * window.len() as f64)).max(1e-30).log10()
 }
 
+/// [`a_weighted_db`] **per channel**: the mean of the channels' A-weighted
+/// energies over the same window, dB — what the loudspeakers radiate between
+/// them, which a spaced pair's fold-down misreads by the partials it cancels
+/// (`DECISIONS.md` 560, 571). NaN if any channel's window is not read.
+pub fn a_weighted_channels_db(channels: &[&[f32]], sample_rate: f64) -> f64 {
+    if channels.is_empty() {
+        return f64::NAN;
+    }
+    let mean = channels
+        .iter()
+        .map(|c| 10f64.powf(a_weighted_db(c, sample_rate) / 10.0))
+        .sum::<f64>()
+        / channels.len() as f64;
+    10.0 * mean.max(1e-30).log10()
+}
+
 /// IEC 61672 A-weighting as a power gain, normalised to unity at 1 kHz.
 fn a_weight(f: f64) -> f64 {
     let f2 = f * f;

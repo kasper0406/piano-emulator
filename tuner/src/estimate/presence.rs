@@ -161,7 +161,11 @@ pub fn partial_powers_db(
             .map(|&hz| {
                 let lo = ((((hz - reach) / bin_hz).ceil().max(0.0)) as usize).max(floor_bin);
                 let hi = (((hz + reach) / bin_hz).floor() as usize).min(half);
-                let energy: f64 = if lo <= hi { power[lo..=hi].iter().sum() } else { 0.0 };
+                let energy: f64 = if lo <= hi {
+                    power[lo..=hi].iter().sum()
+                } else {
+                    0.0
+                };
                 if energy.is_finite() {
                     10.0 * (energy.max(1e-30) / total_strike).log10()
                 } else {
@@ -322,7 +326,8 @@ mod tests {
                     .enumerate()
                     .map(|(k, (&a, &s))| {
                         let f = f0 * (k + 1) as f64;
-                        a * (-s * t).exp() * (std::f64::consts::TAU * f * t + phase * k as f64).sin()
+                        a * (-s * t).exp()
+                            * (std::f64::consts::TAU * f * t + phase * k as f64).sin()
                     })
                     .sum::<f64>() as f32
             })
@@ -347,8 +352,16 @@ mod tests {
         let at_centre = |k: usize| {
             20.0 * amp[k].log10() + 10.0 * (-2.0 * (sigma[k] - sigma[0]) * centre).exp().log10()
         };
-        assert!(((p[0][1] - p[0][0]) - at_centre(1)).abs() < 0.1, "{:?}", p[0]);
-        assert!(((p[0][2] - p[0][0]) - at_centre(2)).abs() < 0.1, "{:?}", p[0]);
+        assert!(
+            ((p[0][1] - p[0][0]) - at_centre(1)).abs() < 0.1,
+            "{:?}",
+            p[0]
+        );
+        assert!(
+            ((p[0][2] - p[0][0]) - at_centre(2)).abs() < 0.1,
+            "{:?}",
+            p[0]
+        );
         // each window's drop is the decay of the Hann-weighted mean power
         let weighted = |w: usize, sigma: f64| -> f64 {
             let (a, b) = WINDOWS_S[w];
@@ -366,7 +379,11 @@ mod tests {
         for w in 1..WINDOWS {
             for k in 0..3 {
                 let want = weighted(0, sigma[k]) - weighted(w, sigma[k]);
-                assert!((d[w - 1][k] - want).abs() < 0.2, "{w} {k}: {} vs {want}", d[w - 1][k]);
+                assert!(
+                    (d[w - 1][k] - want).abs() < 0.2,
+                    "{w} {k}: {} vs {want}",
+                    d[w - 1][k]
+                );
             }
         }
     }
@@ -384,13 +401,25 @@ mod tests {
         // partial 2 against partial 1, as the sum of the two channels' powers
         let want = 10.0 * ((0.3f64.powi(2) + 0.6f64.powi(2)) / (1.0f64 + 0.25)).log10();
         for w in 0..WINDOWS {
-            assert!((both[w][1] - both[w][0] - want).abs() < 0.2, "{w}: {:?} vs {want}", both[w]);
+            assert!(
+                (both[w][1] - both[w][0] - want).abs() < 0.2,
+                "{w}: {:?} vs {want}",
+                both[w]
+            );
         }
         let only_left = partial_powers_db(&[&left], &hz(f0, 2), f0, SR).expect("reads");
         assert!((only_left[0][1] - only_left[0][0] - want).abs() > 5.0);
-        let folded: Vec<f32> = left.iter().zip(&right).map(|(l, r)| 0.5 * (l + r)).collect();
+        let folded: Vec<f32> = left
+            .iter()
+            .zip(&right)
+            .map(|(l, r)| 0.5 * (l + r))
+            .collect();
         let mono = partial_powers_db(&[&folded], &hz(f0, 2), f0, SR).expect("reads");
-        assert!((mono[0][1] - mono[0][0] - want).abs() > 5.0, "the fold-down reads otherwise: {:?}", mono[0]);
+        assert!(
+            (mono[0][1] - mono[0][0] - want).abs() > 5.0,
+            "the fold-down reads otherwise: {:?}",
+            mono[0]
+        );
     }
 
     #[test]
@@ -422,13 +451,31 @@ mod tests {
         assert!(g[0] < 1.0 && (g[1] - 1.0).abs() < 1e-6, "{g:?}");
         // partial 1's later windows only repeat its strike error: no decay step
         assert!((s[0] - 1.0).abs() < 1e-6, "{s:?}");
-        assert!(s[1] > 1.0, "a partial that lasts too long decays faster: {s:?}");
-        let (_, s) = corrected_rows(&[], &[], &[vec![0.0], vec![-50.0], vec![-50.0]], &[vec![1.0], vec![1.0]], 1);
-        assert!((f64::from(s[0]).ln() + MAX_LOG_SIGMA_STEP).abs() < 1e-6, "{s:?}");
+        assert!(
+            s[1] > 1.0,
+            "a partial that lasts too long decays faster: {s:?}"
+        );
+        let (_, s) = corrected_rows(
+            &[],
+            &[],
+            &[vec![0.0], vec![-50.0], vec![-50.0]],
+            &[vec![1.0], vec![1.0]],
+            1,
+        );
+        assert!(
+            (f64::from(s[0]).ln() + MAX_LOG_SIGMA_STEP).abs() < 1e-6,
+            "{s:?}"
+        );
         // a partial too loud at the strike and not read later takes no decay
         // step: nothing later asked for one
         let nan = f64::NAN;
-        let (g, s) = corrected_rows(&[], &[], &[vec![6.0], vec![nan], vec![nan]], &[vec![10.0], vec![20.0]], 1);
+        let (g, s) = corrected_rows(
+            &[],
+            &[],
+            &[vec![6.0], vec![nan], vec![nan]],
+            &[vec![10.0], vec![20.0]],
+            1,
+        );
         assert!(g[0] < 1.0 && (s[0] - 1.0).abs() < 1e-6, "{g:?} {s:?}");
     }
 

@@ -10,7 +10,7 @@
 //! every measured preset and every standing gate stayed green, because each of
 //! them is exactly what no gate measured:
 //!
-//! * **level by register, across velocities** — the mono energy of the first
+//! * **level by register, across velocities** — the energy of the first
 //!   [`LEVEL_S`] of the note, engine minus recording, with each velocity's
 //!   common offset (the two instruments' master gains *and* velocity laws,
 //!   nobody's error — [`Board::dynamics`] reports it) taken out as the median
@@ -180,7 +180,8 @@ impl Register {
 /// The three columns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Statistic {
-    /// Mono energy over [`LEVEL_S`], dB, common offset removed.
+    /// Energy over [`LEVEL_S`], the mean of the channels', dB, common offset
+    /// removed.
     Level,
     /// Share of the band above [`STRIKE_SPLIT_HZ`] over [`STRIKE_S`], dB.
     StrikeHf,
@@ -265,29 +266,65 @@ fn db(x: f64) -> f64 {
     10.0 * x.max(1e-30).log10()
 }
 
-/// `mono` over a window in seconds, or `None` when the clip ends before the
-/// window does: a short window is not read rather than read short.
-fn window(mono: &[f32], sample_rate: f64, (a, b): (f64, f64)) -> Option<&[f32]> {
+/// Every channel over a window in seconds, or `None` when the clip ends before
+/// the window does: a short window is not read rather than read short.
+fn window<C: AsRef<[f32]>>(
+    channels: &[C],
+    sample_rate: f64,
+    (a, b): (f64, f64),
+) -> Option<Vec<&[f32]>> {
     let lo = (a * sample_rate) as usize;
     let hi = (b * sample_rate) as usize;
-    (hi <= mono.len()).then(|| &mono[lo..hi])
+    let n = channels.iter().map(|c| c.as_ref().len()).min()?;
+    (hi <= n).then(|| channels.iter().map(|c| &c.as_ref()[lo..hi]).collect())
 }
 
-/// The Hann-windowed power spectrum of `x`, DC first, with the bin spacing.
-fn power(x: &[f32], sample_rate: f64) -> (Vec<f64>, f64) {
-    let n = x.len().max(2);
-    let mut buf: Vec<Complex<f64>> = (0..n)
+/// The Hann-windowed power spectrum of a window, DC first, with the bin
+/// spacing: **each channel's** power spectrum, summed. Never the fold-down,
+/// which cancels a spaced pair's partials (`DECISIONS.md` 560, 571).
+fn power(channels: &[&[f32]], sample_rate: f64) -> (Vec<f64>, f64) {
+    let n = channels.iter().map(|c| c.len()).max().unwrap_or(0).max(2);
+    let fft = FftPlanner::new().plan_fft_forward(n);
+    let half = n / 2 + 1;
+    let mut p = vec![0.0f64; half];
+    for x in channels {
+        let mut buf: Vec<Complex<f64>> = (0..n)
+            .map(|i| {
+                let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos();
+                Complex::new(f64::from(x.get(i).copied().unwrap_or(0.0)) * w, 0.0)
+            })
+            .collect();
+        fft.process(&mut buf);
+        for (acc, c) in p.iter_mut().zip(&buf[..half]) {
+            *acc += c.norm_sqr();
+        }
+    }
+    (p, sample_rate / n as f64)
+}
+
+/// Where a note starts, in frames: the crate's detector on the RMS of every
+/// channel's energy, so that a partial one channel cancels still counts, and
+/// the same detector whichever side is read.
+fn onset_frames<C: AsRef<[f32]>>(channels: &[C], sample_rate: f64) -> usize {
+    let n = channels.iter().map(|c| c.as_ref().len()).min().unwrap_or(0);
+    if n == 0 {
+        return 0;
+    }
+    let rms: Vec<f32> = (0..n)
         .map(|i| {
-            let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos();
-            Complex::new(f64::from(x.get(i).copied().unwrap_or(0.0)) * w, 0.0)
+            let e: f32 = channels.iter().map(|c| c.as_ref()[i] * c.as_ref()[i]).sum();
+            (e / channels.len() as f32).sqrt()
         })
         .collect();
-    FftPlanner::new().plan_fft_forward(n).process(&mut buf);
-    let half = n / 2 + 1;
-    (
-        buf[..half].iter().map(|c| c.norm_sqr()).collect(),
-        sample_rate / n as f64,
-    )
+    ((detect_onset(&rms, sample_rate) * sample_rate).round() as usize).min(n)
+}
+
+/// Every channel from frame `skip` on.
+fn from<C: AsRef<[f32]>>(channels: &[C], skip: usize) -> Vec<&[f32]> {
+    channels
+        .iter()
+        .map(|c| &c.as_ref()[skip.min(c.as_ref().len())..])
+        .collect()
 }
 
 fn band(p: &[f64], spacing: f64, lo: f64, hi: f64) -> f64 {
@@ -304,11 +341,11 @@ fn band(p: &[f64], spacing: f64, lo: f64, hi: f64) -> f64 {
 /// The share of `lo..hi` in the whole band of a window, dB; NaN for a window
 /// that is missing or silent, which is a cell not read and not a reading of
 /// minus infinity.
-fn share(x: Option<&[f32]>, sample_rate: f64, lo: f64, hi: f64) -> f64 {
+fn share(x: Option<Vec<&[f32]>>, sample_rate: f64, lo: f64, hi: f64) -> f64 {
     let Some(x) = x else {
         return f64::NAN;
     };
-    let (p, spacing) = power(x, sample_rate);
+    let (p, spacing) = power(&x, sample_rate);
     let whole = band(&p, spacing, FLOOR_HZ, sample_rate / 2.0 + 1.0);
     if whole > 0.0 {
         db(band(&p, spacing, lo, hi) / whole)
@@ -317,14 +354,18 @@ fn share(x: Option<&[f32]>, sample_rate: f64, lo: f64, hi: f64) -> f64 {
     }
 }
 
-/// Reads one note of `key` whose onset is the first sample of `mono`. A
-/// statistic whose window runs past the clip, or is silent, reads NaN and is
-/// left out of every mean and count.
-pub fn read(mono: &[f32], sample_rate: f64, key: u8) -> Reading {
-    let level = window(mono, sample_rate, LEVEL_S).map_or(f64::NAN, |head| {
+/// Reads one note of `key` whose onset is the first frame of `channels`, **per
+/// channel**: the level is the mean of the channels' energies and a share is
+/// taken of the sum of their power spectra, never of the fold-down
+/// (`DECISIONS.md` 571). A statistic whose window runs past the clip, or is
+/// silent, reads NaN and is left out of every mean and count.
+pub fn read<C: AsRef<[f32]>>(channels: &[C], sample_rate: f64, key: u8) -> Reading {
+    let level = window(channels, sample_rate, LEVEL_S).map_or(f64::NAN, |head| {
         let energy = head
             .iter()
-            .map(|&x| f64::from(x) * f64::from(x))
+            .map(|c| {
+                c.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / c.len().max(1) as f64
+            })
             .sum::<f64>()
             / head.len().max(1) as f64;
         if energy > 0.0 {
@@ -337,23 +378,22 @@ pub fn read(mono: &[f32], sample_rate: f64, key: u8) -> Reading {
     Reading {
         level_db: level,
         strike_hf_db: share(
-            window(mono, sample_rate, STRIKE_S),
+            window(channels, sample_rate, STRIKE_S),
             sample_rate,
             STRIKE_SPLIT_HZ,
             nyquist,
         ),
         body_db: body_band(key).map_or(f64::NAN, |(lo, hi)| {
-            share(window(mono, sample_rate, BODY_S), sample_rate, lo, hi)
+            share(window(channels, sample_rate, BODY_S), sample_rate, lo, hi)
         }),
     }
 }
 
 /// Reads one note from wherever its onset is, by the crate's own detector
-/// ([`detect_onset`]), applied the same way to both sides.
-pub fn read_from_onset(mono: &[f32], sample_rate: f64, key: u8) -> Reading {
-    let onset = detect_onset(mono, sample_rate);
-    let skip = ((onset * sample_rate).round() as usize).min(mono.len());
-    read(&mono[skip..], sample_rate, key)
+/// ([`detect_onset`]) on the channels' RMS, applied the same way to both sides.
+pub fn read_from_onset<C: AsRef<[f32]>>(channels: &[C], sample_rate: f64, key: u8) -> Reading {
+    let skip = onset_frames(channels, sample_rate);
+    read(&from(channels, skip), sample_rate, key)
 }
 
 /// One recorded key at one velocity: the engine, the recording, and the
@@ -694,7 +734,7 @@ fn measure_with(
         engine_cache,
         reference_cached,
         (RENDER_S, REFERENCE_S),
-        |audio, sr, key| read_from_onset(&audio.mono(), sr, key),
+        |audio, sr, key| read_from_onset(&audio.channels, sr, key),
     )?
     .into_iter()
     .map(|(key, velocity, [engine, recording, take])| Cell {
@@ -801,11 +841,7 @@ fn render_cells<R: Send>(
                         let take = reference(layers.alternate(velocity))?;
                         let engine: Audio = engine_cache
                             .note(preset, NoteSpec::new(key, velocity, engine_s, PREROLL));
-                        out.push((
-                            key,
-                            velocity,
-                            [reader(&engine, sr, key), recording, take],
-                        ));
+                        out.push((key, velocity, [reader(&engine, sr, key), recording, take]));
                     }
                     Ok(out)
                 })
@@ -852,17 +888,17 @@ pub struct UpperReading {
 }
 
 /// Reads one note's upper bands from wherever its onset is, by the same
-/// detector and the same Hann-windowed share as the strike column.
-pub fn read_upper(mono: &[f32], sample_rate: f64, _key: u8) -> UpperReading {
-    let onset = detect_onset(mono, sample_rate);
-    let skip = ((onset * sample_rate).round() as usize).min(mono.len());
-    let mono = &mono[skip..];
+/// detector and the same Hann-windowed share as the strike column: per
+/// channel, each channel's power spectrum summed.
+pub fn read_upper<C: AsRef<[f32]>>(channels: &[C], sample_rate: f64, _key: u8) -> UpperReading {
+    let skip = onset_frames(channels, sample_rate);
+    let channels = from(channels, skip);
     UpperReading {
         share_db: std::array::from_fn(|b| {
             let (lo, hi) = UPPER_BANDS_HZ[b];
             std::array::from_fn(|w| {
                 share(
-                    window(mono, sample_rate, UPPER_WINDOWS_S[w]),
+                    window(&channels, sample_rate, UPPER_WINDOWS_S[w]),
                     sample_rate,
                     lo,
                     hi,
@@ -1234,7 +1270,7 @@ fn measure_upper_with(
         engine_cache,
         reference_cached,
         (RENDER_S, REFERENCE_S),
-        |audio, sr, key| read_upper(&audio.mono(), sr, key),
+        |audio, sr, key| read_upper(&audio.channels, sr, key),
     )?
     .into_iter()
     .map(|(key, velocity, [engine, recording, take])| UpperCell {
@@ -1398,7 +1434,10 @@ pub fn read_presence_channels(channels: &[&[f32]], sample_rate: f64, key: u8) ->
             let centre = k * f0;
             let reach = PRESENCE_SEARCH_F0 * f0;
             let bin = |f: f64| ((f / spacing).round().max(0.0) as usize).min(half);
-            let (s0, s1) = (bin(centre - reach), bin(centre + reach).max(bin(centre - reach)));
+            let (s0, s1) = (
+                bin(centre - reach),
+                bin(centre + reach).max(bin(centre - reach)),
+            );
             let peak = (s0..=s1)
                 .max_by(|&x, &y| p[x].partial_cmp(&p[y]).unwrap_or(std::cmp::Ordering::Equal))
                 .unwrap_or(s0);
@@ -1493,13 +1532,19 @@ impl PresenceBoard {
     }
 
     /// (mean |error|, signed mean, mean |take error|, cells read).
-    pub fn stats(&self, register: Register, key: Option<u8>, column: usize) -> (f64, f64, f64, usize) {
+    pub fn stats(
+        &self,
+        register: Register,
+        key: Option<u8>,
+        column: usize,
+    ) -> (f64, f64, f64, usize) {
         let cells: Vec<&PresenceCell> = self.select(register, key, column).collect();
         let n = cells.len();
         if n == 0 {
             return (f64::NAN, f64::NAN, f64::NAN, 0);
         }
-        let m = |f: &dyn Fn(&PresenceCell) -> f64| cells.iter().map(|c| f(c)).sum::<f64>() / n as f64;
+        let m =
+            |f: &dyn Fn(&PresenceCell) -> f64| cells.iter().map(|c| f(c)).sum::<f64>() / n as f64;
         (
             m(&|c| Self::error(c, column).abs()),
             m(&|c| Self::error(c, column)),
@@ -1584,8 +1629,11 @@ impl PresenceBoard {
                 let _ = writeln!(s);
             }
         }
-        let gated: Vec<(Register, usize)> =
-            self.verdicts().iter().map(|v| (v.register, v.column)).collect();
+        let gated: Vec<(Register, usize)> = self
+            .verdicts()
+            .iter()
+            .map(|v| (v.register, v.column))
+            .collect();
         let _ = writeln!(
             s,
             "\nby register: mean |engine - recording| over keys and velocities (signed mean), \
@@ -1692,33 +1740,59 @@ mod tests {
     #[test]
     fn the_strike_share_is_the_energy_above_the_split() {
         // Equal amplitudes at 1 kHz and 8 kHz: half the energy is above 4 kHz.
-        let r = read(&tone(&[(1_000.0, 0.5), (8_000.0, 0.5)], 0.6), SR, 72);
+        let r = read(&[tone(&[(1_000.0, 0.5), (8_000.0, 0.5)], 0.6)], SR, 72);
         assert!((r.strike_hf_db - db(0.5)).abs() < 0.1, "{r:?}");
         // Nothing above the split reads as a very small share, not as zero.
-        let r = read(&tone(&[(1_000.0, 0.5)], 0.6), SR, 72);
+        let r = read(&[tone(&[(1_000.0, 0.5)], 0.6)], SR, 72);
         assert!(r.strike_hf_db < -60.0, "{r:?}");
+    }
+
+    #[test]
+    fn a_spaced_pair_is_read_per_channel_and_not_on_its_fold_down() {
+        // 1 kHz in antiphase on the two channels, 6 kHz in phase at the same
+        // amplitude: each loudspeaker carries half its energy above 4 kHz,
+        // while the fold-down cancels the 1 kHz and reads all of it there.
+        let left = tone(&[(1_000.0, 0.5), (6_000.0, 0.5)], 0.6);
+        let right = tone(&[(1_000.0, -0.5), (6_000.0, 0.5)], 0.6);
+        let pair = read(&[&left[..], &right[..]], SR, 72);
+        assert!((pair.strike_hf_db - db(0.5)).abs() < 0.1, "{pair:?}");
+        let fold: Vec<f32> = left
+            .iter()
+            .zip(&right)
+            .map(|(l, r)| 0.5 * (l + r))
+            .collect();
+        assert!(read(&[fold], SR, 72).strike_hf_db > -0.5);
+        // The level is the mean of the channels' energies: the pair reads the
+        // energy of either channel, the fold-down half of it.
+        let one = read(&[&left[..]], SR, 72);
+        assert!(
+            (pair.level_db - one.level_db).abs() < 1e-6,
+            "{pair:?} {one:?}"
+        );
+        let upper = read_upper(&[&left[..], &right[..]], SR, 72);
+        assert!((upper.share_db[1][0] - db(0.5)).abs() < 0.5, "{upper:?}");
     }
 
     #[test]
     fn the_body_share_is_the_band_under_the_note() {
         // 100 Hz at a tenth of the amplitude of 500 Hz: -20 dB of the energy.
-        let r = read(&tone(&[(100.0, 0.05), (500.0, 0.5)], 0.6), SR, 72);
+        let r = read(&[tone(&[(100.0, 0.05), (500.0, 0.5)], 0.6)], SR, 72);
         assert!((r.body_db - (db(0.01) - db(1.01))).abs() < 0.1, "{r:?}");
     }
 
     #[test]
     fn a_window_past_the_clip_or_a_silent_one_is_not_read() {
         // 0.3 s: the strike window is there, the level and body windows are not.
-        let r = read(&tone(&[(1_000.0, 0.5), (8_000.0, 0.5)], 0.3), SR, 72);
+        let r = read(&[tone(&[(1_000.0, 0.5), (8_000.0, 0.5)], 0.3)], SR, 72);
         assert!(r.strike_hf_db.is_finite() && r.level_db.is_nan() && r.body_db.is_nan());
-        let r = read(&vec![0.0; (0.6 * SR) as usize], SR, 72);
+        let r = read(&[vec![0.0; (0.6 * SR) as usize]], SR, 72);
         assert!(r.level_db.is_nan() && r.strike_hf_db.is_nan() && r.body_db.is_nan());
     }
 
     #[test]
     fn a_silent_render_drops_out_of_the_board_without_a_panic() {
-        let heard = read(&tone(&[(1_000.0, 0.5), (8_000.0, 0.1)], 0.6), SR, 72);
-        let silent = read(&vec![0.0; (0.6 * SR) as usize], SR, 72);
+        let heard = read(&[tone(&[(1_000.0, 0.5), (8_000.0, 0.1)], 0.6)], SR, 72);
+        let silent = read(&[vec![0.0; (0.6 * SR) as usize]], SR, 72);
         let cell = |key, engine| Cell {
             key,
             velocity: 60,
@@ -1743,9 +1817,9 @@ mod tests {
         // fundamental is not counted and 100 Hz is.
         let (lo, hi) = body_band(52).expect("E3 has a band under it");
         assert!(lo == BODY_BAND.0 && (hi - 164.81 * 2f64.powf(-1.0 / 3.0)).abs() < 0.1);
-        let r = read(&tone(&[(164.81, 0.5)], 0.6), SR, 52);
+        let r = read(&[tone(&[(164.81, 0.5)], 0.6)], SR, 52);
         assert!(r.body_db < -40.0, "{r:?}");
-        let r = read(&tone(&[(100.0, 0.05), (164.81, 0.5)], 0.6), SR, 52);
+        let r = read(&[tone(&[(100.0, 0.05), (164.81, 0.5)], 0.6)], SR, 52);
         assert!((r.body_db - (db(0.01) - db(1.01))).abs() < 0.1, "{r:?}");
         // From E4 up the whole 50-250 Hz band is under the note; at C4 it
         // stops at 208 Hz.
@@ -1754,14 +1828,14 @@ mod tests {
         // In the low bass there is no band under the note, and the cell is
         // not read rather than read as something.
         assert_eq!(body_band(33), None);
-        assert!(read(&tone(&[(55.0, 0.5)], 0.6), SR, 33).body_db.is_nan());
+        assert!(read(&[tone(&[(55.0, 0.5)], 0.6)], SR, 33).body_db.is_nan());
     }
 
     #[test]
     fn the_level_is_scale_equivariant_and_the_shares_are_scale_invariant() {
         let x = tone(&[(220.0, 0.3), (5_000.0, 0.05), (120.0, 0.02)], 0.6);
         let y: Vec<f32> = x.iter().map(|v| v * 0.5).collect();
-        let (a, b) = (read(&x, SR, 60), read(&y, SR, 60));
+        let (a, b) = (read(&[&x[..]], SR, 60), read(&[&y[..]], SR, 60));
         assert!((a.level_db - b.level_db - db(4.0)).abs() < 1e-6);
         assert!((a.strike_hf_db - b.strike_hf_db).abs() < 1e-9);
         assert!((a.body_db - b.body_db).abs() < 1e-9);
@@ -1863,7 +1937,7 @@ mod tests {
             };
             (0.5 * (2.0 * std::f64::consts::PI * 1_000.0 * t).sin() + hf) as f32
         }));
-        let r = read_upper(&x, SR, 72);
+        let r = read_upper(&[&x[..]], SR, 72);
         // 4-8 kHz in 0-30 ms: -20 dB of the window, within the Hann's taper.
         assert!((r.share_db[1][0] - db(0.01 / 1.01)).abs() < 1.0, "{r:?}");
         // Nothing there after 30 ms, and nothing in 2-4 kHz at any time.

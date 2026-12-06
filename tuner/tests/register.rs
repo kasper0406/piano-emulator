@@ -248,7 +248,7 @@ fn the_fitted_board_decay_holds_the_body_band_closer_than_the_old_one() {
 }
 
 #[test]
-#[ignore = "DECISIONS.md 538/541 known gap: the share of the band under the note at 200-500 ms reads about -5.9 dB in the treble against a bar of 1.6 and -3.9 in the tenor against 1.5 on the shipped preset. fdn_t60_lf 0.8 s reads this column closed, but only by averaging a 31-125 Hz still short with a 125-250 Hz 9 dB over; the residual is the shape of the board's low band. Run with --ignored --release to read the current distance"]
+#[ignore = "DECISIONS.md 538/541 known gap: the share of the band under the note at 200-500 ms reads about -5.5 dB in the treble against a bar of 1.4 and -2.5 in the tenor against 1.4 on the shipped preset, per channel (DECISIONS.md 571; -5.9 and -3.9 on the fold-down it was first read on). fdn_t60_lf 0.8 s reads this column closed, but only by averaging a 31-125 Hz still short with a 125-250 Hz 9 dB over; the residual is the shape of the board's low band. Run with --ignored --release to read the current distance"]
 fn the_body_band_under_the_note_is_inside_its_bar() {
     let Some(board) = shipped() else {
         eprintln!("no data/salamander in this tree; skipping the body-band gap");
@@ -424,13 +424,13 @@ fn the_upper_band_gate_fails_on_rows_that_carry_no_colour() {
 }
 
 #[test]
-#[ignore = "DECISIONS.md 545 known gap: the top octave's 8-16 kHz reads about +3.4 dB over 30-100 ms and +4.0 over 100-500 ms against bars of 1.6 and 1.5 on the shipped preset (+10.8 and +14.9 before the colour stage), growing with velocity: the recordings' upper partials there fall 15-25 dB in the first 100 ms and the engine's 5-10, and no stage fits a decay row above F#6. Run with --ignored --release to read the current distance"]
+#[ignore = "DECISIONS.md 545 known gap: the top octave's 8-16 kHz reads about -1.5 dB over 30-100 ms and +5.6 over 100-500 ms against bars of 1.5 and 1.6 on the shipped preset, per channel (DECISIONS.md 571-573; +10.8 and +14.9 on the fold-down before the colour stage), growing with velocity: the recordings' upper partials there fall 15-25 dB in the first 100 ms and the engine's 5-10, and no stage fits a decay row above F#6. Run with --ignored --release to read the current distance"]
 fn the_top_octaves_upper_band_is_inside_its_bar() {
     known_gap(Register::Top);
 }
 
 #[test]
-#[ignore = "DECISIONS.md 545 known gap: the tenor's 2-4 kHz reads about -5.2 dB over 0-30 ms and -5.8 over 30-100 ms against bars of 3.0, on recorded and unsampled keys alike and unchanged by the colour stage, which closes from C5 up. Run with --ignored --release to read the current distance"]
+#[ignore = "DECISIONS.md 545 known gap: the tenor's 2-4 kHz read about -5.2 dB over 0-30 ms and -5.8 over 30-100 ms against bars of 3.0 on the fold-down before the presence stage; per channel on the shipped preset it reads -1.2 and -0.6 against 3.0 and 2.9, inside (DECISIONS.md 573), and is left ignored for the owner to promote. Run with --ignored --release to read the current distance"]
 fn the_tenors_2_to_4_khz_is_inside_its_bar() {
     known_gap(Register::Tenor);
 }
@@ -462,7 +462,10 @@ fn known_gap(register: Register) {
 fn without_presence_rows(mut preset: Preset) -> Preset {
     for key in PRESENCE_LOWEST_KEY..=piano_emulator::types::HIGHEST_KEY {
         let i = usize::from(key - 21);
-        for table in [&mut preset.notes.partial_gains, &mut preset.notes.partial_sigma_scale] {
+        for table in [
+            &mut preset.notes.partial_gains,
+            &mut preset.notes.partial_sigma_scale,
+        ] {
             if let Some(row) = table.get_mut(i) {
                 row.clear();
             }
@@ -526,7 +529,11 @@ fn every_recorded_keys_strike_presence_is_inside_its_bar() {
             .count();
         assert_eq!(v.read, cells, "{}\n{report}", presence_line(v));
     }
-    let failed: Vec<String> = verdicts.iter().filter(|v| !v.pass).map(presence_line).collect();
+    let failed: Vec<String> = verdicts
+        .iter()
+        .filter(|v| !v.pass)
+        .map(presence_line)
+        .collect();
     assert!(failed.is_empty(), "{}\n{report}", failed.join("\n"));
 }
 
@@ -560,7 +567,7 @@ fn the_presence_gate_fails_on_the_engines_own_colour() {
 }
 
 #[test]
-#[ignore = "DECISIONS.md 564 known gap: the 2-5 kHz share of the sustain (200-1000 ms) reads a mean |engine - recording| of 5.87 dB in the tenor and 4.39 in the treble against bars of 2.25 and 1.76 (signed -4.86 and -0.21): one gain and one rate per partial cannot follow the recordings' decay shape, and one row cannot follow the engine's velocity law of colour (darker than the recording at soft velocities, brighter at loud). Run with --ignored --release to read the current distance"]
+#[ignore = "DECISIONS.md 564 known gap: the 2-5 kHz share of the sustain (200-1000 ms) reads a mean |engine - recording| of 5.88 dB in the tenor and 4.41 in the treble against bars of 2.25 and 1.76 (signed -4.89 and -0.26): one gain and one rate per partial cannot follow the recordings' decay shape, and one row cannot follow the engine's velocity law of colour (darker than the recording at soft velocities, brighter at loud). Run with --ignored --release to read the current distance"]
 fn every_recorded_keys_sustain_presence_is_inside_its_bar() {
     let Some(board) = shipped_presence() else {
         eprintln!("no data/salamander in this tree; skipping the known gap");

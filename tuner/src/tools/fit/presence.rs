@@ -41,7 +41,7 @@ use rayon::prelude::*;
 use piano_emulator::render::{render_to_buffer, RenderEvent};
 use piano_emulator::types::Event;
 use piano_tuner::estimate::colour::bracketing;
-use piano_tuner::estimate::melody::a_weighted_db;
+use piano_tuner::estimate::melody::a_weighted_channels_db;
 use piano_tuner::estimate::presence::{
     corrected_rows, drops, errors, interpolated, mean_rows, partial_powers_db, LOWEST_CLOSED_KEY,
     MAX_PARTIAL_HZ, PASSES, VELOCITIES, WINDOWS, WINDOWS_S,
@@ -55,8 +55,8 @@ use piano_tuner::{audio, detect_onset, SampleLibrary, SAMPLE_RATE};
 
 const SR: f64 = SAMPLE_RATE as f64;
 
-/// The level stage's own velocity, window and fold-down, so that the level
-/// this stage pins is the number that stage wrote.
+/// The level stage's own velocity, window and per-channel reading, so that the
+/// level this stage pins is the number that stage wrote.
 const LEVEL_VELOCITY: u8 = piano_tuner::realism::ODE_MELODY_VEL;
 const LEVEL_HEAD_S: f64 = 0.45;
 
@@ -138,7 +138,9 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
                 VELOCITIES
                     .iter()
                     .enumerate()
-                    .map(|(v, _)| interpolated(key, (lo, &powers_of(lo)[v]), (hi, &powers_of(hi)[v]), cells))
+                    .map(|(v, _)| {
+                        interpolated(key, (lo, &powers_of(lo)[v]), (hi, &powers_of(hi)[v]), cells)
+                    })
                     .collect()
             };
             Some(Closure {
@@ -209,8 +211,14 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
                 .iter()
                 .flatten()
                 .filter_map(|(e, _)| {
-                    let read: Vec<f64> = e[w].iter().take(6).copied().filter(|x| x.is_finite()).collect();
-                    (!read.is_empty()).then(|| read.iter().map(|x| x.abs()).sum::<f64>() / read.len() as f64)
+                    let read: Vec<f64> = e[w]
+                        .iter()
+                        .take(6)
+                        .copied()
+                        .filter(|x| x.is_finite())
+                        .collect();
+                    (!read.is_empty())
+                        .then(|| read.iter().map(|x| x.abs()).sum::<f64>() / read.len() as f64)
                 })
                 .collect();
             v.iter().sum::<f64>() / v.len().max(1) as f64
@@ -229,7 +237,10 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
                 .map(|(a, b)| format!("{:.0}-{:.0}", a * 1000.0, b * 1000.0))
                 .collect::<Vec<_>>()
                 .join("/"),
-            (0..WINDOWS).map(|w| format!("{:.2}", summary(w))).collect::<Vec<_>>().join(" ")
+            (0..WINDOWS)
+                .map(|w| format!("{:.2}", summary(w)))
+                .collect::<Vec<_>>()
+                .join(" ")
         );
         if pass == PASSES {
             report(&closures, &measured);
@@ -255,7 +266,10 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
                 continue;
             }
             let scale = 10f64.powf(-(level - c.level_db) / 20.0) as f32;
-            let row = preset.notes.partial_gains[c.index].iter().map(|g| g * scale).collect();
+            let row = preset.notes.partial_gains[c.index]
+                .iter()
+                .map(|g| g * scale)
+                .collect();
             preset.notes.partial_gains[c.index] = clamp(row, MIN_PARTIAL_GAIN, MAX_PARTIAL_GAIN);
         }
     }
@@ -310,7 +324,11 @@ fn report(closures: &[Closure], measured: &[Option<(Powers, [Vec<f64>; 2])>]) {
     );
     for (c, m) in closures.iter().zip(measured) {
         let Some((e, _)) = m else {
-            println!("{:>5}  {}   not read", c.key, if c.recorded { "yes" } else { " - " });
+            println!(
+                "{:>5}  {}   not read",
+                c.key,
+                if c.recorded { "yes" } else { " - " }
+            );
             continue;
         };
         let cells = |w: usize| -> String {
@@ -401,10 +419,13 @@ fn render(engine: &piano_emulator::preset::Preset, key: u8, vel: u8) -> Vec<Vec<
         .map(|(&l, &r)| (0.5 * (l * l + r * r)).sqrt())
         .collect();
     let start = (detect_onset(&power, SR) * SR).round() as usize;
-    vec![left[start.min(left.len())..].to_vec(), right[start.min(right.len())..].to_vec()]
+    vec![
+        left[start.min(left.len())..].to_vec(),
+        right[start.min(right.len())..].to_vec(),
+    ]
 }
 
-/// Each key's level as the level stage reads it.
+/// Each key's level as the level stage reads it: A-weighted, per channel.
 fn levels_of(engine: &piano_emulator::preset::Preset, closures: &[Closure]) -> Vec<f64> {
     closures
         .par_iter()
@@ -419,14 +440,12 @@ fn levels_of(engine: &piano_emulator::preset::Preset, closures: &[Closure]) -> V
             let (left, right) =
                 render_to_buffer(engine, &events, (PREROLL_S + LEVEL_HEAD_S + 0.05) as f32);
             let skip = (PREROLL_S * SR) as usize;
-            let mono: Vec<f32> = left
-                .iter()
-                .zip(&right)
-                .skip(skip)
-                .map(|(&l, &r)| 0.5 * (l + r))
-                .collect();
-            let n = ((LEVEL_HEAD_S * SR) as usize).min(mono.len());
-            a_weighted_db(&mono[..n], SR)
+            let cut = |c: &[f32]| -> Vec<f32> {
+                let c = &c[skip.min(c.len())..];
+                c[..((LEVEL_HEAD_S * SR) as usize).min(c.len())].to_vec()
+            };
+            let (l, r) = (cut(&left), cut(&right));
+            a_weighted_channels_db(&[&l, &r], SR)
         })
         .collect()
 }
