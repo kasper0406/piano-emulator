@@ -43,8 +43,8 @@ use piano_emulator::types::Event;
 use piano_tuner::estimate::colour::bracketing;
 use piano_tuner::estimate::melody::a_weighted_channels_db;
 use piano_tuner::estimate::presence::{
-    corrected_rows, drops, errors, interpolated, mean_rows, partial_powers_db, LOWEST_CLOSED_KEY,
-    MAX_PARTIAL_HZ, PASSES, VELOCITIES, WINDOWS, WINDOWS_S,
+    corrected_rows, drops, errors, gap_hz, interpolated, mean_rows, partial_powers_db,
+    LOWEST_CLOSED_KEY, MAX_PARTIAL_HZ, PASSES, VELOCITIES, WINDOWS, WINDOWS_S,
 };
 use piano_tuner::estimate::shaping::MAX_ROW_CELLS;
 use piano_tuner::preset::{
@@ -76,6 +76,8 @@ struct Closure {
     partial_hz: Vec<f64>,
     /// Per velocity of [`VELOCITIES`], the target powers.
     target: Vec<Powers>,
+    /// The same, read between the target's partials: its noise beside each.
+    noise: Vec<Powers>,
     level_db: f64,
     before: (Vec<f32>, Vec<f32>),
 }
@@ -89,11 +91,12 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
 
     // The recordings, read once: per channel, at each velocity's own layer.
     let declared: Vec<u8> = library.keys().collect();
-    let recorded: Vec<(u8, Vec<Powers>)> = declared
+    // Each velocity's (partials, noise beside them).
+    let recorded: Vec<(u8, Vec<(Powers, Powers)>)> = declared
         .par_iter()
         .filter_map(|&key| {
             let (f0, partial_hz) = partials(preset, &engine, key)?;
-            let per_velocity: Option<Vec<Powers>> = VELOCITIES
+            let per_velocity: Option<Vec<(Powers, Powers)>> = VELOCITIES
                 .iter()
                 .map(|&v| {
                     let sample = library
@@ -108,7 +111,7 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
         })
         .collect();
     let recorded_keys: Vec<u8> = recorded.iter().map(|r| r.0).collect();
-    let powers_of = |key: u8| -> &Vec<Powers> {
+    let powers_of = |key: u8| -> &Vec<(Powers, Powers)> {
         &recorded
             .iter()
             .find(|r| r.0 == key)
@@ -123,7 +126,10 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
             let (f0, partial_hz) = partials(preset, &engine, key)?;
             let cells = partial_hz.len();
             let recorded = declared.contains(&key);
-            let target: Vec<Powers> = if recorded {
+            let take = |p: &Powers| -> Powers {
+                std::array::from_fn(|w| p[w].iter().copied().take(cells).collect())
+            };
+            let (target, noise): (Vec<Powers>, Vec<Powers>) = if recorded {
                 // A declared key whose recording did not read is left alone:
                 // its rows are never overwritten from a neighbour.
                 if !recorded_keys.contains(&key) {
@@ -131,17 +137,19 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
                 }
                 powers_of(key)
                     .iter()
-                    .map(|p| std::array::from_fn(|w| p[w].iter().copied().take(cells).collect()))
-                    .collect()
+                    .map(|(p, n)| (take(p), take(n)))
+                    .unzip()
             } else {
                 let (lo, hi) = bracketing(&recorded_keys, key)?;
-                VELOCITIES
-                    .iter()
-                    .enumerate()
-                    .map(|(v, _)| {
-                        interpolated(key, (lo, &powers_of(lo)[v]), (hi, &powers_of(hi)[v]), cells)
+                (0..VELOCITIES.len())
+                    .map(|v| {
+                        let (a, b) = (&powers_of(lo)[v], &powers_of(hi)[v]);
+                        (
+                            interpolated(key, (lo, &a.0), (hi, &b.0), cells),
+                            interpolated(key, (lo, &a.1), (hi, &b.1), cells),
+                        )
                     })
-                    .collect()
+                    .unzip()
             };
             Some(Closure {
                 key,
@@ -150,6 +158,7 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
                 f0,
                 partial_hz,
                 target,
+                noise,
                 level_db: f64::NAN,
                 before: (
                     preset.notes.partial_gains[index].clone(),
@@ -190,7 +199,7 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
                     let Some(p) = partial_powers_db(&channels, &c.partial_hz, c.f0, SR) else {
                         continue;
                     };
-                    errs.push(errors(&p, &c.target[v]));
+                    errs.push(errors(&p, &c.target[v], &c.noise[v]));
                     drop_rows.push(drops(&p));
                 }
                 if errs.is_empty() {
@@ -388,7 +397,8 @@ fn partials(
 
 /// A note's channels read from their own onset: the detector over the power of
 /// the two channels together (so a channel the other cancels still counts).
-fn read(channels: &[Vec<f32>], partial_hz: &[f64], f0: f64) -> Option<Powers> {
+/// Its partials, and the noise half way between them ([`gap_hz`]).
+fn read(channels: &[Vec<f32>], partial_hz: &[f64], f0: f64) -> Option<(Powers, Powers)> {
     let n = channels.iter().map(Vec::len).min()?;
     let power: Vec<f32> = (0..n)
         .map(|i| {
@@ -398,7 +408,10 @@ fn read(channels: &[Vec<f32>], partial_hz: &[f64], f0: f64) -> Option<Powers> {
         .collect();
     let start = (detect_onset(&power, SR) * SR).round() as usize;
     let cut: Vec<&[f32]> = channels.iter().map(|c| &c[start.min(c.len())..]).collect();
-    partial_powers_db(&cut, partial_hz, f0, SR)
+    Some((
+        partial_powers_db(&cut, partial_hz, f0, SR)?,
+        partial_powers_db(&cut, &gap_hz(partial_hz, f0), f0, SR)?,
+    ))
 }
 
 /// One strike at `PREROLL_S`, both channels, the whole render (the detector

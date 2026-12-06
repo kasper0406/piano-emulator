@@ -97,6 +97,17 @@ pub const MIN_DROP_DB: [f64; 2] = [3.0, 6.0];
 /// of two.
 pub const MAX_LOG_SIGMA_STEP: f64 = 0.7;
 
+/// How far over the recording's own noise **between** its partials a partial
+/// has to stand to be read as the partial, dB. Under it the cell is the noise
+/// (the room, the preamp) and is read as that noise's ceiling, exactly as a
+/// cell under [`FLOORS_DB`] is read as the floor: the render is pulled down to
+/// it and never up to it. Six decibels: a partial that far over the noise
+/// beside it is over-read by at most 1 dB. The fixed floors alone let the top
+/// octave's tail be closed on room noise (`DECISIONS.md` 574): C7's partials
+/// 2-3 at velocity 80 read -73 and -80 dB of the strike over 1-2 s on the
+/// recording, against -79 and -80 between the partials.
+pub const NOISE_MARGIN_DB: f64 = 6.0;
+
 /// The partials' power, dB of the strike window's total, in each of
 /// [`WINDOWS_S`], from a stereo note whose frame 0 is its onset.
 ///
@@ -178,6 +189,21 @@ pub fn partial_powers_db(
     Some(out)
 }
 
+/// Where the noise beside each partial is read: half way to the next partial,
+/// or half a fundamental above the last. The ±f0/4 read there touches neither
+/// partial's own ±f0/4.
+pub fn gap_hz(partial_hz: &[f64], f0: f64) -> Vec<f64> {
+    partial_hz
+        .iter()
+        .enumerate()
+        .map(|(i, &hz)| {
+            partial_hz
+                .get(i + 1)
+                .map_or(hz + 0.5 * f0, |&next| 0.5 * (hz + next))
+        })
+        .collect()
+}
+
 /// The target of an unsampled key: each window's powers on the two recorded
 /// keys either side, **by partial number**, interpolated linearly in key. A
 /// partial one neighbour did not read (it lies past [`MAX_PARTIAL_HZ`] or that
@@ -210,16 +236,29 @@ pub fn interpolated(
     })
 }
 
-/// Render minus target per window and partial, dB, with each window's floor
-/// applied: where both are under it, or either side was not read, the cell is
-/// NaN and closes nothing; a target under it is read as the floor.
-pub fn errors(rendered: &[Vec<f64>; WINDOWS], target: &[Vec<f64>; WINDOWS]) -> [Vec<f64>; WINDOWS] {
+/// Render minus target per window and partial, dB, with each cell's floor
+/// applied: the window's [`FLOORS_DB`], or [`NOISE_MARGIN_DB`] over the
+/// target's own noise beside the partial (`noise`, read like the target)
+/// where that is higher. Where both sides are under it, or either side was not
+/// read, the cell is NaN and closes nothing; a target under it is read as the
+/// floor.
+pub fn errors(
+    rendered: &[Vec<f64>; WINDOWS],
+    target: &[Vec<f64>; WINDOWS],
+    noise: &[Vec<f64>; WINDOWS],
+) -> [Vec<f64>; WINDOWS] {
     std::array::from_fn(|w| {
         rendered[w]
             .iter()
             .zip(&target[w])
-            .map(|(&r, &t)| {
-                let floor = FLOORS_DB[w];
+            .enumerate()
+            .map(|(k, (&r, &t))| {
+                let beside = noise[w].get(k).copied().unwrap_or(f64::NAN);
+                let floor = if beside.is_finite() {
+                    FLOORS_DB[w].max(beside + NOISE_MARGIN_DB)
+                } else {
+                    FLOORS_DB[w]
+                };
                 if !(r.is_finite() && t.is_finite()) || (r < floor && t < floor) {
                     f64::NAN
                 } else {
@@ -433,12 +472,31 @@ mod tests {
     fn under_the_floor_on_both_sides_nothing_is_closed() {
         let r = [vec![-60.0, -10.0], vec![-85.0, -20.0], vec![-95.0, -30.0]];
         let t = [vec![-90.0, -12.0], vec![-100.0, -25.0], vec![-120.0, -20.0]];
-        let e = errors(&r, &t);
+        let none = [vec![f64::NAN; 2], vec![f64::NAN; 2], vec![f64::NAN; 2]];
+        let e = errors(&r, &t, &none);
         // over the floor on the render only: closed down to the floor
         assert_eq!(e[0][0], -60.0 - FLOORS_DB[0]);
         assert!(e[1][0].is_nan() && e[2][0].is_nan());
         assert_eq!(e[0][1], 2.0);
         assert_eq!(e[2][1], -10.0);
+    }
+
+    #[test]
+    fn a_target_no_higher_than_the_noise_beside_it_is_read_as_that_noise() {
+        // The tail's partial 1 stands 20 dB over its noise and is a target;
+        // partial 2 stands 3 dB over it, under the margin: the render is not
+        // pulled up to it, only down to the noise's ceiling.
+        let t = [vec![-10.0, -20.0], vec![-30.0, -60.0], vec![-50.0, -73.0]];
+        let noise = [vec![f64::NAN; 2], vec![f64::NAN; 2], vec![-70.0, -76.0]];
+        let quiet = [vec![-10.0, -20.0], vec![-30.0, -60.0], vec![-60.0, -85.0]];
+        let e = errors(&quiet, &t, &noise);
+        assert_eq!(e[2][0], -10.0);
+        assert!(e[2][1].is_nan(), "{:?}", e[2]);
+        let loud = [vec![-10.0, -20.0], vec![-30.0, -60.0], vec![-50.0, -60.0]];
+        let e = errors(&loud, &t, &noise);
+        assert_eq!(e[2][1], -60.0 - (-76.0 + NOISE_MARGIN_DB));
+        // and the gaps sit half way between the partials
+        assert_eq!(gap_hz(&[100.0, 210.0], 100.0), vec![155.0, 260.0]);
     }
 
     #[test]
