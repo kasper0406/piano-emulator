@@ -1350,11 +1350,12 @@ fn beatless_t60(solution: &PartialSolution) -> f64 {
 /// in `f32`; the largest `|h|` `presets/salamander-c5.toml` builds is about 27,
 /// a tenth of it.
 ///
-/// `ModalBank::cull` drops a silent chunk on `|s|` alone, so a mode's side is
-/// dropped with its mid, at most `|h|` times — 29 dB on the shipped compass —
-/// above the cull floor (`types::CULL_AMPLITUDE`, 5.9e-7: −125 dB re a unit
-/// mode). The mid stays the parent's bit for bit
-/// because the cull does not look at the side.
+/// The end-of-note floors read both: `ModalBank::cull` culls a silent chunk's
+/// mid on `|s|` exactly as it always did, and runs the chunk on for its side
+/// alone until `|h s|` is under the same floor; `idle` stays the mid's, and
+/// `has_side_tail` says when the side has outlived it, which the voice then
+/// renders (`DECISIONS.md` 590). The strings' own sum stays the field-less
+/// group's bit for bit, since the mid's cull is unchanged.
 const MAX_UNISON_SIDE: f64 = 256.0;
 
 /// The pair's per-string departures `delta_j` for partial `k` of this key, one
@@ -1932,6 +1933,13 @@ impl PianoString {
     /// on a key of two or three strings).
     pub fn has_side(&self) -> bool {
         self.vertical.has_side() || self.horizontal.has_side()
+    }
+
+    /// Whether the group's side is still sounding after its mid has been
+    /// culled — something [`PianoString::is_idle`], which is the mid's, does
+    /// not report (`DECISIONS.md` 590).
+    pub fn has_side_tail(&self) -> bool {
+        self.vertical.has_side_tail() || self.horizontal.has_side_tail()
     }
 
     /// [`PianoString::process`], also **adding** the group's own side — every
@@ -3827,5 +3835,64 @@ mod tests {
         let early = share(0, 960); // 20 ms
         let late = share(48_000, 96_000); // 1-2 s
         assert!(late > 2.0 * early, "side share {early:.4} at the strike, {late:.4} at 1-2 s");
+    }
+
+    /// The end of a damped note, rendered to silence: the strings' own sum is
+    /// the field-less group's bit for bit all the way down through the cull,
+    /// although the cull now keeps a chunk running for its side after its mid
+    /// has gone (`DECISIONS.md` 590; `modal.rs` holds the side's half) — and
+    /// a second blow that lands while one is, finds it at the zero the
+    /// field-less group has there.
+    #[test]
+    fn the_strings_sum_is_bit_for_bit_down_through_the_cull() {
+        let key = 60;
+        let fielded = with_unison_field(0.6, 0.0);
+        let plain = preset();
+        let build = |p: &Preset| {
+            PianoString::new(p.string_params(key), &p.voicing, PartialShaping::default())
+        };
+        let (mut a, mut b) = (build(&fielded), build(&plain));
+        let mut hammer_a = Hammer::new(fielded.hammer_params(key));
+        let mut hammer_b = Hammer::new(plain.hammer_params(key));
+        hammer_a.strike_midi(90);
+        hammer_b.strike_midi(90);
+        let mut restruck = None;
+        let mut ended = false;
+        for block in 0..8000 {
+            if block == 40 {
+                a.set_damper(1.0);
+                b.set_damper(1.0);
+            }
+            let side_only = a.vertical.side_only_chunks() + a.horizontal.side_only_chunks();
+            if restruck.is_none() && block > 100 && side_only > 0 {
+                hammer_a.strike_midi(30);
+                hammer_b.strike_midi(30);
+                restruck = Some(block);
+            }
+            if restruck == Some(block - 10) {
+                a.set_damper(1.0);
+                b.set_damper(1.0);
+            } else if restruck == Some(block) {
+                a.set_damper(0.0);
+                b.set_damper(0.0);
+            }
+            let (mut out, mut side, mut want) = ([0.0f32; BLOCK], [0.0f32; BLOCK], [0.0f32; BLOCK]);
+            hammer_a.add_pulse(a.excitation_mut(), 0, 1.0);
+            hammer_a.advance(BLOCK);
+            hammer_b.add_pulse(b.excitation_mut(), 0, 1.0);
+            hammer_b.advance(BLOCK);
+            a.process_side(&mut out, &mut side);
+            b.process(&mut want);
+            assert_eq!(
+                out, want,
+                "block {block}: the side moved the strings' own sum"
+            );
+            if restruck.is_some() && out.iter().chain(&side).all(|&x| x == 0.0) {
+                ended = true;
+                break;
+            }
+        }
+        assert!(restruck.is_some(), "no chunk ever ran for its side alone");
+        assert!(ended, "the damped note never reached the floor");
     }
 }
