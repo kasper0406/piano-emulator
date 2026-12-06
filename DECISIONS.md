@@ -1492,3 +1492,26 @@ Not changed, with the reason:
 - **The shipped preset's red gates** were raised again; items 573, 574 and 577 record them.
 
 Also corrected: items 571 and 577 say the melody board reads the fold-down "except `channel`". More exactly, its `balance`, `splitting`, `comb`, `lean` and `cue` columns read the stereo samples, from an onset found on the fold-down. The `roughness`, `wobble`, `hf`, `strike` and `loudness` columns read the fold-down.
+
+576. **The body-band ratchet, re-read per channel: red, by 0.29 dB in the treble.** `BODY_AT_THE_FIT` in `tuner/tests/register.rs` (3.88 / 5.88 dB, tenor / treble) is a measurement: how far the band under the note sat from the recording when `fdn_t60_lf` was fitted (item 538). It was read on the fold-down. Item 573 kept the constants while the board's reader went per channel, and that loosened the ratchet. The fold-down reading of `fafbb0e` is 3.89 / 5.88, the fit's own, and the same column per channel reads **2.09 / 4.12**. Kept at 5.88, the treble guard would have allowed a regression of 1.76 dB beyond what the ratchet was written to allow. The constants are therefore the per-channel reading of the same preset, 2.09 / 4.12. That tightens the guard; nothing is loosened, and the floors (1.15 / 1.12) are the board's own. On the shipped preset (item 572) the tenor reads −2.47, inside 2.09 + 1.15. **The treble reads −5.53 against 4.12 + 1.12 = 5.24: red, 0.29 dB out.** The presence rows moved the treble's body band 1.41 dB further from the recording (`fafbb0e` −4.12). The rows stand the fundamentals 10-20 dB over their neighbours, and the band under the note is read as a share of the whole. The 0.4 s board control still reads further out, so the guard's second half passes. This is left red with its distance. The fix is the board's low band (items 538, 541), not the ratchet. Whether to ship the per-channel ratchet red, or revert this commit and accept a 1.8 dB looser guard, is the owner's (item 577).
+
+577. **Open, for the owner.**
+1. *The melody board per channel.* Five of its columns already read the stereo samples; `roughness`, `wobble`, `hf`, `strike` and `loudness` read the fold-down, and its onset is found there (items 571, 575). Converting them re-reads the material of items 450-490's bars, so this is a decision about those bars, not a reader fix.
+2. *The hammer's velocity law of colour.* One row per partial closes one velocity mean. The register boards read 30-90 and the melody board reads 88 (item 573). The repair is `[hammer]` felt and the speed law (item 536), fitted per register against the per-channel boards. Until then, the tenor's 4-8 kHz over 0-30 ms stays red at −3.70 against 3.49.
+3. *The top octave.* Its brightness comes from noise-fitted tails (item 574). Taking the noise out exposes a decay the engine cannot shape, which ends in an `IDLE_ENERGY` switch-off at C8. Two engine-side options would unblock it: a two-stage decay the fit can close, or an idle floor relative to the note's own level. Each is an engine change with its own gates (items 275-276, 564).
+4. *Three falsifications this track turned red:*
+   - `the_comb_gate_fails_on_a_pair_that_stands_twice_as_wide`
+   - `the_loudness_gate_fails_on_the_policy_that_wrote_no_level_at_all`
+   - `the_register_gate_fails_on_pr7s_hammer_law`, whose control reads inside by 0.58 dB (+2.69 against 3.27)
+
+   Item 573 says why each now passes the gate it was built to fail. Whether to rebuild them on the per-channel instrument is the owner's call; their constructions were not changed.
+5. *The body-band ratchet:* ship it per channel and red, or revert item 576 (above).
+6. *Promoting the tenor's 2-4 kHz known gap.* It is inside per channel, at −1.18 / −0.64 against 2.95 / 2.94.
+7. *The piece's 1-2 kHz.* Over `fixture.mid` 10-25 s, per channel, the 1-2 / 2-4 / 4-8 / 8-16 kHz shares read, engine minus recording:
+
+   | Preset | 1-2 kHz | 2-4 kHz | 4-8 kHz | 8-16 kHz |
+   |---|---|---|---|---|
+   | `fafbb0e` | +0.1 | +2.7 | −5.0 | +6.1 |
+   | Item 572 | −1.8 | −0.1 | −1.2 | +3.9 |
+
+   The 1-2 kHz band went 1.9 dB under, and no gate reads it.

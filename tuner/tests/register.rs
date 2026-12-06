@@ -210,7 +210,12 @@ fn the_register_gate_fails_on_pr7s_hammer_law() {
 /// was fitted (`DECISIONS.md` 538), dB, by register. A ratchet: the guard
 /// below refuses any change that moves the column further out than this by
 /// more than the register's floor, and these come down when the gap does.
-const BODY_AT_THE_FIT: [(Register, f64); 2] = [(Register::Tenor, 3.88), (Register::Treble, 5.88)];
+/// Read per channel, as the board now reads (`DECISIONS.md` 571, 576): on
+/// `fafbb0e`, whose fold-down reading of 3.89 / 5.88 is the fit's own 3.88 /
+/// 5.88, the same column reads 2.09 / 4.12 per channel. Left at the fold-down's
+/// numbers under the per-channel reader, the ratchet would have loosened by
+/// 1.8 dB in both registers.
+const BODY_AT_THE_FIT: [(Register, f64); 2] = [(Register::Tenor, 2.09), (Register::Treble, 4.12)];
 
 /// The guard on the known gap below. Whatever the band under the note's
 /// distance from the recording, (i) the fitted `fdn_t60_lf` must hold it
