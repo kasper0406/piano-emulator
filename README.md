@@ -429,11 +429,9 @@ so the rows put those holes into the source: C5's partials 2-4 stood 15-22 dB to
 its fundamental per channel. The stage renders every key from A1 up at velocities 40-100, reads
 **each channel's** power over 0-100 ms, 200-1000 ms and 1-2 s, and closes each partial's gain on the
 strike and its decay rate on what is left later, against the key's own recording (or its recorded
-neighbours, by partial number), holding each key's level where the level stage put it. A partial that does not stand 6 dB over the
-recording's own noise half way to the next partial is read as that noise's ceiling, so the top
-octave's tail is not closed on room noise. What one gain
+neighbours, by partial number), holding each key's level where the level stage put it. What one gain
 and one rate per partial cannot follow — the recordings' decay shape and the hammer's velocity law of
-colour — is measured and left in `DECISIONS.md` 560-565 and 571-576.
+colour — is measured and left in `DECISIONS.md` 560-565.
 
 `survey` is stage 1: everything an isolated recorded note can identify.
 `sympathetic` is the other half of stage 2, which is render-and-measure — it fits the duplex
