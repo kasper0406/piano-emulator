@@ -642,34 +642,26 @@ impl Voice {
 
     /// The strings' own side after their sum has gone (`DECISIONS.md` 590).
     ///
-    /// A mode can read up to `|h|` times more into the side than into the sum,
-    /// so the side can still be over the floor when the sum — which is what
-    /// decides whether the strings are live — is under it. The banks run on
-    /// for the side alone, and only the side reaches the board: the sum they
-    /// add is zero (every chunk left is one whose mid was culled), and
-    /// everything else the voice does is what it does for strings that are
-    /// not live — no damper step, no felt, no bus — so the voice's own output,
-    /// and the mono, are what they are without the field.
+    /// A mode can read up to `|h|` times more into the side than into the
+    /// sum, so the side can still be over the floor when the sum — which is
+    /// what decides whether the strings are live — is under it. Only the
+    /// chunks still running for their side move, and only the side reaches
+    /// the board; everything else the voice does is what it does for strings
+    /// that are not live — no damper step, no felt, no bus, nothing in `out`,
+    /// no other state touched — so the voice's own output, and the mono, are
+    /// what they are without the field, in this block and every later one.
     fn render_side_tail(&mut self, board: &mut Soundboard) {
-        let mut sum = [0.0f32; BLOCK];
         self.side_out.fill(0.0);
         if self.spread {
-            let mut sum_h = [0.0f32; BLOCK];
             self.side_h_out.fill(0.0);
-            self.string.process_split_side(
-                &mut sum,
-                &mut sum_h,
-                &mut self.side_out,
-                &mut self.side_h_out,
-            );
-            debug_assert!(sum_h.iter().all(|&x| x == 0.0));
+            self.string
+                .process_side_tail(&mut self.side_out, Some(&mut self.side_h_out));
             board.add_side(&self.side_out, self.pan_vertical);
             board.add_side(&self.side_h_out, self.pan_horizontal);
         } else {
-            self.string.process_side(&mut sum, &mut self.side_out);
+            self.string.process_side_tail(&mut self.side_out, None);
             board.add_side(&self.side_out, self.pan);
         }
-        debug_assert!(sum.iter().all(|&x| x == 0.0));
     }
 
     /// Renders this key's mechanism noise, if any is running, straight onto the
@@ -1702,27 +1694,40 @@ mod tests {
                     a.note_off(DEFAULT_RELEASE_VELOCITY, &pedals, 0);
                     b.note_off(DEFAULT_RELEASE_VELOCITY, &pedals, 0);
                 }
+                // A tail block is read on two fresh boards, so that what
+                // differs between them is this block's side and no history.
+                let tail = a.strings_idle() && a.side_tail();
+                let (mut fresh_a, mut fresh_b);
+                let (board_a, board_b) = if tail {
+                    fresh_a = board(&fielded);
+                    fresh_b = board(&plain);
+                    (&mut fresh_a, &mut fresh_b)
+                } else {
+                    (&mut board_a, &mut board_b)
+                };
                 board_a.begin_block();
                 board_b.begin_block();
-                let (mut out_a, mut out_b) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
-                let live_a = a.process(&mut out_a, &bus, &mut board_a);
-                let live_b = b.process(&mut out_b, &bus, &mut board_b);
+                // Not zero, so that a voice that writes `out` when it says it
+                // is not live is seen to.
+                let (mut out_a, mut out_b) = ([0.25f32; BLOCK], [0.25f32; BLOCK]);
+                let live_a = a.process(&mut out_a, &bus, board_a);
+                let live_b = b.process(&mut out_b, &bus, board_b);
                 assert_eq!(live_a, live_b, "key {key} block {block}");
-                if live_a {
-                    assert_eq!(
-                        out_a, out_b,
-                        "key {key} block {block}: the side moved the sum"
-                    );
-                }
+                assert_eq!(
+                    out_a, out_b,
+                    "key {key} block {block}: the side moved the sum"
+                );
                 let (mut la, mut ra) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
                 let (mut lb, mut rb) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
                 board_a.process(&mut la, &mut ra);
                 board_b.process(&mut lb, &mut rb);
-                if a.strings_idle() && a.side_tail() {
+                if tail {
                     tail_blocks += 1;
-                    // ... and while it is a tail, it is on the board.
+                    // ... and while it is a tail, it is on the board — but
+                    // for the block in which it is found under the floor.
+                    let moved = (0..BLOCK).any(|i| (la[i] - ra[i]) != (lb[i] - rb[i]));
                     assert!(
-                        (0..BLOCK).any(|i| (la[i] - ra[i]) != (lb[i] - rb[i])),
+                        moved || !a.side_tail(),
                         "key {key} block {block}: a side tail that never reached the board"
                     );
                 }

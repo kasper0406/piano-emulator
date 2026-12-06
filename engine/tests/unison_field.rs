@@ -71,14 +71,15 @@ const RELEASE_AT_S: f32 = 0.3;
 /// The damper reaches every string of the group through the same felt, and
 /// it reaches the field's side through the same states it reaches the mid
 /// through: so whatever a release does to the mid it does to the side. Read
-/// per key, as a release against the same note held: the field's side may
-/// fall no less than the mid does.
+/// per key, as a release against the same note held: the field's side falls
+/// as far as the mid does — no less, which would be the side outliving the
+/// damper, and no more, which would be the side cut off with it.
 ///
-/// The bar is 1.5 dB because the side and the mid weight the partials
+/// The bar is ±1.5 dB because the side and the mid weight the partials
 /// differently and the damper's grip does not weigh them all alike
 /// (`voicing.damper_weight`), so a broadband ratio of ratios moves by the
-/// spectral share alone. Measured, the worst of the eight readings is
-/// **+0.23 dB**, on `347d574` and after item 590 alike: the release defect the
+/// spectral share alone. Measured, the eight readings run from **−1.05 to
+/// +0.23 dB**, on `347d574` and after item 590 alike: the release defect the
 /// review of PR 11 reported is not this (`DECISIONS.md` 591).
 #[test]
 fn the_damper_damps_the_strings_side_as_it_damps_their_sum() {
@@ -104,7 +105,7 @@ fn the_damper_damps_the_strings_side_as_it_damps_their_sum() {
     let seconds = RELEASE_KEYS.len() as f32 * SPACING_S;
     let held = read(&preset, &strikes(1.0), seconds);
     let released = read(&preset, &strikes(RELEASE_AT_S), seconds);
-    let mut worst = f64::NEG_INFINITY;
+    let mut range = (f64::INFINITY, f64::NEG_INFINITY);
     for (i, &key) in RELEASE_KEYS.iter().enumerate() {
         let off = i as f32 * SPACING_S + RELEASE_AT_S;
         for (from, to) in [(0.05f32, 0.15f32), (0.30, 0.40)] {
@@ -121,16 +122,19 @@ fn the_damper_damps_the_strings_side_as_it_damps_their_sum() {
                 "key {key} +{from} s: the damper did not land"
             );
             let excess = side_fall - mid_fall;
-            worst = worst.max(excess);
+            range = (range.0.min(excess), range.1.max(excess));
             assert!(
-                excess < 1.5,
+                excess.abs() < 1.5,
                 "key {key} +{:.0} ms: the mid fell {mid_fall:.1} dB and the field's side \
                  {side_fall:.1}",
                 from * 1000.0
             );
         }
     }
-    eprintln!("worst side-over-mid fall difference: {worst:+.2} dB");
+    eprintln!(
+        "the field's side fell {:+.2} to {:+.2} dB more slowly than the mid",
+        range.0, range.1
+    );
 }
 
 /// **A bound, not a fit, and a known gap** (`DECISIONS.md` 591): the review
@@ -140,14 +144,16 @@ fn the_damper_damps_the_strings_side_as_it_damps_their_sum() {
 /// pedal-up note's own: the field's side over the mid, 0.5-2 s, may not rise.
 ///
 /// It does, by **+9.9 / +4.7 / +2.2 dB** at C3 / C4 / C5 (`v75`, measured on
-/// `347d574` and unchanged by item 590), and by exactly that much at any
-/// `depth`: the struck vector's asymmetry puts about 20 dB more into the
+/// `347d574` and unchanged by item 590), and by as much at the two depths
+/// measured: the struck vector's asymmetry puts about 20 dB more into the
 /// group's antisymmetric modes — the una corda's longer aftersound — and
 /// those are the modes whose side the departures read at up to `|h|` times
-/// their mid. That is what the field says a piano with per-string transfers
-/// does; whether a real one does is what the bound cannot say. Held here with
-/// its numbers until an una corda recording or a decision on the field's
-/// construction settles which.
+/// their mid (the rise at `depth` 0.13 and 0.53 agrees to 0.01 dB; other
+/// depths were not measured). That is what the field says a piano with
+/// per-string transfers does; whether a real one does is what the bound
+/// cannot say. Held here with its numbers until an una corda recording or a
+/// decision on the field's construction settles which. The 0.5 dB is room
+/// for the reading, not for the effect, which is four to twenty times it.
 #[test]
 #[ignore = "known gap: una corda lifts the field's side 2-10 dB (DECISIONS.md 591)"]
 fn una_corda_does_not_widen_the_strings_image() {

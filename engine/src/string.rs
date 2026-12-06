@@ -1942,6 +1942,19 @@ impl PianoString {
         self.vertical.has_side_tail() || self.horizontal.has_side_tail()
     }
 
+    /// One block of the group's side tail alone (`ModalBank::process_side_tail`,
+    /// `DECISIONS.md` 590), each plane's **added** into its own buffer — the
+    /// same buffer for both when the planes are not panned apart. Nothing the
+    /// group's sum is made of moves: this is for a group that is not being
+    /// run, and leaves it as that group would be.
+    pub fn process_side_tail(&mut self, side_v: &mut [f32], side_h: Option<&mut [f32]>) {
+        self.vertical.process_side_tail(side_v);
+        match side_h {
+            Some(h) => self.horizontal.process_side_tail(h),
+            None => self.horizontal.process_side_tail(side_v),
+        }
+    }
+
     /// [`PianoString::process`], also **adding** the group's own side — every
     /// eigenmode read through the strings' departures, `DECISIONS.md` 548 —
     /// into `side`. `out` is bit for bit what `process` writes.

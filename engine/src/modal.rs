@@ -141,6 +141,13 @@ pub struct ModalBank {
     // (`DECISIONS.md` 590). 1 for a mode with no side weight; never read by a
     // block that does not read the side.
     floor_weight: Vec<f32>,
+    // Per mode of a side-only chunk (`side_only`): the state a bank without
+    // side weights holds there — zero where its cull dropped the chunk, the
+    // frozen residue where it went idle with the chunk still in it — which
+    // the chunk gets back the moment it stops running for the side alone.
+    // Never read for a chunk that is not side-only.
+    rest_re: Vec<f32>,
+    rest_im: Vec<f32>,
     // Unit phasor e^(i*w_k), kept so the pole can be rebuilt from a new radius.
     cos_w: Vec<f32>,
     sin_w: Vec<f32>,
@@ -165,14 +172,15 @@ pub struct ModalBank {
     /// entries once the bank has a side, allocated when the first weight is
     /// set (which is construction, never the render path), empty otherwise.
     side_acc: Vec<[f32; LANES]>,
-    /// Per chunk: the mid has been culled while the side is still over the
-    /// floor (`DECISIONS.md` 590). The chunk's state runs on for the side and
-    /// adds nothing to the mid, which is therefore to the bit what a bank
-    /// without side weights renders — the one that zeroed the chunk here.
+    /// Per chunk: the mid has gone — culled, or frozen with the bank gone
+    /// idle — while the side is still over the floor (`DECISIONS.md` 590).
+    /// The chunk's state runs on for the side and adds nothing to the mid;
+    /// what a bank without side weights holds there is kept in `rest_*` and
+    /// put back when the chunk stops, so the mid is to the bit that bank's.
     side_only: Vec<bool>,
-    /// Some chunk was running for its side alone at the end of the last
-    /// block: the bank's side outlives its mid, and `idle` — which is the
-    /// mid's, to the bit a bank without side weights — does not say so.
+    /// Some chunk is running for its side alone: the bank's side outlives its
+    /// mid, and `idle` — which is the mid's, to the bit a bank without side
+    /// weights — does not say so.
     side_tail: bool,
 }
 
@@ -192,6 +200,8 @@ impl ModalBank {
             h_re: z(),
             h_im: z(),
             floor_weight: z(),
+            rest_re: z(),
+            rest_im: z(),
             cos_w: z(),
             sin_w: z(),
             freq: z(),
@@ -336,6 +346,16 @@ impl ModalBank {
         if self.has_side && self.side_acc.is_empty() {
             self.side_acc = vec![[0.0; LANES]; BLOCK];
         }
+        if !self.has_side {
+            // Nothing reads a side any more: every chunk running for it alone
+            // goes back to what a bank without side weights holds there.
+            for chunk in 0..self.side_only.len() {
+                if self.side_only[chunk] {
+                    self.leave_side_only(chunk * LANES);
+                }
+            }
+            self.side_tail = false;
+        }
     }
 
     /// Mode `k`'s side read-out weight, `(h_re, h_im)`.
@@ -349,10 +369,48 @@ impl ModalBank {
     }
 
     /// Whether some chunk is still running for its side alone after its mid
-    /// was culled (`DECISIONS.md` 590): the bank's side has a tail its mid —
-    /// and therefore [`ModalBank::is_idle`] — no longer has.
+    /// was culled or the bank went idle (`DECISIONS.md` 590): the bank's side
+    /// has a tail its mid — and therefore [`ModalBank::is_idle`] — no longer
+    /// has. [`ModalBank::process_side_tail`] renders it.
     pub fn has_side_tail(&self) -> bool {
         self.side_tail
+    }
+
+    /// Renders one block of the side's tail alone and **adds** it into `side`
+    /// (`DECISIONS.md` 590): only the chunks running for their side, on the
+    /// free recurrence, each dropped when its side reaches the floor. Nothing
+    /// else in the bank moves — not another chunk's state, not a pole, not
+    /// `idle` — so a bank asked for this while its mid is idle is, for every
+    /// later block, the bank without side weights that was not run at all.
+    pub fn process_side_tail(&mut self, side: &mut [f32]) {
+        let n = side.len();
+        if !self.side_tail || n == 0 || n > self.side_acc.len() {
+            return;
+        }
+        let mut acc = std::mem::take(&mut self.side_acc);
+        acc[..n].fill([0.0; LANES]);
+        let floor = CULL_AMPLITUDE * CULL_AMPLITUDE;
+        let mut tail = false;
+        for chunk in 0..self.side_only.len() {
+            if !self.side_only[chunk] {
+                continue;
+            }
+            let base = chunk * LANES;
+            let (peak, finite) = self.side_peak(base);
+            if finite && peak >= floor {
+                // No damper moves while the strings are not run, so the radius
+                // is where it is: no walk, and no snap.
+                self.run_side_only(base, false, 0.0, &mut acc[..n]);
+                tail = true;
+            } else {
+                self.leave_side_only(base);
+            }
+        }
+        for (s, a) in side.iter_mut().zip(&acc[..n]) {
+            *s += reduce(a);
+        }
+        self.side_acc = acc;
+        self.side_tail = tail;
     }
 
     /// How many chunks are running for their side alone.
@@ -365,6 +423,8 @@ impl ModalBank {
     pub fn reset_state(&mut self) {
         self.re.iter_mut().for_each(|v| *v = 0.0);
         self.im.iter_mut().for_each(|v| *v = 0.0);
+        self.rest_re.iter_mut().for_each(|v| *v = 0.0);
+        self.rest_im.iter_mut().for_each(|v| *v = 0.0);
         self.side_only.iter_mut().for_each(|v| *v = false);
         self.side_tail = false;
         self.idle = true;
@@ -462,16 +522,15 @@ impl ModalBank {
         for base in (0..self.re.len()).step_by(LANES) {
             let chunk = base / LANES;
             if self.has_side && self.side_only[chunk] && (!SIDE || !silent_input) {
-                // The mid of this chunk was culled, and a bank without side
-                // weights holds zeros here: so does this one from the moment
-                // anything but the side's tail is asked of it — a drive
+                // The mid of this chunk has gone, and the bank without side
+                // weights holds its `rest` here: so does this one from the
+                // moment anything but the side's tail is asked of it — a drive
                 // arriving, or a block that reads the mid alone. The pole is
                 // already where that bank's is (a side-only block ends on its
-                // target, as a culled one does), and a damper moving this
-                // block must ramp it here as it ramps it there.
-                self.re[base..base + LANES].fill(0.0);
-                self.im[base..base + LANES].fill(0.0);
-                self.side_only[chunk] = false;
+                // target, as a culled one does, and the tail moves none), and
+                // a damper moving this block must ramp it here as it ramps it
+                // there.
+                self.leave_side_only(base);
             }
             let side_only = if silent_input {
                 match self.cull::<SIDE>(base) {
@@ -580,6 +639,30 @@ impl ModalBank {
         }
         self.ramping = false;
         self.idle = total_energy < IDLE_ENERGY;
+        if SIDE && self.idle {
+            // The bank without side weights stops here with whatever is left
+            // in its chunks frozen, and is not run again until something
+            // drives it. A chunk whose side is still over the floor runs on
+            // for the side alone from that residue, which is kept as its
+            // `rest`: a block that drives the bank again starts from it, as
+            // that bank does, and a silent one finds it under the floor and
+            // culls it, as that bank does (`IDLE_ENERGY` is under every
+            // mode's floor).
+            let floor = CULL_AMPLITUDE * CULL_AMPLITUDE;
+            for chunk in 0..self.side_only.len() {
+                let base = chunk * LANES;
+                if self.side_only[chunk] {
+                    continue;
+                }
+                let (peak, finite) = self.side_peak(base);
+                if finite && peak >= floor {
+                    self.rest_re[base..base + LANES].copy_from_slice(&self.re[base..base + LANES]);
+                    self.rest_im[base..base + LANES].copy_from_slice(&self.im[base..base + LANES]);
+                    self.side_only[chunk] = true;
+                    tail = true;
+                }
+            }
+        }
         self.side_tail = tail;
     }
 
@@ -658,40 +741,75 @@ impl ModalBank {
     /// ([`Fate::SideOnly`]) rather than cut off there (`DECISIONS.md` 590).
     fn cull<const SIDE: bool>(&mut self, base: usize) -> Fate {
         let mut peak = 0.0f32;
-        let mut side_peak = 0.0f32;
         let mut any_nonzero = false;
         let mut any_nonfinite = false;
         for k in base..base + LANES {
-            let r = self.re[k];
-            let i = self.im[k];
-            if r != 0.0 || i != 0.0 {
-                any_nonzero = true;
-            }
-            if !r.is_finite() || !i.is_finite() {
+            let re = self.re[k];
+            let im = self.im[k];
+            let e = re * re + im * im;
+            if !e.is_finite() {
                 any_nonfinite = true;
             }
-            let e = r * r + i * i;
+            if re != 0.0 || im != 0.0 {
+                any_nonzero = true;
+            }
             if e > peak {
                 peak = e;
-            }
-            if SIDE {
-                side_peak = side_peak.max(e * self.floor_weight[k]);
             }
         }
         let floor = CULL_AMPLITUDE * CULL_AMPLITUDE;
         let chunk = base / LANES;
-        if !any_nonfinite && peak >= floor && !(SIDE && self.side_only[chunk]) {
+        let side_only = SIDE && self.side_only[chunk];
+        if !any_nonfinite && peak >= floor && !side_only {
             return Fate::Live;
         }
-        if SIDE && !any_nonfinite && side_peak >= floor {
-            self.side_only[chunk] = true;
-            return Fate::SideOnly;
+        if side_only {
+            // What the bank without side weights holds here is under the floor
+            // — zero, or a residue under `IDLE_ENERGY` — and this silent block
+            // culls it there.
+            self.rest_re[base..base + LANES].fill(0.0);
+            self.rest_im[base..base + LANES].fill(0.0);
+        }
+        if SIDE && !any_nonfinite {
+            let (side_peak, _) = self.side_peak(base);
+            if side_peak >= floor {
+                if !side_only {
+                    // Culled there: the chunk's rest is zero.
+                    self.rest_re[base..base + LANES].fill(0.0);
+                    self.rest_im[base..base + LANES].fill(0.0);
+                    self.side_only[chunk] = true;
+                }
+                return Fate::SideOnly;
+            }
         }
         if !any_nonzero && !self.ramping {
+            self.side_only[chunk] = false;
             return Fate::Dropped;
         }
         self.drop_chunk(base);
         Fate::Dropped
+    }
+
+    /// The larger of each mode's two read-outs over one chunk, squared — the
+    /// mid's `|s|^2` and the side's bound `|h|^2 |s|^2` — and whether all of
+    /// it is finite.
+    fn side_peak(&self, base: usize) -> (f32, bool) {
+        let mut peak = 0.0f32;
+        let mut finite = true;
+        for k in base..base + LANES {
+            let e = (self.re[k] * self.re[k] + self.im[k] * self.im[k]) * self.floor_weight[k];
+            finite &= e.is_finite();
+            peak = peak.max(e);
+        }
+        (peak, finite)
+    }
+
+    /// Ends a chunk's run for its side alone: its state becomes what the bank
+    /// without side weights holds there, and its pole is left where it is.
+    fn leave_side_only(&mut self, base: usize) {
+        self.re[base..base + LANES].copy_from_slice(&self.rest_re[base..base + LANES]);
+        self.im[base..base + LANES].copy_from_slice(&self.rest_im[base..base + LANES]);
+        self.side_only[base / LANES] = false;
     }
 
     /// Zeroes one chunk. A skipped chunk misses the ramp, so its pole jumps
@@ -740,7 +858,7 @@ impl ModalBank {
         self.a_im[k] = self.r_tgt[k] * self.sin_w[k];
     }
 
-    fn arrays_mut(&mut self) -> [&mut Vec<f32>; 17] {
+    fn arrays_mut(&mut self) -> [&mut Vec<f32>; 19] {
         [
             &mut self.re,
             &mut self.im,
@@ -751,6 +869,8 @@ impl ModalBank {
             &mut self.h_re,
             &mut self.h_im,
             &mut self.floor_weight,
+            &mut self.rest_re,
+            &mut self.rest_im,
             &mut self.cos_w,
             &mut self.sin_w,
             &mut self.freq,
@@ -1189,5 +1309,142 @@ mod tests {
             (45..60).contains(&tail_blocks),
             "the side outlived the mid by {tail_blocks} blocks"
         );
+    }
+
+    /// Two copies of a bank of two chunks — a side-heavy mode in the first,
+    /// `|h|` = `side` (none in `plain`), and a fast one in the second — with
+    /// their states set directly.
+    fn two_chunk_banks(side: f32, s0: f32, s8: f32) -> (ModalBank, ModalBank) {
+        let build = |h: f32| {
+            let mut bank = ModalBank::with_capacity(2 * LANES);
+            for k in 0..2 * LANES {
+                let sigma = if k == LANES { 3000.0 } else { 30.0 };
+                bank.push_mode_complex(440.0 + 37.0 * k as f32, sigma, 1.0, 0.0);
+            }
+            if h != 0.0 {
+                bank.set_mode_side(0, h, 0.0);
+            }
+            bank.re[0] = s0;
+            bank.re[LANES] = s8;
+            bank
+        };
+        (build(side), build(0.0))
+    }
+
+    /// Runs both banks one block on `x`, the field's reading its side, and
+    /// asserts their mids agree to the bit.
+    fn both(fielded: &mut ModalBank, plain: &mut ModalBank, x: &[f32], what: &str) -> Vec<f32> {
+        let (mut out, mut side, mut want) = (
+            vec![0.0f32; BLOCK],
+            vec![0.0f32; BLOCK],
+            vec![0.0f32; BLOCK],
+        );
+        fielded.process_add_side(x, &mut out, &mut side);
+        plain.process_add(x, &mut want);
+        assert_eq!(out, want, "{what}: the side moved the mid");
+        assert_eq!(fielded.is_idle(), plain.is_idle(), "{what}: idle");
+        side
+    }
+
+    /// A bank can go idle in a block that drives it — the bus's last weak
+    /// block — and is then not run again: its residue is frozen under the
+    /// idle floor, where no cull ever looks at it. The side of that residue
+    /// can still be `|h|` times over the cull floor; it is a tail too, and is
+    /// rendered to the floor (`DECISIONS.md` 590) — and a later drive finds
+    /// the mid's frozen residue exactly where the bank without a side left it.
+    #[test]
+    fn a_bank_that_goes_idle_while_driven_keeps_its_sides_tail() {
+        let s0 = 5.0e-9;
+        assert!(
+            s0 * s0 < IDLE_ENERGY,
+            "the residue must be under the idle floor"
+        );
+        assert!(
+            256.0 * s0 > 2.0 * CULL_AMPLITUDE,
+            "and its side over the cull floor"
+        );
+        let (mut fielded, mut plain) = two_chunk_banks(256.0, s0, 0.0);
+        let faint = vec![1.0e-15f32; BLOCK];
+        both(&mut fielded, &mut plain, &faint, "the driven block");
+        assert!(plain.is_idle());
+        assert!(
+            fielded.has_side_tail(),
+            "the side's tail was dropped with the mid's idle"
+        );
+        let mut tail_blocks = 0;
+        while fielded.has_side_tail() {
+            let mut side = vec![0.0f32; BLOCK];
+            fielded.process_side_tail(&mut side);
+            if side.iter().all(|&v| v == 0.0) {
+                // The block in which the side is found under the floor.
+                assert!(!fielded.has_side_tail(), "a tail block rendered nothing");
+                break;
+            }
+            tail_blocks += 1;
+            assert!(tail_blocks < 2000, "the tail never ended");
+        }
+        // `256 s0` is 6.8 dB over the floor, and at 30/s (261 dB/s) that is
+        // 26 ms: ten blocks.
+        assert!(
+            (8..=11).contains(&tail_blocks),
+            "the tail lasted {tail_blocks} blocks"
+        );
+        for block in 0..4 {
+            both(
+                &mut fielded,
+                &mut plain,
+                &faint,
+                &format!("re-driven block {block}"),
+            );
+        }
+    }
+
+    /// The tail moves only what is running for the side: another chunk's
+    /// frozen residue, under the floor but not zero, stays where the bank
+    /// without a side froze it, so a weak blow afterwards lands on the same
+    /// state in both.
+    #[test]
+    fn the_sides_tail_leaves_every_other_chunk_frozen() {
+        // Chunk 0's mid under the cull floor and its side 32 times over it;
+        // chunk 1 just over it and decaying 3000/s, which one block takes
+        // under the idle floor without zeroing it.
+        let (mut fielded, mut plain) = two_chunk_banks(64.0, 0.5 * CULL_AMPLITUDE, 2.0e-6);
+        let silent = vec![0.0f32; BLOCK];
+        both(&mut fielded, &mut plain, &silent, "the last live block");
+        assert!(plain.is_idle(), "the plain bank did not go idle");
+        assert!(
+            plain.re[LANES] != 0.0 || plain.im[LANES] != 0.0,
+            "chunk 1 left nothing"
+        );
+        assert!(fielded.has_side_tail());
+        while fielded.has_side_tail() {
+            let mut side = vec![0.0f32; BLOCK];
+            fielded.process_side_tail(&mut side);
+        }
+        assert_eq!(fielded.re[LANES..2 * LANES], plain.re[LANES..2 * LANES]);
+        assert_eq!(fielded.im[LANES..2 * LANES], plain.im[LANES..2 * LANES]);
+        let mut blow = vec![0.0f32; BLOCK];
+        blow[0] = 1.0e-9;
+        both(&mut fielded, &mut plain, &blow, "the blow");
+        both(&mut fielded, &mut plain, &silent, "after the blow");
+    }
+
+    /// Taking the last side weight away ends every side-only run: the state
+    /// goes back to the side-less bank's, and a later drive cannot bring the
+    /// tail into the mid.
+    #[test]
+    fn clearing_the_side_weights_puts_the_mids_rest_back() {
+        let (mut fielded, mut plain) = two_chunk_banks(64.0, 0.5 * CULL_AMPLITUDE, 0.0);
+        let silent = vec![0.0f32; BLOCK];
+        both(&mut fielded, &mut plain, &silent, "the cull");
+        assert_eq!(fielded.side_only_chunks(), 1);
+        fielded.set_mode_side(0, 0.0, 0.0);
+        assert!(!fielded.has_side() && !fielded.has_side_tail());
+        let mut x = vec![0.0f32; BLOCK];
+        x[0] = 1.0e-9;
+        let (mut out, mut want) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+        fielded.process_add(&x, &mut out);
+        plain.process_add(&x, &mut want);
+        assert_eq!(out, want, "the tail reached the mid");
     }
 }
