@@ -429,7 +429,7 @@ fn the_upper_band_gate_fails_on_rows_that_carry_no_colour() {
 }
 
 #[test]
-#[ignore = "DECISIONS.md 545 known gap: the top octave's 8-16 kHz reads about -1.5 dB over 30-100 ms and +5.6 over 100-500 ms against bars of 1.5 and 1.6 on the shipped preset, per channel (DECISIONS.md 571-573; +10.8 and +14.9 on the fold-down before the colour stage), growing with velocity: the recordings' upper partials there fall 15-25 dB in the first 100 ms and the engine's 5-10, and no stage fits a decay row above F#6. Run with --ignored --release to read the current distance"]
+#[ignore = "DECISIONS.md 545 known gap: the top octave's 8-16 kHz reads about -1.5 dB over 30-100 ms and +5.6 over 100-500 ms against bars of 1.5 and 1.6 on the shipped preset, per channel (DECISIONS.md 571-573; +10.8 and +14.9 on the fold-down before the colour stage), growing with velocity: the presence stage closes the top octave's tails on the recording's room noise, and reading them against that noise instead switches C8 off before 3 s (DECISIONS.md 574). Run with --ignored --release to read the current distance"]
 fn the_top_octaves_upper_band_is_inside_its_bar() {
     known_gap(Register::Top);
 }
