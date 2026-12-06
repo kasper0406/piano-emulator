@@ -14,8 +14,10 @@
 //! piano-tuner fit <instrument.sfz> --preset <base.toml> [--out <file>]
 //! ```
 //!
-//! With no `--stage`, the five **motion** stages run in order, which is the
-//! re-entrant path and the one that builds `presets/salamander-c5.toml`:
+//! With no `--stage`, the first five **motion** stages run in order, which is
+//! the re-entrant path; the sixth, `colour`, runs only when named (it is a
+//! per-preset decision, `DECISIONS.md` 546), and `presets/salamander-c5.toml`
+//! is built with it:
 //!
 //! | stage | field |
 //! |---|---|
@@ -24,8 +26,9 @@
 //! | `detune` | `notes.detune_cents`, where a beat still identifies it |
 //! | `partial_gains` | `notes.partial_gains` |
 //! | `texture` | both, **drawn** for the keys the library never sampled |
+//! | `colour` | `notes.partial_gains` of the unsampled keys from C5 up: their octave balance closed on the recorded neighbours' |
 //!
-//! `--stage partials` is the sixth and is **opt-in and alone**: it is not
+//! `--stage partials` is the seventh and is **opt-in and alone**: it is not
 //! re-entrant, its `--preset` and `--out` may not be the same file, and it must
 //! be fitted from the survey base rather than from a preset that already
 //! carries its answers (see [`partials`]'s own header). Asking for it in the
@@ -37,6 +40,7 @@
 //! sympathetic` (duplex, halo, stereo spread) and `piano-tuner tail` (the
 //! upper partials' decay).
 
+pub mod colour;
 pub mod motion;
 pub mod partials;
 
@@ -55,12 +59,13 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    const MOTION_STAGES: [&str; 5] = [
+    const MOTION_STAGES: [&str; 6] = [
         "false_beat",
         "strike_direction",
         "detune",
         "partial_gains",
         "texture",
+        "colour",
     ];
     if let Some(unknown) = stages
         .iter()

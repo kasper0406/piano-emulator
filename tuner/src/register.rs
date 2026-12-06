@@ -682,17 +682,63 @@ fn measure_with(
     engine_cache: &EngineRenders,
     reference_cached: bool,
 ) -> Result<Board> {
+    check_velocities(velocities)?;
+    let library = SampleLibrary::from_sfz(sfz)?;
+    let keys: Vec<u8> = library.keys().collect();
+    let cells = render_cells(
+        preset,
+        sfz,
+        &library,
+        &keys,
+        velocities,
+        engine_cache,
+        reference_cached,
+        read_from_onset,
+    )?
+    .into_iter()
+    .map(|(key, velocity, [engine, recording, take])| Cell {
+        key,
+        velocity,
+        engine,
+        recording,
+        take,
+    })
+    .collect();
+    Ok(Board::new(cells))
+}
+
+fn check_velocities(velocities: &[u8]) -> Result<()> {
     if velocities.is_empty() || velocities.iter().any(|&v| v == 0 || v > 127) {
         return Err(Error::Config(format!(
             "the register board needs velocities in 1..=127, got {velocities:?}"
         )));
     }
+    Ok(())
+}
+
+/// Renders every `(key, velocity)` of `keys` x `velocities` on the engine, on
+/// the reference player at that velocity and on the reference player at the
+/// neighbouring layer ([`VelocityLayers::alternate`]), and reads each of the
+/// three with `reader`. A key the library did not record is played by the
+/// reference player the way any sampler plays it: the nearest recording,
+/// transposed.
+#[allow(clippy::too_many_arguments)]
+fn render_cells<R: Send>(
+    preset: &Preset,
+    sfz: &Path,
+    library: &SampleLibrary,
+    keys: &[u8],
+    velocities: &[u8],
+    engine_cache: &EngineRenders,
+    reference_cached: bool,
+    reader: fn(&[f32], f64, u8) -> R,
+) -> Result<Vec<(u8, u8, [R; 3])>> {
+    check_velocities(velocities)?;
     let mut velocities = velocities.to_vec();
     velocities.sort_unstable();
     velocities.dedup();
-    let library = SampleLibrary::from_sfz(sfz)?;
-    let layers = VelocityLayers::from_library(&library)?;
-    let mut keys: Vec<u8> = library.keys().collect();
+    let layers = VelocityLayers::from_library(library)?;
+    let mut keys = keys.to_vec();
     keys.sort_unstable();
     keys.dedup();
     let data = sfz.parent().unwrap_or_else(|| Path::new("data/salamander"));
@@ -715,18 +761,18 @@ fn measure_with(
     let chunk = jobs.len().div_ceil(threads).max(1);
     let sr = f64::from(SAMPLE_RATE);
 
-    let results: Vec<Result<Vec<Cell>>> = std::thread::scope(|scope| {
+    let results: Vec<Result<Vec<(u8, u8, [R; 3])>>> = std::thread::scope(|scope| {
         let handles: Vec<_> = jobs
             .chunks(chunk)
             .map(|part| {
                 let base = base;
                 let reference_cache = &reference_cache;
                 let layers = &layers;
-                scope.spawn(move || -> Result<Vec<Cell>> {
+                scope.spawn(move || -> Result<Vec<(u8, u8, [R; 3])>> {
                     let mut sampler = Sampler::new(sfz)?;
                     let mut out = Vec::with_capacity(part.len());
                     for &(key, velocity) in part {
-                        let mut reference = |vel: u8| -> Result<Reading> {
+                        let mut reference = |vel: u8| -> Result<R> {
                             let mut print = base;
                             print.u64(u64::from(key)).u64(u64::from(vel));
                             let path = reference_cache.join(format!(
@@ -747,19 +793,17 @@ fn measure_with(
                             if sampler.cached_buffers() > 8 {
                                 sampler.clear_cache();
                             }
-                            Ok(read_from_onset(&audio.mono(), sr, key))
+                            Ok(reader(&audio.mono(), sr, key))
                         };
                         let recording = reference(velocity)?;
                         let take = reference(layers.alternate(velocity))?;
                         let engine: Audio = engine_cache
                             .note(preset, NoteSpec::new(key, velocity, RENDER_S, PREROLL));
-                        out.push(Cell {
+                        out.push((
                             key,
                             velocity,
-                            engine: read_from_onset(&engine.mono(), sr, key),
-                            recording,
-                            take,
-                        });
+                            [reader(&engine.mono(), sr, key), recording, take],
+                        ));
                     }
                     Ok(out)
                 })
@@ -774,7 +818,432 @@ fn measure_with(
     for r in results {
         cells.extend(r?);
     }
-    Ok(Board::new(cells))
+    Ok(cells)
+}
+
+// ---------------------------------------------------------------------------
+// The upper bands, by time, at every key
+// ---------------------------------------------------------------------------
+
+/// The upper bands the time-resolved column reads, Hz: the three octaves above
+/// 2 kHz, where `DECISIONS.md` 543 found the unsampled treble 12.5 dB over the
+/// library on the reference piece while every board here stayed green.
+pub const UPPER_BANDS_HZ: [(f64, f64); 3] =
+    [(2_000.0, 4_000.0), (4_000.0, 8_000.0), (8_000.0, 16_000.0)];
+
+/// The windows, seconds from the note's own onset: the strike, the 30-100 ms
+/// where the piece's excess was largest, and the early sustain.
+pub const UPPER_WINDOWS_S: [(f64, f64); 3] = [(0.0, 0.03), (0.03, 0.1), (0.1, 0.5)];
+
+/// The lowest key the upper-band board reads: C3. Under it the bands above
+/// 2 kHz are strike noise and longitudinal modes, as [`GATED`] says of the
+/// strike share.
+pub const UPPER_LOWEST_KEY: u8 = 48;
+
+/// One note's upper-band shares: `share_db[band][window]`, the share of
+/// [`UPPER_BANDS_HZ`]`[band]` in the whole band of
+/// [`UPPER_WINDOWS_S`]`[window]`, dB; NaN where the window is missing or
+/// silent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UpperReading {
+    pub share_db: [[f64; 3]; 3],
+}
+
+/// Reads one note's upper bands from wherever its onset is, by the same
+/// detector and the same Hann-windowed share as the strike column.
+pub fn read_upper(mono: &[f32], sample_rate: f64, _key: u8) -> UpperReading {
+    let onset = detect_onset(mono, sample_rate);
+    let skip = ((onset * sample_rate).round() as usize).min(mono.len());
+    let mono = &mono[skip..];
+    UpperReading {
+        share_db: std::array::from_fn(|b| {
+            let (lo, hi) = UPPER_BANDS_HZ[b];
+            std::array::from_fn(|w| {
+                share(
+                    window(mono, sample_rate, UPPER_WINDOWS_S[w]),
+                    sample_rate,
+                    lo,
+                    hi,
+                )
+            })
+        }),
+    }
+}
+
+/// One key at one velocity on the upper-band board. `recorded` is whether the
+/// library holds a recording of this key: where it does not, the reference is
+/// the reference player's transposition of the nearest one, which is what any
+/// sampler plays there and what a listener comparing the two instruments hears.
+#[derive(Clone, Copy, Debug)]
+pub struct UpperCell {
+    pub key: u8,
+    pub velocity: u8,
+    pub recorded: bool,
+    pub engine: UpperReading,
+    pub recording: UpperReading,
+    pub take: UpperReading,
+}
+
+/// Which keys a register mean is taken over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keys {
+    All,
+    Recorded,
+    Unsampled,
+}
+
+/// One block of (register, band, window) cells: every combination of the three.
+pub type UpperCells = (&'static [Register], &'static [usize], &'static [usize]);
+
+/// Which cells the upper-band column gates, as register means over every key
+/// and velocity — the strike column's aggregation, for its reason: one velocity
+/// of one register is noisy with the take. The per-velocity rows are printed,
+/// with their own floors, and not gated; every other cell is reported.
+///
+/// * **The treble, 2-4 and 4-8 kHz, 0-30 and 30-100 ms**: where the piece's
+///   excess was (`DECISIONS.md` 543), in the bands that carried it, over the
+///   windows the drawn rows' colour lives in. The 100-500 ms window is the
+///   decay's, and 8-16 kHz under C7 carries a few per cent of the piece's
+///   energy above 2 kHz; both are reported.
+/// * **The tenor's 4-8 kHz** over the same windows: the band the piece's
+///   excess was in, and in its bar on the drawn rows the colour stage does not
+///   touch. The tenor's 2-4 kHz is a known gap ([`UPPER_KNOWN_GAPS`]).
+/// * **Not the top octave**: its upper bands are its partial *decay*, which
+///   [`UPPER_KNOWN_GAPS`] reports.
+pub const UPPER_GATED: &[UpperCells] = &[
+    (&[Register::Treble], &[0, 1], &[0, 1]),
+    (&[Register::Tenor], &[1], &[0, 1]),
+];
+
+/// Measured against the same bars, reported and not gated (`DECISIONS.md`
+/// 545):
+///
+/// * **The top octave's 8-16 kHz over 30-500 ms.** The recordings' partials 2-3
+///   fall 15-25 dB in the first 100 ms there and the engine's 5-10; the tail
+///   stage writes no decay row above F#6 and refuses the top octave.
+/// * **The tenor's 2-4 kHz over 0-100 ms**, which reads 5-6 dB *darker* than
+///   the recordings on recorded and unsampled keys alike, the opposite sign of
+///   the treble's error; closing it on the drawn rows moves the melody board
+///   out of its bars (`DECISIONS.md` 544).
+pub const UPPER_KNOWN_GAPS: &[UpperCells] = &[
+    (&[Register::Top], &[2], &[1, 2]),
+    (&[Register::Tenor], &[0], &[0, 1]),
+];
+
+/// One gated upper-band number and its bar.
+#[derive(Clone, Copy, Debug)]
+pub struct UpperVerdict {
+    pub register: Register,
+    pub band: usize,
+    pub window: usize,
+    /// Register mean over every key and every velocity, engine minus recording.
+    pub value: f64,
+    /// The mean absolute take-to-take distance over the same cells.
+    pub floor: f64,
+    pub bar: f64,
+    /// How many of the register's cells the mean read, and how many there are:
+    /// a verdict that did not read every one of them does not pass, so a key
+    /// that rendered or recorded nothing cannot drop out of a passing mean.
+    pub read: usize,
+    pub cells: usize,
+    pub pass: bool,
+}
+
+/// The upper-band board: every key from [`UPPER_LOWEST_KEY`] up, recorded or
+/// not, at every velocity.
+#[derive(Clone, Debug)]
+pub struct UpperBoard {
+    pub cells: Vec<UpperCell>,
+}
+
+impl UpperBoard {
+    fn select(
+        &self,
+        register: Register,
+        velocity: Option<u8>,
+        keys: Keys,
+    ) -> impl Iterator<Item = &UpperCell> {
+        self.cells.iter().filter(move |c| {
+            Register::of(c.key) == register
+                && velocity.map_or(true, |v| c.velocity == v)
+                && match keys {
+                    Keys::All => true,
+                    Keys::Recorded => c.recorded,
+                    Keys::Unsampled => !c.recorded,
+                }
+        })
+    }
+
+    /// Engine minus recording for one cell.
+    pub fn error(cell: &UpperCell, band: usize, window: usize) -> f64 {
+        cell.engine.share_db[band][window] - cell.recording.share_db[band][window]
+    }
+
+    /// The neighbouring layer minus the recording for one cell.
+    pub fn take_error(cell: &UpperCell, band: usize, window: usize) -> f64 {
+        cell.take.share_db[band][window] - cell.recording.share_db[band][window]
+    }
+
+    fn reads(cell: &UpperCell, band: usize, window: usize) -> bool {
+        Self::error(cell, band, window).is_finite()
+            && Self::take_error(cell, band, window).is_finite()
+    }
+
+    /// Register mean, engine minus recording.
+    pub fn mean(
+        &self,
+        register: Register,
+        velocity: Option<u8>,
+        keys: Keys,
+        band: usize,
+        window: usize,
+    ) -> Option<f64> {
+        mean(
+            self.select(register, velocity, keys)
+                .filter(|c| Self::reads(c, band, window))
+                .map(|c| Self::error(c, band, window)),
+        )
+    }
+
+    /// How many cells a [`UpperBoard::mean`] over the same selection reads:
+    /// both the engine-recording and the take-recording distances finite.
+    pub fn count(
+        &self,
+        register: Register,
+        velocity: Option<u8>,
+        keys: Keys,
+        band: usize,
+        window: usize,
+    ) -> usize {
+        self.select(register, velocity, keys)
+            .filter(|c| Self::reads(c, band, window))
+            .count()
+    }
+
+    /// The register's mean absolute take-to-take distance over the same cells.
+    pub fn floor(
+        &self,
+        register: Register,
+        velocity: Option<u8>,
+        band: usize,
+        window: usize,
+    ) -> Option<f64> {
+        mean(
+            self.select(register, velocity, Keys::All)
+                .filter(|c| Self::reads(c, band, window))
+                .map(|c| Self::take_error(c, band, window).abs()),
+        )
+    }
+
+    pub fn velocities(&self) -> Vec<u8> {
+        let mut v: Vec<u8> = self.cells.iter().map(|c| c.velocity).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    fn judge(&self, blocks: &[UpperCells]) -> Vec<UpperVerdict> {
+        let mut out = Vec::new();
+        for &(registers, bands, windows) in blocks {
+            for &register in registers {
+                for &band in bands {
+                    for &window in windows {
+                        let cells = self.select(register, None, Keys::All).count();
+                        if cells == 0 {
+                            // Not on this board (a library that starts above
+                            // the register): nothing to judge.
+                            continue;
+                        }
+                        let read = self.count(register, None, Keys::All, band, window);
+                        // A register on the board that read nothing is a
+                        // failing verdict, not a missing one.
+                        let value = self
+                            .mean(register, None, Keys::All, band, window)
+                            .unwrap_or(f64::NAN);
+                        let floor = self.floor(register, None, band, window).unwrap_or(f64::NAN);
+                        let bar = (BAR_FACTOR * floor).max(MIN_BAR_DB);
+                        out.push(UpperVerdict {
+                            register,
+                            band,
+                            window,
+                            value,
+                            floor,
+                            bar,
+                            read,
+                            cells,
+                            pass: read == cells && value.abs() <= bar,
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The gate: [`UPPER_GATED`], register means over every velocity.
+    pub fn verdicts(&self) -> Vec<UpperVerdict> {
+        self.judge(UPPER_GATED)
+    }
+
+    /// [`UPPER_KNOWN_GAPS`] against the same bars, reported and not gated.
+    pub fn known_gaps(&self) -> Vec<UpperVerdict> {
+        self.judge(UPPER_KNOWN_GAPS)
+    }
+
+    /// The board as text.
+    pub fn report(&self) -> String {
+        use std::fmt::Write;
+        let band_name = |b: usize| {
+            let (lo, hi) = UPPER_BANDS_HZ[b];
+            format!("{}-{} kHz", lo / 1000.0, hi / 1000.0)
+        };
+        let window_name = |w: usize| {
+            let (a, b) = UPPER_WINDOWS_S[w];
+            format!("{:.0}-{:.0} ms", a * 1000.0, b * 1000.0)
+        };
+        let vels = self.velocities();
+        let mut s = String::new();
+        let _ = writeln!(
+            s,
+            "upper bands by time: share of the band in the window's whole band, engine minus \
+             recording, dB; every key from {UPPER_LOWEST_KEY} up, unsampled keys against the \
+             reference player's transposition; floor = mean |take - recording| at that velocity"
+        );
+        for b in 0..UPPER_BANDS_HZ.len() {
+            for w in 0..UPPER_WINDOWS_S.len() {
+                let _ = writeln!(s, "\n{} over {}", band_name(b), window_name(w));
+                let _ = write!(s, "{:>14} {:>10}", "register", "keys");
+                for v in &vels {
+                    let _ = write!(s, "{:>14}", format!("v{v} (floor)"));
+                }
+                let _ = writeln!(s, "{:>14}", "all (floor)");
+                for register in [Register::Tenor, Register::Treble, Register::Top] {
+                    for keys in [Keys::All, Keys::Recorded, Keys::Unsampled] {
+                        if self.select(register, None, keys).next().is_none() {
+                            continue;
+                        }
+                        let _ = write!(
+                            s,
+                            "{:>14} {:>10}",
+                            if keys == Keys::All {
+                                register.name()
+                            } else {
+                                ""
+                            },
+                            format!("{keys:?}").to_lowercase()
+                        );
+                        for v in vels.iter().map(|&v| Some(v)).chain([None]) {
+                            let m = self.mean(register, v, keys, b, w);
+                            let f = self.floor(register, v, b, w);
+                            match (m, keys) {
+                                (Some(m), Keys::All) => {
+                                    let _ = write!(
+                                        s,
+                                        "{:>14}",
+                                        format!("{m:+.2} ({:.2})", f.unwrap_or(f64::NAN))
+                                    );
+                                }
+                                (Some(m), _) => {
+                                    let _ = write!(s, "{:>14}", format!("{m:+.2}      "));
+                                }
+                                (None, _) => {
+                                    let _ = write!(s, "{:>14}", "-");
+                                }
+                            }
+                        }
+                        let _ = writeln!(s);
+                    }
+                }
+            }
+        }
+        let line = |s: &mut String, v: &UpperVerdict, fail: &str| {
+            let _ = writeln!(
+                s,
+                "  {:<14} {:<10} {:<10} {:>+7.2}  bar {:>5.2} (floor {:>4.2})  {}{}",
+                v.register.name(),
+                band_name(v.band),
+                window_name(v.window),
+                v.value,
+                v.bar,
+                v.floor,
+                if v.pass { "pass" } else { fail },
+                if v.read < v.cells {
+                    format!("  (read {} of {} cells)", v.read, v.cells)
+                } else {
+                    String::new()
+                }
+            );
+        };
+        let _ = writeln!(
+            s,
+            "\nverdicts (register mean over every key and velocity, bar = {BAR_FACTOR} x its floor, at least {MIN_BAR_DB} dB; the rows above are reported and not gated):"
+        );
+        for v in self.verdicts() {
+            line(&mut s, &v, "FAIL");
+        }
+        let _ = writeln!(
+            s,
+            "known gaps (same bars, reported and not gated; see register::UPPER_KNOWN_GAPS):"
+        );
+        for v in self.known_gaps() {
+            line(&mut s, &v, "over");
+        }
+        s
+    }
+}
+
+/// Renders and reads every key from [`UPPER_LOWEST_KEY`] up at every one of
+/// `velocities`, recorded or not; caching as [`measure`].
+pub fn measure_upper(
+    preset: &Preset,
+    sfz: &Path,
+    velocities: &[u8],
+    engine_cache: &EngineRenders,
+) -> Result<UpperBoard> {
+    measure_upper_with(preset, sfz, velocities, engine_cache, true)
+}
+
+/// [`measure_upper`] with nothing cached.
+pub fn measure_upper_uncached(
+    preset: &Preset,
+    sfz: &Path,
+    velocities: &[u8],
+) -> Result<UpperBoard> {
+    measure_upper_with(preset, sfz, velocities, &EngineRenders::off(), false)
+}
+
+fn measure_upper_with(
+    preset: &Preset,
+    sfz: &Path,
+    velocities: &[u8],
+    engine_cache: &EngineRenders,
+    reference_cached: bool,
+) -> Result<UpperBoard> {
+    check_velocities(velocities)?;
+    let library = SampleLibrary::from_sfz(sfz)?;
+    let recorded: Vec<u8> = library.keys().collect();
+    let keys: Vec<u8> = (UPPER_LOWEST_KEY..=piano_emulator::types::HIGHEST_KEY).collect();
+    let cells = render_cells(
+        preset,
+        sfz,
+        &library,
+        &keys,
+        velocities,
+        engine_cache,
+        reference_cached,
+        read_upper,
+    )?
+    .into_iter()
+    .map(|(key, velocity, [engine, recording, take])| UpperCell {
+        key,
+        velocity,
+        recorded: recorded.contains(&key),
+        engine,
+        recording,
+        take,
+    })
+    .collect();
+    Ok(UpperBoard { cells })
 }
 
 #[cfg(test)]
@@ -937,5 +1406,92 @@ mod tests {
             "{tenor:?}"
         );
         assert!(find(Statistic::StrikeHf, Register::Treble).pass);
+    }
+
+    fn upper_cell(key: u8, recorded: bool, e: f64, r: f64, t: f64) -> UpperCell {
+        let reading = |x: f64| UpperReading {
+            share_db: [[x; 3]; 3],
+        };
+        UpperCell {
+            key,
+            velocity: 90,
+            recorded,
+            engine: reading(e),
+            recording: reading(r),
+            take: reading(t),
+        }
+    }
+
+    #[test]
+    fn the_upper_shares_are_read_per_band_and_per_window_from_the_onset() {
+        // 1 kHz throughout, 5 kHz at a tenth of its amplitude for the first
+        // 30 ms only, after 0.1 s of silence the onset search must skip.
+        let mut x = vec![0.0f32; (0.1 * SR) as usize];
+        let n = (0.6 * SR) as usize;
+        x.extend((0..n).map(|i| {
+            let t = i as f64 / SR;
+            let hf = if t < 0.03 {
+                0.05 * (2.0 * std::f64::consts::PI * 5_000.0 * t).sin()
+            } else {
+                0.0
+            };
+            (0.5 * (2.0 * std::f64::consts::PI * 1_000.0 * t).sin() + hf) as f32
+        }));
+        let r = read_upper(&x, SR, 72);
+        // 4-8 kHz in 0-30 ms: -20 dB of the window, within the Hann's taper.
+        assert!((r.share_db[1][0] - db(0.01 / 1.01)).abs() < 1.0, "{r:?}");
+        // Nothing there after 30 ms, and nothing in 2-4 kHz at any time.
+        assert!(
+            r.share_db[1][2] < -60.0 && r.share_db[0][0] < -40.0,
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn the_upper_board_means_by_provenance_and_judges_against_the_take() {
+        let board = UpperBoard {
+            cells: vec![
+                upper_cell(72, true, -20.0, -20.0, -21.0),
+                upper_cell(73, false, -10.0, -20.0, -19.0),
+                upper_cell(74, false, -14.0, -20.0, -21.0),
+            ],
+        };
+        let at = |keys| board.mean(Register::Treble, None, keys, 1, 0).unwrap();
+        assert!((at(Keys::Recorded) - 0.0).abs() < 1e-12);
+        assert!((at(Keys::Unsampled) - 8.0).abs() < 1e-12);
+        assert!((at(Keys::All) - 16.0 / 3.0).abs() < 1e-12);
+        assert!((board.floor(Register::Treble, None, 1, 0).unwrap() - 1.0).abs() < 1e-12);
+        let v = board.verdicts();
+        // Tenor has no cells and is not judged; the treble's four cells fail.
+        assert_eq!(v.len(), 4);
+        assert!(v
+            .iter()
+            .all(|v| v.register == Register::Treble && !v.pass && (v.bar - 1.25).abs() < 1e-12));
+        assert!(board.mean(Register::Tenor, None, Keys::All, 1, 0).is_none());
+    }
+
+    #[test]
+    fn an_upper_verdict_that_did_not_read_every_cell_does_not_pass() {
+        // The recorded key is on its recording; the unsampled one rendered
+        // nothing. The mean over what was read is 0 dB, inside any bar, and the
+        // verdict must still not pass.
+        let mut silent = upper_cell(73, false, f64::NEG_INFINITY, -20.0, -19.0);
+        silent.engine.share_db = [[f64::NAN; 3]; 3];
+        let board = UpperBoard {
+            cells: vec![upper_cell(72, true, -20.0, -20.0, -21.0), silent],
+        };
+        let v = board.verdicts();
+        assert_eq!(v.len(), 4);
+        for v in &v {
+            assert!(v.value.abs() < 1e-12 && v.value.abs() <= v.bar);
+            assert_eq!((v.read, v.cells), (1, 2));
+            assert!(!v.pass);
+        }
+        // A register that read nothing at all still gets its verdicts, failing.
+        let mut dark = upper_cell(73, false, -10.0, -20.0, -19.0);
+        dark.engine.share_db = [[f64::NAN; 3]; 3];
+        let v = UpperBoard { cells: vec![dark] }.verdicts();
+        assert_eq!(v.len(), 4);
+        assert!(v.iter().all(|v| !v.pass && v.read == 0 && v.cells == 1));
     }
 }

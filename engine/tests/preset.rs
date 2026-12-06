@@ -284,15 +284,18 @@ fn the_measured_presets_provenance_list_matches_its_own_tables() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../presets/salamander-c5.toml");
     let preset = Preset::load(&path).expect("presets/salamander-c5.toml loads");
     let drawn = &preset.notes.synthesized_texture;
-    // 50 and not 60: the draw visits the 58 keys the library never sampled plus
-    // A7 and C8, whose recordings measured nothing, and ten of those sixty end
-    // up carrying nothing — the eight top-octave keys whose drawn row came out
-    // shorter than a roughness can live in, and D3 and D4, whose gain rows
-    // their own roughness ceiling refused and whose wires wrote no split (D3
-    // drew none; D4's two were refused by the beat-depth ceiling of
-    // `DECISIONS.md` 300, its own unison already beating over the piano's at
-    // both partials). A key that carries nothing declares nothing.
-    assert_eq!(drawn.len(), 50, "drawn keys: {drawn:?}");
+    // 56 and not 60: the draw visits the 58 keys the library never sampled plus
+    // A7 and C8, whose recordings measured nothing. The draw itself left ten of
+    // those sixty carrying nothing — eight top-octave keys whose drawn row came
+    // out shorter than a roughness can live in, and D3 and D4, whose gain rows
+    // their own roughness ceiling refused and whose wires wrote no split
+    // (`DECISIONS.md` 287, 300). The colour stage (`DECISIONS.md` 544) then
+    // writes a row for every unsampled key from C5 up and names the six it
+    // wrote from nothing here (C#7, E7, F7, G7, G#7 and B7), because the row
+    // is not a measurement of the key. A7 and C8 are recorded keys, which it
+    // does not touch, and D3 and D4 are under C5; the four stay empty. A key
+    // that carries nothing declares nothing.
+    assert_eq!(drawn.len(), 56, "drawn keys: {drawn:?}");
     for &key in drawn {
         let index = usize::from(key - piano_emulator::types::LOWEST_KEY);
         assert!(

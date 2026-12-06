@@ -18,6 +18,15 @@
 //!   there, by more than the register's own floor, so the fitted decay is
 //!   pinned by a measurement and not only by a number in the preset.
 //!
+//! * **the upper bands by time** (`DECISIONS.md` 545) — the treble's shares of
+//!   2-4 and 4-8 kHz and the tenor's of 4-8 kHz, over 0-30 and 30-100 ms, read
+//!   at *every* key from C3 up (the unsampled ones against the reference
+//!   player's transposition of their neighbour), inside bars from the same
+//!   take-to-take floor; its falsification, the same instrument with every row
+//!   the library did not measure taken back out (the engine's own colour, which
+//!   is what a draw that carries no colour leaves standing); and its two known
+//!   gaps, the top octave's 8-16 kHz and the tenor's 2-4 kHz.
+//!
 //! Every test skips when `data/salamander` is not in the tree, like every other
 //! test that needs the library, and is `#[cfg_attr(debug_assertions, ignore)]`
 //! like `tuner/tests/calibration.rs`'s gates: a board of 150 engine notes is a
@@ -27,7 +36,10 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use piano_emulator::preset::{Preset, RegisterVelocityCurve, VelocityCurve};
-use piano_tuner::register::{body_band, measure_uncached, Board, Register, Statistic, VELOCITIES};
+use piano_tuner::register::{
+    body_band, measure_uncached, measure_upper_uncached, Board, Keys, Register, Statistic,
+    UpperBoard, UPPER_BANDS_HZ, UPPER_LOWEST_KEY, UPPER_WINDOWS_S, VELOCITIES,
+};
 
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -243,5 +255,190 @@ fn the_body_band_under_the_note_is_inside_its_bar() {
             v.value,
             v.bar
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The upper bands by time, at every key (`DECISIONS.md` 545)
+// ---------------------------------------------------------------------------
+
+/// The shipped preset with every row the library did not measure taken back
+/// out: each key named in `notes.synthesized_texture` loses its gain row and
+/// its splits, and plays the engine's own excitation. That is the colour a
+/// drawn row with no tilt of its own leaves standing (`DECISIONS.md` 286). It
+/// is not the parent of this change, which kept its drawn rows and read
+/// +4.74 dB in the treble's 4-8 kHz over 0-30 ms on this board; this control
+/// reads +3.86 there.
+fn without_unmeasured_rows(mut preset: Preset) -> Preset {
+    let drawn = preset.notes.synthesized_texture.clone();
+    assert!(
+        !drawn.is_empty(),
+        "the shipped preset names no unmeasured rows"
+    );
+    for key in drawn {
+        let i = usize::from(key - 21);
+        if let Some(row) = preset.notes.partial_gains.get_mut(i) {
+            row.clear();
+        }
+        if let Some(row) = preset.notes.false_beat.get_mut(i) {
+            row.clear();
+        }
+    }
+    preset.notes.synthesized_texture.clear();
+    preset.validate().expect("taking rows out is still legal");
+    preset
+}
+
+fn upper(preset: &Preset) -> UpperBoard {
+    let sfz = sfz().expect("checked by the caller");
+    measure_upper_uncached(preset, &sfz, &VELOCITIES).expect("the upper board measures")
+}
+
+fn shipped_upper() -> Option<&'static UpperBoard> {
+    static BOARD: OnceLock<Option<UpperBoard>> = OnceLock::new();
+    BOARD
+        .get_or_init(|| sfz().map(|_| upper(&shipped_preset())))
+        .as_ref()
+}
+
+fn colourless_upper() -> Option<&'static UpperBoard> {
+    static BOARD: OnceLock<Option<UpperBoard>> = OnceLock::new();
+    BOARD
+        .get_or_init(|| sfz().map(|_| upper(&without_unmeasured_rows(shipped_preset()))))
+        .as_ref()
+}
+
+fn verdict_line(v: &piano_tuner::register::UpperVerdict) -> String {
+    let (lo, hi) = UPPER_BANDS_HZ[v.band];
+    let (a, b) = UPPER_WINDOWS_S[v.window];
+    format!(
+        "{} {}-{} kHz {:.0}-{:.0} ms: {:+.2} dB against a bar of {:.2}",
+        v.register.name(),
+        lo / 1000.0,
+        hi / 1000.0,
+        a * 1000.0,
+        b * 1000.0,
+        v.value,
+        v.bar
+    )
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+fn the_upper_bands_of_every_key_are_inside_their_bars() {
+    let Some(board) = shipped_upper() else {
+        eprintln!("no data/salamander in this tree; skipping the upper-band gate");
+        return;
+    };
+    let report = board.report();
+    println!("{report}");
+    let keys = usize::from(piano_emulator::types::HIGHEST_KEY - UPPER_LOWEST_KEY + 1);
+    assert_eq!(
+        board.cells.len(),
+        keys * VELOCITIES.len(),
+        "the board read {} cells\n{report}",
+        board.cells.len()
+    );
+    // Every unsampled key is on the board — the whole point of it. Salamander
+    // records every third key, 21 of the 61 from C3 up.
+    let unsampled = board
+        .cells
+        .iter()
+        .filter(|c| !c.recorded && c.velocity == VELOCITIES[0])
+        .count();
+    assert_eq!(
+        unsampled,
+        keys - 21,
+        "unsampled keys read: {unsampled}\n{report}"
+    );
+    let verdicts = board.verdicts();
+    assert_eq!(
+        verdicts.len(),
+        6,
+        "the gate judged {} of its 6 cells\n{report}",
+        verdicts.len()
+    );
+    // Every gated mean reads every cell it was written for, the unsampled
+    // keys' and the recorded keys' at every velocity: a mean the recorded keys
+    // alone carried would pass on exactly the defect this gate exists for.
+    for v in &verdicts {
+        for keys in [Keys::Unsampled, Keys::Recorded] {
+            let cells = board
+                .cells
+                .iter()
+                .filter(|c| Register::of(c.key) == v.register)
+                .filter(|c| c.recorded == (keys == Keys::Recorded))
+                .count();
+            let read = board.count(v.register, None, keys, v.band, v.window);
+            assert!(
+                cells > 0 && read == cells,
+                "{}: {keys:?} keys read {read} of {cells} cells\n{report}",
+                verdict_line(v)
+            );
+        }
+    }
+    let failed: Vec<String> = verdicts
+        .iter()
+        .filter(|v| !v.pass)
+        .map(verdict_line)
+        .collect();
+    assert!(failed.is_empty(), "{}\n{report}", failed.join("\n"));
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+fn the_upper_band_gate_fails_on_rows_that_carry_no_colour() {
+    let Some(before) = colourless_upper() else {
+        eprintln!("no data/salamander in this tree; skipping the upper-band falsification");
+        return;
+    };
+    let report = before.report();
+    println!("{report}");
+    // The treble is where the drawn rows left the engine's own colour
+    // standing, and every cell the gate names there must see it.
+    let treble: Vec<_> = before
+        .verdicts()
+        .into_iter()
+        .filter(|v| v.register == Register::Treble)
+        .collect();
+    assert_eq!(treble.len(), 4, "{report}");
+    for v in treble {
+        // Over the bar on the bright side: the defect was too much upper band,
+        // and a reading too dark would be a different failure.
+        assert!(
+            v.value > v.bar,
+            "the engine's own colour passes the upper-band gate at {}, so the column \
+             does not test what it was written for\n{report}",
+            verdict_line(&v)
+        );
+    }
+}
+
+#[test]
+#[ignore = "DECISIONS.md 545 known gap: the top octave's 8-16 kHz reads about +3.4 dB over 30-100 ms and +4.0 over 100-500 ms against bars of 1.6 and 1.5 on the shipped preset (+10.8 and +14.9 before the colour stage), growing with velocity: the recordings' upper partials there fall 15-25 dB in the first 100 ms and the engine's 5-10, and no stage fits a decay row above F#6. Run with --ignored --release to read the current distance"]
+fn the_top_octaves_upper_band_is_inside_its_bar() {
+    known_gap(Register::Top);
+}
+
+#[test]
+#[ignore = "DECISIONS.md 545 known gap: the tenor's 2-4 kHz reads about -5.2 dB over 0-30 ms and -5.8 over 30-100 ms against bars of 3.0, on recorded and unsampled keys alike and unchanged by the colour stage, which closes from C5 up. Run with --ignored --release to read the current distance"]
+fn the_tenors_2_to_4_khz_is_inside_its_bar() {
+    known_gap(Register::Tenor);
+}
+
+fn known_gap(register: Register) {
+    let Some(board) = shipped_upper() else {
+        eprintln!("no data/salamander in this tree; skipping the known gap");
+        return;
+    };
+    let report = board.report();
+    let gaps: Vec<_> = board
+        .known_gaps()
+        .into_iter()
+        .filter(|v| v.register == register)
+        .collect();
+    assert_eq!(gaps.len(), 2, "{report}");
+    for v in gaps {
+        assert!(v.pass, "{}\n{report}", verdict_line(&v));
     }
 }
