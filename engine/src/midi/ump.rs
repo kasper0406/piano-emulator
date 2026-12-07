@@ -43,10 +43,13 @@ use crate::types::{
     MIDI1_MAX_VELOCITY,
 };
 
-/// MIDI controller numbers for the three pedals. Same three as the file reader.
+/// MIDI controller numbers for the three pedals and channel-mode panic
+/// messages. Same set as the file reader.
 const CC_SUSTAIN: u8 = 64;
 const CC_SOSTENUTO: u8 = 66;
 const CC_UNA_CORDA: u8 = 67;
+const CC_ALL_SOUND_OFF: u8 = 120;
+const CC_ALL_NOTES_OFF: u8 = 123;
 
 /// UMP message types we look at. The rest are skipped by length.
 const MT_MIDI1_CHANNEL_VOICE: u8 = 0x2;
@@ -162,6 +165,8 @@ fn controller(index: u8, position: f32, down: bool) -> Option<Event> {
         CC_SUSTAIN => Some(Event::Pedal(PedalEvent::Sustain(position.clamp(0.0, 1.0)))),
         CC_SOSTENUTO => Some(Event::Pedal(PedalEvent::Sostenuto(down))),
         CC_UNA_CORDA => Some(Event::Pedal(PedalEvent::UnaCorda(down))),
+        CC_ALL_SOUND_OFF => Some(Event::AllSoundOff),
+        CC_ALL_NOTES_OFF => Some(Event::AllNotesOff),
         _ => None,
     }
 }

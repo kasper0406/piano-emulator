@@ -2039,11 +2039,13 @@ impl PianoString {
         self.vertical.is_idle() && self.horizontal.is_idle()
     }
 
-    /// Silences the string immediately (used by `AllOff`).
+    /// Silences the string immediately and restores nominal strike/sympathetic
+    /// mode gains (used by `AllOff` / `AllSoundOff`).
     pub fn reset(&mut self) {
         self.vertical.reset_state();
         self.horizontal.reset_state();
         self.excitation.fill(0.0);
+        self.set_strike(false, u16::from(NOMINAL_STRIKE_VELOCITY));
     }
 }
 

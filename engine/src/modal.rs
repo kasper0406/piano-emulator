@@ -61,14 +61,22 @@ impl SideWeights {
     }
 }
 
-/// What a silent block does with one chunk ([`ModalBank::cull`]).
-enum Fate {
-    /// Run it.
-    Live,
-    /// Zeroed, or zero already: skip it.
-    Dropped,
-    /// Its mid is culled and its side is not: run it for the side alone.
-    SideOnly,
+/// Per-chunk relationship between the mid resonator state `(re, im)` and the
+/// side read-out state `(side_re, side_im)` (`DECISIONS.md` 590).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SideState {
+    /// Normal coupled operation: mid and side read from `(re, im)`.
+    Coupled,
+    /// Mid was culled or frozen below `IDLE_ENERGY` while the side was still
+    /// over `CULL_AMPLITUDE`. `(re, im)` remains identical to a side-less bank,
+    /// while `(side_re, side_im)` runs freely for the side tail alone.
+    Tail,
+    /// Side diverged from `(re, im)` (a spent tail zeroed `(side_re, side_im)`
+    /// while `(re, im)` held a frozen mid residue, or a drive arrived
+    /// mid-tail). Mid continues from `(re, im)` bit-exact with a side-less
+    /// bank, while side evolves continuously from `(side_re, side_im)` until
+    /// their difference decays below the floor and the chunk re-couples.
+    Decoupled,
 }
 
 #[inline(always)]
@@ -141,13 +149,12 @@ pub struct ModalBank {
     // (`DECISIONS.md` 590). 1 for a mode with no side weight; never read by a
     // block that does not read the side.
     floor_weight: Vec<f32>,
-    // Per mode of a side-only chunk (`side_only`): the state a bank without
-    // side weights holds there — zero where its cull dropped the chunk, the
-    // frozen residue where it went idle with the chunk still in it — which
-    // the chunk gets back the moment it stops running for the side alone.
-    // Never read for a chunk that is not side-only.
-    rest_re: Vec<f32>,
-    rest_im: Vec<f32>,
+    // Per mode of a side-tail or decoupled chunk (`SideState::Tail` /
+    // `SideState::Decoupled`): the side's own resonator state, evolving
+    // continuously without disturbing `(re, im)`, which always stays bit-exact
+    // with a bank without side weights.
+    side_re: Vec<f32>,
+    side_im: Vec<f32>,
     // Unit phasor e^(i*w_k), kept so the pole can be rebuilt from a new radius.
     cos_w: Vec<f32>,
     sin_w: Vec<f32>,
@@ -172,18 +179,11 @@ pub struct ModalBank {
     /// entries once the bank has a side, allocated when the first weight is
     /// set (which is construction, never the render path), empty otherwise.
     side_acc: Vec<[f32; LANES]>,
-    /// Per chunk: the mid has gone — culled, or frozen with the bank gone
-    /// idle — while the side is still over the floor (`DECISIONS.md` 590).
-    /// The chunk's state runs on for the side and adds nothing to the mid;
-    /// what a bank without side weights holds there is kept in `rest_*` and
-    /// put back when the chunk stops, so the mid is to the bit that bank's.
-    side_only: Vec<bool>,
-    /// Per chunk: its side has been rendered to the floor by the tail, and
-    /// its state is the residue the bank without side weights froze there.
-    /// That residue's side is the one just rendered, so the next silent block
-    /// culls the chunk on its mid alone rather than play it again; anything
-    /// that drives the bank first clears it.
-    side_spent: Vec<bool>,
+    /// Per chunk: whether the side reads `(re, im)` directly (`Coupled`),
+    /// runs a free tail in `(side_re, side_im)` after the mid went silent
+    /// (`Tail`), or tracks its own continuous state in `(side_re, side_im)`
+    /// after a tail retired or was interrupted by a drive (`Decoupled`).
+    side_state: Vec<SideState>,
     /// Some chunk is running for its side alone: the bank's side outlives its
     /// mid, and `idle` — which is the mid's, to the bit a bank without side
     /// weights — does not say so.
@@ -206,8 +206,8 @@ impl ModalBank {
             h_re: z(),
             h_im: z(),
             floor_weight: z(),
-            rest_re: z(),
-            rest_im: z(),
+            side_re: z(),
+            side_im: z(),
             cos_w: z(),
             sin_w: z(),
             freq: z(),
@@ -221,8 +221,7 @@ impl ModalBank {
             idle: true,
             has_side: false,
             side_acc: Vec::new(),
-            side_only: Vec::with_capacity(n / LANES),
-            side_spent: Vec::with_capacity(n / LANES),
+            side_state: Vec::with_capacity(n / LANES),
             side_tail: false,
         }
     }
@@ -244,8 +243,7 @@ impl ModalBank {
         for v in self.arrays_mut() {
             v.clear();
         }
-        self.side_only.clear();
-        self.side_spent.clear();
+        self.side_state.clear();
         self.side_tail = false;
         self.len = 0;
         self.ramping = false;
@@ -267,8 +265,7 @@ impl ModalBank {
             for v in self.arrays_mut() {
                 v.resize(v.len() + LANES, 0.0);
             }
-            self.side_only.push(false);
-            self.side_spent.push(false);
+            self.side_state.push(SideState::Coupled);
         }
         self.len = k + 1;
         self.re[k] = 0.0;
@@ -356,13 +353,11 @@ impl ModalBank {
             self.side_acc = vec![[0.0; LANES]; BLOCK];
         }
         if !self.has_side {
-            // Nothing reads a side any more: every chunk running for it alone
-            // goes back to what a bank without side weights holds there.
-            for chunk in 0..self.side_only.len() {
-                if self.side_only[chunk] {
-                    self.leave_side_only(chunk * LANES);
-                }
-            }
+            // Nothing reads a side any more: `(re, im)` already holds the
+            // exact side-less mid state, so just clear the auxiliary side state.
+            self.side_re.fill(0.0);
+            self.side_im.fill(0.0);
+            self.side_state.fill(SideState::Coupled);
             self.side_tail = false;
         }
     }
@@ -388,9 +383,9 @@ impl ModalBank {
     /// Renders one block of the side's tail alone and **adds** it into `side`
     /// (`DECISIONS.md` 590): only the chunks running for their side, on the
     /// free recurrence, each dropped when its side reaches the floor. Nothing
-    /// else in the bank moves — not another chunk's state, not a pole, not
-    /// `idle` — so a bank asked for this while its mid is idle is, for every
-    /// later block, the bank without side weights that was not run at all.
+    /// else in the bank moves — not `(re, im)`, not a pole, not `idle` — so a
+    /// bank asked for this while its mid is idle stays bit-exact with a bank
+    /// without side weights.
     pub fn process_side_tail(&mut self, side: &mut [f32]) {
         let n = side.len();
         if !self.side_tail || n == 0 || n > self.side_acc.len() {
@@ -400,20 +395,19 @@ impl ModalBank {
         acc[..n].fill([0.0; LANES]);
         let floor = CULL_AMPLITUDE * CULL_AMPLITUDE;
         let mut tail = false;
-        for chunk in 0..self.side_only.len() {
-            if !self.side_only[chunk] {
+        for chunk in 0..self.side_state.len() {
+            if self.side_state[chunk] != SideState::Tail {
                 continue;
             }
             let base = chunk * LANES;
-            let (peak, finite) = self.side_peak(base);
+            let (peak, finite) = self.side_peak_of(&self.side_re, &self.side_im, base);
             if finite && peak >= floor {
                 // No damper moves while the strings are not run, so the radius
                 // is where it is: no walk, and no snap.
                 self.run_side_only(base, false, 0.0, &mut acc[..n]);
                 tail = true;
             } else {
-                self.leave_side_only(base);
-                self.side_spent[chunk] = true;
+                self.retire_side_tail(base);
             }
         }
         for (s, a) in side.iter_mut().zip(&acc[..n]) {
@@ -426,17 +420,19 @@ impl ModalBank {
     /// How many chunks are running for their side alone.
     #[cfg(test)]
     pub(crate) fn side_only_chunks(&self) -> usize {
-        self.side_only.iter().filter(|&&v| v).count()
+        self.side_state
+            .iter()
+            .filter(|&&s| s == SideState::Tail)
+            .count()
     }
 
     /// Silences the resonators without changing the mode layout.
     pub fn reset_state(&mut self) {
         self.re.iter_mut().for_each(|v| *v = 0.0);
         self.im.iter_mut().for_each(|v| *v = 0.0);
-        self.rest_re.iter_mut().for_each(|v| *v = 0.0);
-        self.rest_im.iter_mut().for_each(|v| *v = 0.0);
-        self.side_only.iter_mut().for_each(|v| *v = false);
-        self.side_spent.iter_mut().for_each(|v| *v = false);
+        self.side_re.iter_mut().for_each(|v| *v = 0.0);
+        self.side_im.iter_mut().for_each(|v| *v = 0.0);
+        self.side_state.iter_mut().for_each(|s| *s = SideState::Coupled);
         self.side_tail = false;
         self.idle = true;
     }
@@ -530,38 +526,85 @@ impl ModalBank {
             Vec::new()
         };
 
+        let floor = CULL_AMPLITUDE * CULL_AMPLITUDE;
         for base in (0..self.re.len()).step_by(LANES) {
             let chunk = base / LANES;
-            if self.has_side && self.side_only[chunk] && (!SIDE || !silent_input) {
-                // The mid of this chunk has gone, and the bank without side
-                // weights holds its `rest` here: so does this one from the
-                // moment anything but the side's tail is asked of it — a drive
-                // arriving, or a block that reads the mid alone. The pole is
-                // already where that bank's is (a side-only block ends on its
-                // target, as a culled one does, and the tail moves none), and
-                // a damper moving this block must ramp it here as it ramps it
-                // there.
-                self.leave_side_only(base);
+            if !SIDE && self.has_side && self.side_state[chunk] == SideState::Tail {
+                // Mid-only render drops any active side tail but leaves
+                // `Decoupled` intact so a spent side tail cannot be revived by
+                // an intervening mid-only block.
+                self.retire_side_tail(base);
             }
-            let spent = self.has_side && self.side_spent[chunk];
-            if spent {
-                self.side_spent[chunk] = false;
-            }
-            let side_only = if silent_input {
-                match self.cull::<SIDE>(base, spent) {
-                    Fate::Dropped => continue,
-                    Fate::SideOnly => true,
-                    Fate::Live => false,
-                }
-            } else {
-                false
-            };
 
-            if SIDE && side_only {
-                // Kept out of line: the hot loop below is the one every live
-                // chunk runs, and its code is what it was without this case.
-                self.run_side_only(base, ramping, inv_n, &mut acc[..n]);
-                tail = true;
+            if silent_input {
+                let (mid_live, any_nonzero, any_nonfinite) = self.inspect_mid_chunk(base, floor);
+                if !mid_live {
+                    if SIDE {
+                        match self.side_state[chunk] {
+                            SideState::Coupled => {
+                                let (side_peak, finite) =
+                                    self.side_peak_of(&self.re, &self.im, base);
+                                if !any_nonfinite && finite && side_peak >= floor {
+                                    self.side_re[base..base + LANES]
+                                        .copy_from_slice(&self.re[base..base + LANES]);
+                                    self.side_im[base..base + LANES]
+                                        .copy_from_slice(&self.im[base..base + LANES]);
+                                    self.re[base..base + LANES].fill(0.0);
+                                    self.im[base..base + LANES].fill(0.0);
+                                    self.side_state[chunk] = SideState::Tail;
+                                    self.run_side_only(base, ramping, inv_n, &mut acc[..n]);
+                                    tail = true;
+                                    continue;
+                                }
+                            }
+                            SideState::Tail | SideState::Decoupled => {
+                                self.re[base..base + LANES].fill(0.0);
+                                self.im[base..base + LANES].fill(0.0);
+                                let (side_peak, finite) =
+                                    self.side_peak_of(&self.side_re, &self.side_im, base);
+                                if finite && side_peak >= floor {
+                                    self.side_state[chunk] = SideState::Tail;
+                                    self.run_side_only(base, ramping, inv_n, &mut acc[..n]);
+                                    tail = true;
+                                    continue;
+                                }
+                                self.side_re[base..base + LANES].fill(0.0);
+                                self.side_im[base..base + LANES].fill(0.0);
+                                self.side_state[chunk] = SideState::Coupled;
+                            }
+                        }
+                    } else if self.has_side && self.side_state[chunk] == SideState::Decoupled {
+                        // Mid is being dropped to zero; zero side state too so
+                        // both are zero and cleanly re-coupled.
+                        self.side_re[base..base + LANES].fill(0.0);
+                        self.side_im[base..base + LANES].fill(0.0);
+                        self.side_state[chunk] = SideState::Coupled;
+                    }
+                    if any_nonzero || ramping {
+                        self.drop_chunk(base);
+                    }
+                    continue;
+                }
+            }
+
+            if self.has_side && self.side_state[chunk] != SideState::Coupled {
+                // Rare cold path: a drive arrived mid-tail or while the side
+                // state was decoupled after retiring a spent tail. Step mid
+                // from `(re, im)` (bit-exact with a side-less bank) and side
+                // continuously from `(side_re, side_im)` so a spent tail never
+                // replays, a mid-tail drive never snaps phase, and an
+                // intervening mid-only `process_add` still excites the side.
+                self.run_decoupled::<SIDE>(
+                    base,
+                    input,
+                    silent_input,
+                    out,
+                    ramping,
+                    inv_n,
+                    if SIDE { &mut acc[..n] } else { &mut [] },
+                    floor,
+                    &mut total_energy,
+                );
                 continue;
             }
 
@@ -656,25 +699,37 @@ impl ModalBank {
         self.idle = total_energy < IDLE_ENERGY;
         if SIDE && self.idle {
             // The bank without side weights stops here with whatever is left
-            // in its chunks frozen, and is not run again until something
-            // drives it. A chunk whose side is still over the floor runs on
-            // for the side alone from that residue, which is kept as its
-            // `rest`: a block that drives the bank again starts from it, as
-            // that bank does, and a silent one finds it under the floor and
-            // culls it, as that bank does (`IDLE_ENERGY` is under every
-            // mode's floor).
-            let floor = CULL_AMPLITUDE * CULL_AMPLITUDE;
-            for chunk in 0..self.side_only.len() {
+            // in its chunks frozen in `(re, im)`, and is not run again until
+            // something drives it. A chunk whose side is still over the floor
+            // runs on in `(side_re, side_im)` for the side alone without ever
+            // touching `(re, im)`.
+            for chunk in 0..self.side_state.len() {
                 let base = chunk * LANES;
-                if self.side_only[chunk] {
-                    continue;
-                }
-                let (peak, finite) = self.side_peak(base);
-                if finite && peak >= floor {
-                    self.rest_re[base..base + LANES].copy_from_slice(&self.re[base..base + LANES]);
-                    self.rest_im[base..base + LANES].copy_from_slice(&self.im[base..base + LANES]);
-                    self.side_only[chunk] = true;
-                    tail = true;
+                match self.side_state[chunk] {
+                    SideState::Tail => {
+                        // Already running a side tail on this block.
+                    }
+                    SideState::Coupled => {
+                        let (peak, finite) = self.side_peak_of(&self.re, &self.im, base);
+                        if finite && peak >= floor {
+                            self.side_re[base..base + LANES]
+                                .copy_from_slice(&self.re[base..base + LANES]);
+                            self.side_im[base..base + LANES]
+                                .copy_from_slice(&self.im[base..base + LANES]);
+                            self.side_state[chunk] = SideState::Tail;
+                            tail = true;
+                        }
+                    }
+                    SideState::Decoupled => {
+                        let (peak, finite) =
+                            self.side_peak_of(&self.side_re, &self.side_im, base);
+                        if finite && peak >= floor {
+                            self.side_state[chunk] = SideState::Tail;
+                            tail = true;
+                        } else {
+                            self.retire_side_tail(base);
+                        }
+                    }
                 }
             }
         }
@@ -682,16 +737,14 @@ impl ModalBank {
     }
 
     /// One silent block of a chunk whose mid has been culled while its side
-    /// has not (`DECISIONS.md` 590): the free recurrence, read for the side
-    /// alone, and — under a damper ramp — the radius walked as a live chunk
-    /// walks it. None of its energy is the mid's, which is what `idle` reads,
-    /// exactly as for a bank without a side.
+    /// has not (`DECISIONS.md` 590): runs `(side_re, side_im)` on the free
+    /// recurrence without touching `(re, im)`.
     #[cold]
     #[inline(never)]
     fn run_side_only(&mut self, base: usize, ramping: bool, inv_n: f32, acc: &mut [[f32; LANES]]) {
         let mut c = Chunk {
-            re: read4(&self.re, base),
-            im: read4(&self.im, base),
+            re: read4(&self.side_re, base),
+            im: read4(&self.side_im, base),
             a_re: read4(&self.a_re, base),
             a_im: read4(&self.a_im, base),
             g_re: read4(&self.g_re, base),
@@ -726,8 +779,140 @@ impl ModalBank {
                 h.accumulate(&c, a);
             }
         }
-        self.re[base..base + LANES].copy_from_slice(&c.re);
-        self.im[base..base + LANES].copy_from_slice(&c.im);
+        self.side_re[base..base + LANES].copy_from_slice(&c.re);
+        self.side_im[base..base + LANES].copy_from_slice(&c.im);
+    }
+
+    /// Cold path for a chunk whose side state is decoupled from `(re, im)`.
+    /// Steps mid from `(re, im)` (bit-exact with a side-less bank) and side
+    /// from `(side_re, side_im)` using the same pole trajectory and input.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn run_decoupled<const SIDE: bool>(
+        &mut self,
+        base: usize,
+        input: &[f32],
+        silent_input: bool,
+        out: &mut [f32],
+        ramping: bool,
+        inv_n: f32,
+        acc: &mut [[f32; LANES]],
+        floor: f32,
+        total_energy: &mut f32,
+    ) {
+        let mut mid = Chunk {
+            re: read4(&self.re, base),
+            im: read4(&self.im, base),
+            a_re: read4(&self.a_re, base),
+            a_im: read4(&self.a_im, base),
+            g_re: read4(&self.g_re, base),
+            g_im: read4(&self.g_im, base),
+        };
+        let mut side = Chunk {
+            re: read4(&self.side_re, base),
+            im: read4(&self.side_im, base),
+            a_re: mid.a_re,
+            a_im: mid.a_im,
+            g_re: mid.g_re,
+            g_im: mid.g_im,
+        };
+        let h = if SIDE {
+            SideWeights {
+                re: read4(&self.h_re, base),
+                im: read4(&self.h_im, base),
+            }
+        } else {
+            SideWeights {
+                re: [0.0; LANES],
+                im: [0.0; LANES],
+            }
+        };
+        if ramping {
+            let mut d_re = [0.0f32; LANES];
+            let mut d_im = [0.0f32; LANES];
+            for l in 0..LANES {
+                let dr = (self.r_tgt[base + l] - self.r_cur[base + l]) * inv_n;
+                d_re[l] = dr * self.cos_w[base + l];
+                d_im[l] = dr * self.sin_w[base + l];
+            }
+            if SIDE {
+                for ((o, &x), a) in out.iter_mut().zip(input).zip(acc.iter_mut()) {
+                    for l in 0..LANES {
+                        mid.a_re[l] += d_re[l];
+                        mid.a_im[l] += d_im[l];
+                        side.a_re[l] += d_re[l];
+                        side.a_im[l] += d_im[l];
+                    }
+                    *o += mid.step(x);
+                    side.step(x);
+                    h.accumulate(&side, a);
+                }
+            } else {
+                for (o, &x) in out.iter_mut().zip(input) {
+                    for l in 0..LANES {
+                        mid.a_re[l] += d_re[l];
+                        mid.a_im[l] += d_im[l];
+                        side.a_re[l] += d_re[l];
+                        side.a_im[l] += d_im[l];
+                    }
+                    *o += mid.step(x);
+                    side.step(x);
+                }
+            }
+            for l in 0..LANES {
+                self.snap_pole(base + l);
+            }
+        } else if silent_input {
+            if SIDE {
+                for (o, a) in out.iter_mut().zip(acc.iter_mut()) {
+                    *o += mid.step_free();
+                    side.step_free();
+                    h.accumulate(&side, a);
+                }
+            } else {
+                for o in out.iter_mut() {
+                    *o += mid.step_free();
+                    side.step_free();
+                }
+            }
+        } else if SIDE {
+            for ((o, &x), a) in out.iter_mut().zip(input).zip(acc.iter_mut()) {
+                *o += mid.step(x);
+                side.step(x);
+                h.accumulate(&side, a);
+            }
+        } else {
+            for (o, &x) in out.iter_mut().zip(input) {
+                *o += mid.step(x);
+                side.step(x);
+            }
+        }
+        let mut diff_peak = 0.0f32;
+        let mut diff_finite = true;
+        for l in 0..LANES {
+            // Accumulate into `total_energy` in the exact same lane order as
+            // the coupled hot path so `self.idle` cannot diverge by 1 ULP.
+            *total_energy += mid.re[l] * mid.re[l] + mid.im[l] * mid.im[l];
+            let dr = mid.re[l] - side.re[l];
+            let di = mid.im[l] - side.im[l];
+            diff_finite &= dr.is_finite() && di.is_finite();
+            let d = (dr * dr + di * di) * self.floor_weight[base + l];
+            if d > diff_peak {
+                diff_peak = d;
+            }
+        }
+        self.re[base..base + LANES].copy_from_slice(&mid.re);
+        self.im[base..base + LANES].copy_from_slice(&mid.im);
+        if diff_finite && diff_peak < floor * 1.0e-6 {
+            self.side_re[base..base + LANES].fill(0.0);
+            self.side_im[base..base + LANES].fill(0.0);
+            self.side_state[base / LANES] = SideState::Coupled;
+        } else {
+            self.side_re[base..base + LANES].copy_from_slice(&side.re);
+            self.side_im[base..base + LANES].copy_from_slice(&side.im);
+            self.side_state[base / LANES] = SideState::Decoupled;
+        }
     }
 
     /// Sum of |s_k|^2 over the bank — a cheap proxy for stored energy.
@@ -744,19 +929,9 @@ impl ModalBank {
         self.idle
     }
 
-    /// Decides what a silent block does with one chunk: drops it when every
-    /// mode has decayed past audibility (zeroing it, so it needs no further
-    /// processing), and otherwise keeps it.
-    ///
-    /// The mid's test is exactly what it always was: `|s|` against
-    /// [`CULL_AMPLITUDE`], so the mid a bank renders does not depend on whether
-    /// its side is read. When the block reads the side (`SIDE`), a chunk whose
-    /// mid has fallen under the floor while some mode's side `|h s|` — `|h|`
-    /// times larger, up to 48 dB — has not is kept for the side alone
-    /// ([`Fate::SideOnly`]) rather than cut off there (`DECISIONS.md` 590) —
-    /// unless its side is `spent`, already rendered to the floor by the tail
-    /// from the very residue the chunk now holds.
-    fn cull<const SIDE: bool>(&mut self, base: usize, spent: bool) -> Fate {
+    /// Checks whether a chunk's mid state `(re, im)` stays above the culling
+    /// floor, matching a side-less bank's cull decision exactly.
+    fn inspect_mid_chunk(&self, base: usize, floor: f32) -> (bool, bool, bool) {
         let mut peak = 0.0f32;
         let mut any_nonzero = false;
         let mut any_nonfinite = false;
@@ -774,47 +949,17 @@ impl ModalBank {
                 peak = e;
             }
         }
-        let floor = CULL_AMPLITUDE * CULL_AMPLITUDE;
-        let chunk = base / LANES;
-        let side_only = SIDE && self.side_only[chunk];
-        if !any_nonfinite && peak >= floor && !side_only {
-            return Fate::Live;
-        }
-        if side_only {
-            // What the bank without side weights holds here is under the floor
-            // — zero, or a residue under `IDLE_ENERGY` — and this silent block
-            // culls it there.
-            self.rest_re[base..base + LANES].fill(0.0);
-            self.rest_im[base..base + LANES].fill(0.0);
-        }
-        if SIDE && !any_nonfinite && !spent {
-            let (side_peak, _) = self.side_peak(base);
-            if side_peak >= floor {
-                if !side_only {
-                    // Culled there: the chunk's rest is zero.
-                    self.rest_re[base..base + LANES].fill(0.0);
-                    self.rest_im[base..base + LANES].fill(0.0);
-                    self.side_only[chunk] = true;
-                }
-                return Fate::SideOnly;
-            }
-        }
-        if !any_nonzero && !self.ramping {
-            self.side_only[chunk] = false;
-            return Fate::Dropped;
-        }
-        self.drop_chunk(base);
-        Fate::Dropped
+        (!any_nonfinite && peak >= floor, any_nonzero, any_nonfinite)
     }
 
     /// The larger of each mode's two read-outs over one chunk, squared — the
     /// mid's `|s|^2` and the side's bound `|h|^2 |s|^2` — and whether the
-    /// state is finite, as the cull reads it.
-    fn side_peak(&self, base: usize) -> (f32, bool) {
+    /// state is finite, evaluated on the given `(re, im)` buffers.
+    fn side_peak_of(&self, re: &[f32], im: &[f32], base: usize) -> (f32, bool) {
         let mut peak = 0.0f32;
         let mut finite = true;
         for k in base..base + LANES {
-            let (r, i) = (self.re[k], self.im[k]);
+            let (r, i) = (re[k], im[k]);
             finite &= r.is_finite() && i.is_finite();
             let e = (r * r + i * i) * self.floor_weight[k];
             if e > peak {
@@ -824,23 +969,29 @@ impl ModalBank {
         (peak, finite)
     }
 
-    /// Ends a chunk's run for its side alone: its state becomes what the bank
-    /// without side weights holds there, and its pole is left where it is.
-    fn leave_side_only(&mut self, base: usize) {
-        self.re[base..base + LANES].copy_from_slice(&self.rest_re[base..base + LANES]);
-        self.im[base..base + LANES].copy_from_slice(&self.rest_im[base..base + LANES]);
-        self.side_only[base / LANES] = false;
+    /// Retires a finished side tail by zeroing `(side_re, side_im)` while
+    /// leaving `(re, im)` untouched. Re-couples immediately if `(re, im)` is
+    /// already zero; otherwise marks the chunk `Decoupled` so a faint drive
+    /// cannot replay the frozen mid residue through the side output.
+    fn retire_side_tail(&mut self, base: usize) {
+        self.side_re[base..base + LANES].fill(0.0);
+        self.side_im[base..base + LANES].fill(0.0);
+        let mid_zero = (base..base + LANES).all(|k| self.re[k] == 0.0 && self.im[k] == 0.0);
+        self.side_state[base / LANES] = if mid_zero {
+            SideState::Coupled
+        } else {
+            SideState::Decoupled
+        };
     }
 
-    /// Zeroes one chunk. A skipped chunk misses the ramp, so its pole jumps
-    /// straight to the target. Silent modes cannot click.
+    /// Zeroes one chunk's mid state. A skipped chunk misses the ramp, so its
+    /// pole jumps straight to the target. Silent modes cannot click.
     fn drop_chunk(&mut self, base: usize) {
         for k in base..base + LANES {
             self.re[k] = 0.0;
             self.im[k] = 0.0;
             self.snap_pole(k);
         }
-        self.side_only[base / LANES] = false;
     }
 
     fn write_mode(&mut self, k: usize, freq_hz: f32, sigma: f32, g_re: f32, g_im: f32) {
@@ -889,8 +1040,8 @@ impl ModalBank {
             &mut self.h_re,
             &mut self.h_im,
             &mut self.floor_weight,
-            &mut self.rest_re,
-            &mut self.rest_im,
+            &mut self.side_re,
+            &mut self.side_im,
             &mut self.cos_w,
             &mut self.sin_w,
             &mut self.freq,
@@ -1410,13 +1561,129 @@ mod tests {
             "the tail lasted {tail_blocks} blocks"
         );
         for block in 0..4 {
-            both(
+            let side = both(
                 &mut fielded,
                 &mut plain,
                 &faint,
                 &format!("re-driven block {block}"),
             );
+            let side_peak = side.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            assert!(
+                side_peak < 1.0e-9,
+                "re-driven block {block}: spent side tail replayed at peak {side_peak:e}"
+            );
+            assert!(
+                !fielded.has_side_tail(),
+                "re-driven block {block}: faint drive re-armed spent side tail"
+            );
         }
+        // An intervening mid-only `process_add` block must not revive the spent
+        // side tail when stereo rendering resumes...
+        let mut mid_only = vec![0.0f32; BLOCK];
+        let mut plain_mid = vec![0.0f32; BLOCK];
+        fielded.process_add(&faint, &mut mid_only);
+        plain.process_add(&faint, &mut plain_mid);
+        assert_eq!(mid_only, plain_mid);
+        let resumed = both(&mut fielded, &mut plain, &faint, "resumed stereo block");
+        let resumed_peak = resumed.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        assert!(
+            resumed_peak < 1.0e-9 && !fielded.has_side_tail(),
+            "intervening process_add revived spent side tail: peak={resumed_peak:e}"
+        );
+
+        // ...and a genuine impulse delivered during a mid-only `process_add`
+        // block must still excite the decoupled side state so resuming stereo
+        // renders the same side as a continuous stereo path.
+        let mut impulse = vec![0.0f32; BLOCK];
+        impulse[0] = 1.0e-3;
+        let (mut ref_fielded, mut ref_plain) = two_chunk_banks(256.0, s0, 0.0);
+        both(&mut ref_fielded, &mut ref_plain, &faint, "ref initial");
+        while ref_fielded.has_side_tail() {
+            let mut s = vec![0.0f32; BLOCK];
+            ref_fielded.process_side_tail(&mut s);
+        }
+        for _ in 0..6 {
+            both(&mut ref_fielded, &mut ref_plain, &faint, "ref settle");
+        }
+        // Apply impulse via mid-only `process_add` on `fielded`, vs stereo on `ref_fielded`.
+        mid_only.fill(0.0);
+        plain_mid.fill(0.0);
+        fielded.process_add(&impulse, &mut mid_only);
+        plain.process_add(&impulse, &mut plain_mid);
+        assert_eq!(mid_only, plain_mid);
+        both(&mut ref_fielded, &mut ref_plain, &impulse, "ref impulse");
+        // Next block in stereo on both must agree tightly.
+        let silent = vec![0.0f32; BLOCK];
+        let side_after_mid = both(&mut fielded, &mut plain, &silent, "resumed after impulse");
+        let side_ref = both(&mut ref_fielded, &mut ref_plain, &silent, "ref after impulse");
+        let ref_peak = side_ref.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        let err = side_after_mid
+            .iter()
+            .zip(&side_ref)
+            .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(ref_peak > 0.1, "expected strong stereo impulse response: {ref_peak:e}");
+        assert!(
+            err < 1.0e-6,
+            "mid-only impulse lost decoupled side excitation: err={err:e} vs peak={ref_peak:e}"
+        );
+    }
+
+    /// A faint drive arriving mid-tail must continue the side's decayed phase
+    /// and amplitude smoothly rather than snapping back to the frozen mid
+    /// residue, while keeping the mid output bit-exact with a side-less bank.
+    #[test]
+    fn a_drive_arriving_mid_tail_continues_side_without_phase_snap() {
+        let s0 = 5.0e-9;
+        let (mut fielded, mut plain) = two_chunk_banks(256.0, s0, 0.0);
+        // Uninterrupted reference bank starting from the exact same state.
+        let (mut ref_fielded, _) = two_chunk_banks(256.0, s0, 0.0);
+
+        let faint = vec![1.0e-15f32; BLOCK];
+        let mut ref_mid = vec![0.0f32; BLOCK];
+        let mut ref_side = vec![0.0f32; BLOCK];
+        both(&mut fielded, &mut plain, &faint, "initial driven block");
+        ref_fielded.process_add_side(&faint, &mut ref_mid, &mut ref_side);
+        assert!(fielded.has_side_tail() && ref_fielded.has_side_tail());
+
+        // Advance both 4 tail blocks into the decay.
+        for _ in 0..4 {
+            let mut s1 = vec![0.0f32; BLOCK];
+            let mut s2 = vec![0.0f32; BLOCK];
+            fielded.process_side_tail(&mut s1);
+            ref_fielded.process_side_tail(&mut s2);
+            assert_eq!(s1, s2);
+        }
+        assert!(fielded.has_side_tail());
+
+        // Now deliver a faint drive to `fielded` while `ref_fielded` continues
+        // its free tail. The side must match the uninterrupted tail closely
+        // (no backward jump in amplitude or phase to the initial `s0`), while
+        // mid still matches `plain` bit-for-bit.
+        let driven_side = both(&mut fielded, &mut plain, &faint, "mid-tail faint drive");
+        let mut free_side = vec![0.0f32; BLOCK];
+        ref_fielded.process_side_tail(&mut free_side);
+
+        let free_peak = free_side.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        let max_err = driven_side
+            .iter()
+            .zip(&free_side)
+            .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(free_peak > CULL_AMPLITUDE, "reference tail already ended");
+        assert!(
+            max_err < 1.0e-9,
+            "mid-tail drive snapped side state: max_err={max_err:e}, free_peak={free_peak:e}"
+        );
+        // Remaining tail finishes cleanly and does not replay afterwards.
+        while fielded.has_side_tail() {
+            let mut s = vec![0.0f32; BLOCK];
+            fielded.process_side_tail(&mut s);
+        }
+        let after = both(&mut fielded, &mut plain, &faint, "post-tail faint drive");
+        let after_peak = after.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        assert!(
+            after_peak < 1.0e-9 && !fielded.has_side_tail(),
+            "post-tail faint drive replayed side: peak={after_peak:e}"
+        );
     }
 
     /// The tail moves only what is running for the side: another chunk's
