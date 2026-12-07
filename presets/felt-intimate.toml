@@ -1,5 +1,5 @@
 name = "felt-intimate"
-description = "Soft felt chamber piano: warm soft-voiced felt hammers (elevated hysteresis, cushioned contact width), gentle soundboard roll-off with audible felt overtone detail, natural close-miked stereo room image, and intimate dynamic bloom."
+description = "Soft felt chamber piano: warm soft-voiced felt hammers (elevated hysteresis, cushioned contact width), gentle soundboard roll-off with audible felt overtone detail, close-miked intimate stereo image, and short softly damped open-plate spruce soundboard response."
 
 [voicing]
 excitation_scale = 0.5
@@ -127,11 +127,6 @@ width = 0.25
 diffuse_coherence = 0.44
 source_extent_m = 0.16
 
-[voicing.mics.modal]
-lo_hz = 150.0
-hi_hz = 520.0
-lift = 0.24
-
 [hammer]
 felt_hysteresis = 0.32
 una_corda_stiffness = 0.58
@@ -177,7 +172,7 @@ speeds = [
 ]
 
 [soundboard]
-board_mix = 0.42
+board_mix = 1.0
 body_mix = 0.78
 board_level = 1.44
 lf_radiation_hz = 108.0
@@ -192,6 +187,17 @@ dispersion = 0.48
 mix = 0.3
 hf_hz = 2400.0
 lid_scale = 0.78
+
+[soundboard.open_plate]
+plate_mix = 0.6
+stereo_width = 0.42
+stereo_corner_hz = 310.0
+t60_lf_s = 0.066
+t60_mid_s = 0.038
+t60_hf_s = 0.016
+lid_mix = 0.08
+body_trim_db = 0.5
+air_shelf_db = -1.5
 
 [[soundboard.body_modes]]
 hz = 44.0

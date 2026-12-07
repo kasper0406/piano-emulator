@@ -6,10 +6,12 @@
 //! made. Anything less and the tuning pipeline would be fitting a different
 //! instrument from the one being played.
 
+use piano_emulator::open_plate::{synthesize_kernels, OpenPlateRadiator, OPEN_PLATE_LEN};
 use piano_emulator::preset::Preset;
 use piano_emulator::render::{demo_sequence, render_to_buffer, RenderEvent, DEMO_DURATION_S};
 use piano_emulator::soundboard::LIMIT_THRESHOLD;
-use piano_emulator::types::{Event, PedalEvent};
+use piano_emulator::types::{Event, PedalEvent, BLOCK, SAMPLE_RATE};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 fn default_preset_path() -> PathBuf {
@@ -567,5 +569,365 @@ fn generalization_presets_have_distinct_physical_signatures() {
     assert!(
         bright_dyn < default_dyn - 6.0,
         "expected bright-stage dynamic range ({bright_dyn:.2} dB) to be >6 dB more compressed than default ({default_dyn:.2} dB)"
+    );
+}
+
+/// Every built-in preset under `presets/*.toml` must enable the clean-room 42.7 ms
+/// `open_plate_v1` spruce radiator (`board_mix == 1.0`), serialize canonically,
+/// satisfy zero-latency onset, hard 2048-sample tail horizon, and comb-free IR
+/// autocorrelation (`< 0.03` over 3-15 ms), and render without block-boundary snaps
+/// on continuous-CC64 pedal sweeps.
+#[test]
+fn all_builtin_presets_enable_open_plate_and_meet_radiator_invariants() {
+    let presets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../presets");
+    let expected: BTreeSet<&str> = [
+        "bright-stage.toml",
+        "concert-grand-d.toml",
+        "default.toml",
+        "felt-intimate.toml",
+        "salamander-c5.toml",
+        "upright-parlour.toml",
+        "vintage-honkytonk.toml",
+    ]
+    .into_iter()
+    .collect();
+
+    let mut discovered = Vec::new();
+    for entry in std::fs::read_dir(&presets_dir).expect("read presets/") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) == Some("toml") {
+            let name = path
+                .file_name()
+                .expect("filename")
+                .to_string_lossy()
+                .into_owned();
+            discovered.push(name);
+        }
+    }
+    discovered.sort();
+    let discovered_set: BTreeSet<&str> = discovered.iter().map(String::as_str).collect();
+    assert_eq!(
+        discovered_set, expected,
+        "presets/*.toml registry mismatch; ensure every shipped preset is covered"
+    );
+
+    let max_ac_3_15ms = |ir: &[f64]| -> f64 {
+        let norm: f64 = ir.iter().map(|&x| x * x).sum();
+        assert!(norm > 1.0e-12, "zero-energy impulse response");
+        let mut best = 0.0f64;
+        for lag in 144..=720 {
+            let mut acc = 0.0;
+            for i in 0..ir.len() - lag {
+                acc += ir[i] * ir[i + lag];
+            }
+            best = best.max((acc / norm).abs());
+        }
+        best
+    };
+
+    // Continuous-CC64 pedal trace across representative mod-128 block offsets.
+    let cc64_base = [
+        (0.000f32, Event::Pedal(PedalEvent::Sustain(1.0))),
+        (0.005, Event::NoteOn { key: 49, vel: 85 }),
+        (0.025, Event::NoteOff { key: 49, vel: 64 }),
+        (0.060, Event::Pedal(PedalEvent::Sustain(99.0 / 127.0))),
+        (0.064, Event::NoteOn { key: 25, vel: 95 }),
+        (0.064, Event::NoteOn { key: 37, vel: 92 }),
+        (0.090, Event::NoteOff { key: 25, vel: 64 }),
+        (0.090, Event::NoteOff { key: 37, vel: 64 }),
+        (0.110, Event::Pedal(PedalEvent::Sustain(69.0 / 127.0))),
+        (0.140, Event::Pedal(PedalEvent::Sustain(72.0 / 127.0))),
+        (0.160, Event::Pedal(PedalEvent::Sustain(103.0 / 127.0))),
+        (0.175, Event::Pedal(PedalEvent::Sustain(125.0 / 127.0))),
+        (0.180, Event::NoteOn { key: 25, vel: 100 }),
+        (0.180, Event::NoteOff { key: 25, vel: 64 }),
+    ];
+
+    for name in &discovered {
+        let path = presets_dir.join(name);
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{name} reads: {e}"));
+        let preset = Preset::from_toml(&text).unwrap_or_else(|e| panic!("{name} parses: {e}"));
+        assert_eq!(
+            preset.to_toml(),
+            text,
+            "{name} is not byte-for-byte canonical; re-emit with `piano-emulator preset`"
+        );
+
+        let open_plate = preset.soundboard.open_plate.as_ref().unwrap_or_else(|| {
+            panic!("{name}: built-in preset must enable [soundboard.open_plate]")
+        });
+        assert_eq!(
+            preset.soundboard.board_mix, 1.0,
+            "{name}: expected board_mix == 1.0 with [soundboard.open_plate]"
+        );
+
+        // 1. Raw OpenPlateRadiator zero-latency onset, hard 2048-sample horizon, and comb-free IR.
+        let (h, d) = synthesize_kernels(open_plate);
+        assert!(h[0].abs() > 1.0e-3, "{name}: prompt h[0] too small: {}", h[0]);
+        assert_eq!(d[0], 0.0, "{name}: sample-0 side d[0] must be zero");
+
+        let mut rad = OpenPlateRadiator::new(open_plate);
+        let total_blocks = (OPEN_PLATE_LEN / BLOCK) + 8;
+        let mut ir_l = Vec::with_capacity(total_blocks * BLOCK);
+        let mut ir_r = Vec::with_capacity(total_blocks * BLOCK);
+        let side_zero = [0.0f32; BLOCK];
+        let (mut ol, mut or_) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+        for b in 0..total_blocks {
+            let mut mid = [0.0f32; BLOCK];
+            if b == 0 {
+                mid[0] = 1.0;
+            }
+            rad.process(&mid, &side_zero, &mut ol, &mut or_);
+            ir_l.extend_from_slice(&ol);
+            ir_r.extend_from_slice(&or_);
+        }
+        assert!(
+            ir_l.iter().chain(&ir_r).all(|v| v.is_finite()),
+            "{name}: open_plate IR contained non-finite samples"
+        );
+        assert!(
+            (0.5 * (ir_l[0] + ir_r[0])).abs() > 1.0e-3,
+            "{name}: open_plate IR onset was not zero-latency"
+        );
+        let total_e: f64 = ir_l
+            .iter()
+            .zip(&ir_r)
+            .map(|(&l, &r)| 0.5 * (f64::from(l).powi(2) + f64::from(r).powi(2)))
+            .sum();
+        let post_e: f64 = ir_l[OPEN_PLATE_LEN..]
+            .iter()
+            .zip(&ir_r[OPEN_PLATE_LEN..])
+            .map(|(&l, &r)| 0.5 * (f64::from(l).powi(2) + f64::from(r).powi(2)))
+            .sum();
+        assert!(
+            post_e / total_e < 1.0e-10,
+            "{name}: post-2048 energy fraction {:.3e} exceeded 1e-10",
+            post_e / total_e
+        );
+
+        let hm: Vec<f64> = h.iter().map(|&x| f64::from(x)).collect();
+        let hl: Vec<f64> = h.iter().zip(&d).map(|(&a, &b)| f64::from(a + b)).collect();
+        let hr: Vec<f64> = h.iter().zip(&d).map(|(&a, &b)| f64::from(a - b)).collect();
+        for (ch, ir) in [("mid", &hm), ("L", &hl), ("R", &hr)] {
+            let ac = max_ac_3_15ms(ir);
+            assert!(
+                ac < 0.03,
+                "{name} {ch} IR 3-15 ms autocorr {ac:.4} >= 0.03"
+            );
+        }
+
+        // 2. Full-engine exact zero-sample onset shift vs dry board_mix = 0.0.
+        let mut dry = preset.clone();
+        dry.soundboard.board_mix = 0.0;
+        for offset in [0usize, 17, 127] {
+            let ev = vec![RenderEvent::new(
+                offset as f32 / SAMPLE_RATE,
+                Event::NoteOn { key: 60, vel: 96 },
+            )];
+            let (dl, dr) = render_to_buffer(&dry, &ev, 0.02);
+            let (wl, wr) = render_to_buffer(&preset, &ev, 0.02);
+            let first_nz = |l: &[f32], r: &[f32]| -> usize {
+                l.iter()
+                    .zip(r)
+                    .position(|(a, b)| (0.5 * (a + b)).abs() > 0.0)
+                    .expect("audible onset")
+            };
+            assert_eq!(
+                first_nz(&wl, &wr),
+                first_nz(&dl, &dr),
+                "{name} offset {offset}: open_plate shifted note onset"
+            );
+        }
+
+        // 3. Zero block-boundary snaps on continuous-CC64 pedal sweeps.
+        let (mut engine, _) = piano_emulator::Engine::new(&preset);
+        let total_frames = (0.24 * SAMPLE_RATE) as usize;
+        let mut l = vec![0.0f32; total_frames];
+        let mut r = vec![0.0f32; total_frames];
+        for &shift in &[0usize, 17, 63, 64, 127] {
+            if shift > 0 {
+                engine.handle_event(Event::AllOff);
+            }
+            l.fill(0.0);
+            r.fill(0.0);
+            let dt = shift as f32 / SAMPLE_RATE;
+            let events: Vec<(usize, Event)> = cc64_base
+                .iter()
+                .map(|&(t, e)| (RenderEvent::new(t + dt, e).frame(), e))
+                .collect();
+            let mut next = 0;
+            let mut frame = 0;
+            while frame < total_frames {
+                let end = (frame + BLOCK).min(total_frames);
+                while next < events.len() && events[next].0 < end {
+                    engine.handle_event(events[next].1);
+                    next += 1;
+                }
+                engine.process(&mut l[frame..end], &mut r[frame..end]);
+                frame = end;
+            }
+            for b in 1..(total_frames / BLOCK) {
+                let idx = b * BLOCK;
+                let lo = idx.saturating_sub(64);
+                let hi = (idx + 64).min(total_frames);
+                for ch in [&l, &r] {
+                    let step = (ch[idx] - ch[idx - 1]).abs();
+                    let local_peak = ch[lo..hi].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                    assert!(
+                        step <= local_peak * 1.2 + 1.0e-3,
+                        "{name} shift={shift} block={b}: CC64 boundary snap step={step:e} vs local_peak={local_peak:e}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Built-in presets preserve mono-coherent bass (`r0(63-125 Hz) > 0.90`),
+/// physically ordered stereo width (open-lid stage/concert grands wider than
+/// parlour uprights and close felt), and distinct spectral brightness (`bright > default > felt`).
+#[test]
+fn all_builtin_presets_have_coherent_bass_and_distinct_stereo_profiles() {
+    let presets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../presets");
+    let probe: Vec<RenderEvent> = [
+        RenderEvent::new(0.0, Event::Pedal(PedalEvent::Sustain(1.0))),
+        RenderEvent::new(0.02, Event::NoteOn { key: 36, vel: 88 }),
+        RenderEvent::new(0.02, Event::NoteOn { key: 48, vel: 84 }),
+        RenderEvent::new(0.10, Event::NoteOn { key: 55, vel: 82 }),
+        RenderEvent::new(0.18, Event::NoteOn { key: 60, vel: 86 }),
+        RenderEvent::new(0.26, Event::NoteOn { key: 64, vel: 84 }),
+        RenderEvent::new(0.34, Event::NoteOn { key: 67, vel: 86 }),
+        RenderEvent::new(0.42, Event::NoteOn { key: 72, vel: 88 }),
+        RenderEvent::new(0.50, Event::NoteOn { key: 79, vel: 90 }),
+        RenderEvent::new(1.10, Event::Pedal(PedalEvent::Sustain(0.0))),
+    ]
+    .into_iter()
+    .collect();
+
+    // Simple DFT over two specific frequency bands using Goertzel-like exact bins on a 4096-pt window.
+    let analyze = |name: &str| -> (f64, f64, f64) {
+        let preset = Preset::load(&presets_dir.join(name)).expect("preset loads");
+        let (l, r) = render_to_buffer(&preset, &probe, 1.4);
+        let mut m_e = 0.0f64;
+        let mut s_e = 0.0f64;
+        for (&lv, &rv) in l.iter().zip(&r) {
+            let m = 0.5 * (f64::from(lv) + f64::from(rv));
+            let s = 0.5 * (f64::from(lv) - f64::from(rv));
+            m_e += m * m;
+            s_e += s * s;
+        }
+        let sm_db = 10.0 * (s_e / m_e.max(1.0e-30)).log10();
+
+        // Bass correlation r0 in 63-125 Hz and relative 2-4 kHz energy vs 250-1000 Hz
+        // via direct radix-2 FFT over Hann-windowed 4096-pt frames (50% overlap).
+        const N: usize = 4096;
+        const HOP: usize = 2048;
+        let hann: Vec<f64> = (0..N)
+            .map(|i| 0.5 * (1.0 - (std::f64::consts::TAU * i as f64 / N as f64).cos()))
+            .collect();
+        let fft = |re: &mut [f64], im: &mut [f64]| {
+            let bits = N.trailing_zeros();
+            for i in 0..N {
+                let j = i.reverse_bits() >> (usize::BITS - bits);
+                if i < j {
+                    re.swap(i, j);
+                    im.swap(i, j);
+                }
+            }
+            let mut half = 1usize;
+            while half < N {
+                let step = half << 1;
+                let (w_im, w_re) = (-std::f64::consts::TAU / step as f64).sin_cos();
+                let mut base = 0;
+                while base < N {
+                    let (mut wr, mut wi) = (1.0f64, 0.0f64);
+                    for j in 0..half {
+                        let i0 = base + j;
+                        let i1 = i0 + half;
+                        let tr = wr * re[i1] - wi * im[i1];
+                        let ti = wr * im[i1] + wi * re[i1];
+                        re[i1] = re[i0] - tr;
+                        im[i1] = im[i0] - ti;
+                        re[i0] += tr;
+                        im[i0] += ti;
+                        let nwr = wr * w_re - wi * w_im;
+                        wi = wr * w_im + wi * w_re;
+                        wr = nwr;
+                    }
+                    base += step;
+                }
+                half = step;
+            }
+        };
+
+        let (mut bass_ll, mut bass_rr, mut bass_lr) = (0.0f64, 0.0f64, 0.0f64);
+        let (mut mid_e, mut hi_e) = (0.0f64, 0.0f64);
+        let (mut lr_re, mut lr_im) = (vec![0.0; N], vec![0.0; N]);
+        let (mut rr_re, mut rr_im) = (vec![0.0; N], vec![0.0; N]);
+        let mut start = 0;
+        while start + N <= l.len() {
+            for i in 0..N {
+                lr_re[i] = f64::from(l[start + i]) * hann[i];
+                lr_im[i] = 0.0;
+                rr_re[i] = f64::from(r[start + i]) * hann[i];
+                rr_im[i] = 0.0;
+            }
+            fft(&mut lr_re, &mut lr_im);
+            fft(&mut rr_re, &mut rr_im);
+            for k in 1..N / 2 {
+                let f = k as f64 * f64::from(SAMPLE_RATE) / N as f64;
+                let pl = lr_re[k] * lr_re[k] + lr_im[k] * lr_im[k];
+                let pr = rr_re[k] * rr_re[k] + rr_im[k] * rr_im[k];
+                if (63.0..125.0).contains(&f) {
+                    bass_ll += pl;
+                    bass_rr += pr;
+                    bass_lr += lr_re[k] * rr_re[k] + lr_im[k] * rr_im[k];
+                } else if (250.0..1000.0).contains(&f) {
+                    mid_e += 0.5 * (pl + pr);
+                } else if (2000.0..4000.0).contains(&f) {
+                    hi_e += 0.5 * (pl + pr);
+                }
+            }
+            start += HOP;
+        }
+        let bass_r0 = bass_lr / (bass_ll * bass_rr).sqrt().max(1.0e-30);
+        let hi_rel_db = 10.0 * (hi_e / mid_e.max(1.0e-30)).log10();
+        (sm_db, bass_r0, hi_rel_db)
+    };
+
+    let (sm_default, r0_default, hi_default) = analyze("default.toml");
+    let (_, r0_c5, _) = analyze("salamander-c5.toml");
+    let (sm_d, r0_d, _) = analyze("concert-grand-d.toml");
+    let (sm_bright, r0_bright, hi_bright) = analyze("bright-stage.toml");
+    let (sm_felt, r0_felt, hi_felt) = analyze("felt-intimate.toml");
+    let (sm_upright, r0_upright, _) = analyze("upright-parlour.toml");
+    let (sm_honky, r0_honky, _) = analyze("vintage-honkytonk.toml");
+
+    for (name, r0) in [
+        ("default.toml", r0_default),
+        ("salamander-c5.toml", r0_c5),
+        ("concert-grand-d.toml", r0_d),
+        ("bright-stage.toml", r0_bright),
+        ("felt-intimate.toml", r0_felt),
+        ("upright-parlour.toml", r0_upright),
+        ("vintage-honkytonk.toml", r0_honky),
+    ] {
+        assert!(
+            r0 > 0.90,
+            "{name}: 63-125 Hz bass correlation r0={r0:+.3} <= 0.90"
+        );
+    }
+
+    assert!(
+        sm_bright > sm_upright && sm_bright > sm_felt && sm_bright > sm_honky,
+        "bright-stage S/M ({sm_bright:+.2} dB) should be wider than uprights ({sm_upright:+.2}, {sm_honky:+.2}) and felt ({sm_felt:+.2})"
+    );
+    assert!(
+        sm_upright < sm_d && sm_honky < sm_d && sm_felt < sm_default,
+        "uprights ({sm_upright:+.2}, {sm_honky:+.2}) should be narrower than concert-grand-d ({sm_d:+.2}), and felt ({sm_felt:+.2}) narrower than default ({sm_default:+.2})"
+    );
+    assert!(
+        hi_bright > hi_default && hi_default > hi_felt,
+        "2-4 kHz relative brightness ordering broken: bright={hi_bright:+.2} dB, default={hi_default:+.2} dB, felt={hi_felt:+.2} dB"
     );
 }

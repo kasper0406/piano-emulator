@@ -1,5 +1,5 @@
 name = "bright-stage"
-description = "Bright punchy pop and stage grand: tight studio-compressed hammer dynamic curve, crisp voiced felt excitation, balanced upper presence shelf and radiation, wide stereo stage image, and lush sustained FDN resonance."
+description = "Bright punchy open-lid stage grand: tight studio-compressed hammer dynamic curve, crisp voiced felt excitation, balanced upper presence shelf and radiation, wide stereo stage image, and open-plate spruce soundboard resonance."
 
 [voicing]
 excitation_scale = 0.4
@@ -118,11 +118,6 @@ width = 0.28
 diffuse_coherence = 0.38
 source_extent_m = 0.15
 
-[voicing.mics.modal]
-lo_hz = 160.0
-hi_hz = 550.0
-lift = 0.32
-
 [hammer]
 felt_hysteresis = 0.13
 una_corda_stiffness = 0.78
@@ -168,7 +163,7 @@ speeds = [
 ]
 
 [soundboard]
-board_mix = 0.42
+board_mix = 1.0
 body_mix = 0.7
 board_level = 1.44
 lf_radiation_hz = 95.0
@@ -183,6 +178,20 @@ dispersion = 0.52
 mix = 0.36
 hf_hz = 5500.0
 lid_scale = 1.15
+
+[soundboard.open_plate]
+plate_mix = 0.8
+stereo_width = 0.78
+stereo_corner_hz = 240.0
+t60_lf_s = 0.09
+t60_mid_s = 0.052
+t60_hf_s = 0.025
+lid_mix = 0.48
+body_trim_db = -0.5
+presence_hz = 1800.0
+presence_db = 0.8
+air_shelf_hz = 6500.0
+air_shelf_db = -3.5
 
 [[soundboard.body_modes]]
 hz = 42.0
