@@ -57,7 +57,10 @@ fn dylib() -> PathBuf {
 
 fn build_dylib() -> PathBuf {
     let dir = target_dir();
-    let lib = dir.join("libpiano_emulator_ffi.dylib");
+    let lib = dir.join(format!(
+        "libpiano_emulator_ffi{}",
+        std::env::consts::DLL_SUFFIX
+    ));
     let mut cargo = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     cargo.arg("build").arg("-p").arg("piano-emulator-ffi");
     if dir.file_name().is_some_and(|n| n == "release") {

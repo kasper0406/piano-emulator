@@ -34,6 +34,7 @@
 //! it always did (`DECISIONS.md` 103).
 
 use crate::modal::ModalBank;
+use crate::open_plate::OpenPlateRadiator;
 use crate::preset::{
     EarlyReflectionsVoicing, MicVoicing, ModalBand, Radiation as RadiationCurve, SoundboardVoicing,
 };
@@ -1129,6 +1130,23 @@ fn scatter_add(side: &mut [f32], mono: &[f32], gain: f32, delay: f32) {
     }
 }
 
+enum BoardStage {
+    Legacy {
+        board_l: [f32; BLOCK],
+        board_r: [f32; BLOCK],
+        /// Mono sum after the body modes have coloured it; the FDN's input.
+        drive: [f32; BLOCK],
+        body: ModalBank,
+        fdn: Fdn,
+        early: EarlyReflections,
+        board_mix: f32,
+    },
+    OpenPlate {
+        radiator: Box<OpenPlateRadiator>,
+        board_mix: f32,
+    },
+}
+
 pub struct Soundboard {
     direct_l: [f32; BLOCK],
     direct_r: [f32; BLOCK],
@@ -1145,14 +1163,7 @@ pub struct Soundboard {
     /// The strings' radiated response between their partials, or `None` for the
     /// uncoloured drive every preset before `DECISIONS.md` 412 has.
     radiation: Option<Radiation>,
-    board_l: [f32; BLOCK],
-    board_r: [f32; BLOCK],
-    /// Mono sum after the body modes have coloured it; the FDN's input.
-    drive: [f32; BLOCK],
-    body: ModalBank,
-    fdn: Fdn,
-    early: EarlyReflections,
-    board_mix: f32,
+    stage: BoardStage,
     /// Linear gain of the master high shelf's upper band.
     shelf_gain: f32,
     /// Bilinear 1st-order LF dipole radiation highpass (`|H(f)| = f / sqrt(f^2 + f_c^2)`).
@@ -1268,20 +1279,36 @@ impl Soundboard {
     /// pan-pot when `mics` is `None`.
     pub fn with_mics(voicing: &SoundboardVoicing, mics: Option<&MicVoicing>) -> Self {
         let mics = mics.map(Mics::new);
-        let mut body = ModalBank::with_capacity(voicing.body_modes.len());
-        for mode in &voicing.body_modes {
-            // Q = f / bandwidth and this resonator's -3 dB bandwidth is sigma/pi.
-            let sigma = std::f32::consts::PI * mode.hz / mode.q;
-            // A complex one-pole driven at its own frequency settles at
-            // |s| = g / (2 (1 - r)), so this normalises the mode's peak to its
-            // tabulated gain.
-            let r = (-sigma / SAMPLE_RATE).exp();
-            body.push_mode(
-                mode.hz,
-                sigma,
-                2.0 * (1.0 - r) * mode.gain * voicing.body_mix,
-            );
-        }
+        let stage = if let Some(open_plate) = &voicing.open_plate {
+            BoardStage::OpenPlate {
+                radiator: Box::new(OpenPlateRadiator::new(open_plate)),
+                board_mix: voicing.board_mix.clamp(0.0, 1.0),
+            }
+        } else {
+            let mut body = ModalBank::with_capacity(voicing.body_modes.len());
+            for mode in &voicing.body_modes {
+                // Q = f / bandwidth and this resonator's -3 dB bandwidth is sigma/pi.
+                let sigma = std::f32::consts::PI * mode.hz / mode.q;
+                // A complex one-pole driven at its own frequency settles at
+                // |s| = g / (2 (1 - r)), so this normalises the mode's peak to its
+                // tabulated gain.
+                let r = (-sigma / SAMPLE_RATE).exp();
+                body.push_mode(
+                    mode.hz,
+                    sigma,
+                    2.0 * (1.0 - r) * mode.gain * voicing.body_mix,
+                );
+            }
+            BoardStage::Legacy {
+                board_l: [0.0; BLOCK],
+                board_r: [0.0; BLOCK],
+                drive: [0.0; BLOCK],
+                body,
+                fdn: Fdn::new(voicing, mics.as_ref()),
+                early: EarlyReflections::new(&voicing.early_reflections),
+                board_mix: voicing.board_mix,
+            }
+        };
         let omega = (std::f32::consts::PI * voicing.lf_radiation_hz / SAMPLE_RATE).tan();
         let lf_b0 = 1.0 / (1.0 + omega);
         let lf_a1 = (1.0 - omega) / (1.0 + omega);
@@ -1293,14 +1320,8 @@ impl Soundboard {
             side: [0.0; BLOCK + MIC_TAIL],
             direct_lobe: mics.as_ref().and_then(|m| m.lobe),
             radiation: voicing.radiation.as_ref().map(Radiation::new),
-            board_l: [0.0; BLOCK],
-            board_r: [0.0; BLOCK],
-            drive: [0.0; BLOCK],
-            body,
-            fdn: Fdn::new(voicing, mics.as_ref()),
-            early: EarlyReflections::new(&voicing.early_reflections),
+            stage,
             mics,
-            board_mix: voicing.board_mix,
             shelf_gain: db_to_amp(voicing.shelf_gain_db),
             lf_b0,
             lf_a1,
@@ -1312,11 +1333,20 @@ impl Soundboard {
     }
 
     pub fn board_mix(&self) -> f32 {
-        self.board_mix
+        match &self.stage {
+            BoardStage::Legacy { board_mix, .. } | BoardStage::OpenPlate { board_mix, .. } => {
+                *board_mix
+            }
+        }
     }
 
     pub fn set_board_mix(&mut self, mix: f32) {
-        self.board_mix = mix.clamp(0.0, 1.0);
+        let clamped = mix.clamp(0.0, 1.0);
+        match &mut self.stage {
+            BoardStage::Legacy { board_mix, .. } | BoardStage::OpenPlate { board_mix, .. } => {
+                *board_mix = clamped;
+            }
+        }
     }
 
     /// The master output level last asked for, in dB, after clamping to
@@ -1418,8 +1448,7 @@ impl Soundboard {
     pub fn process(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
         debug_assert_eq!(out_l.len(), BLOCK);
         debug_assert_eq!(out_r.len(), BLOCK);
-        let direct = 1.0 - self.board_mix;
-        // The strings' radiated response, before `board_mix` splits the drive
+        // The strings' radiated response, before the board splits the drive
         // into the direct sound and the board's field, so both inherit it. The
         // difference signal is filtered over this block's own samples only:
         // whatever a delayed capsule put past the end is still raw, and
@@ -1433,25 +1462,79 @@ impl Soundboard {
                 radiation.run(0, &mut self.direct_l);
                 radiation.run(1, &mut self.direct_r);
             }
-            radiation.run(2, &mut self.mono);
-        }
-        if self.mics.is_some() {
-            for i in 0..BLOCK {
-                let (m, s) = (self.mid[i], self.side[i]);
-                let s = match &mut self.direct_lobe {
-                    None => s,
-                    Some(lobe) => s + lobe.run(m),
-                };
-                self.direct_l[i] = m + s;
-                self.direct_r[i] = m - s;
+            if matches!(self.stage, BoardStage::Legacy { .. }) {
+                radiation.run(2, &mut self.mono);
             }
         }
-        self.board();
-        for i in 0..BLOCK {
-            out_l[i] = (direct * self.direct_l[i] + self.board_mix * self.board_l[i]) * OUTPUT_GAIN;
-            out_r[i] = (direct * self.direct_r[i] + self.board_mix * self.board_r[i]) * OUTPUT_GAIN;
+        match &mut self.stage {
+            BoardStage::Legacy {
+                board_l,
+                board_r,
+                drive,
+                body,
+                fdn,
+                early,
+                board_mix,
+            } => {
+                if self.mics.is_some() {
+                    for i in 0..BLOCK {
+                        let (m, s) = (self.mid[i], self.side[i]);
+                        let s = match &mut self.direct_lobe {
+                            None => s,
+                            Some(lobe) => s + lobe.run(m),
+                        };
+                        self.direct_l[i] = m + s;
+                        self.direct_r[i] = m - s;
+                    }
+                }
+                drive.copy_from_slice(&self.mono);
+                body.process_add(&self.mono, drive);
+                fdn.process(drive, board_l, board_r);
+                let mix = *board_mix;
+                let direct = 1.0 - mix;
+                for i in 0..BLOCK {
+                    out_l[i] = (direct * self.direct_l[i] + mix * board_l[i]) * OUTPUT_GAIN;
+                    out_r[i] = (direct * self.direct_r[i] + mix * board_r[i]) * OUTPUT_GAIN;
+                }
+                early.process(out_l, out_r);
+            }
+            BoardStage::OpenPlate {
+                radiator: rad,
+                board_mix,
+            } => {
+                let mut mid_in = [0.0f32; BLOCK];
+                let mut side_in = [0.0f32; BLOCK];
+                if self.mics.is_some() {
+                    mid_in.copy_from_slice(&self.mid);
+                    match &mut self.direct_lobe {
+                        None => side_in.copy_from_slice(&self.side[..BLOCK]),
+                        Some(lobe) => {
+                            for i in 0..BLOCK {
+                                side_in[i] = self.side[i] + lobe.run(mid_in[i]);
+                            }
+                        }
+                    }
+                } else {
+                    for i in 0..BLOCK {
+                        mid_in[i] = 0.5 * (self.direct_l[i] + self.direct_r[i]);
+                        side_in[i] = 0.5 * (self.direct_l[i] - self.direct_r[i]);
+                    }
+                }
+                // Always advance the convolver so runtime `set_board_mix` transitions
+                // never freeze or resurrect a stale FIR tail.
+                let mut plate_l = [0.0f32; BLOCK];
+                let mut plate_r = [0.0f32; BLOCK];
+                rad.process(&mid_in, &side_in, &mut plate_l, &mut plate_r);
+                let mix = *board_mix;
+                let direct = 1.0 - mix;
+                for i in 0..BLOCK {
+                    let dry_l = mid_in[i] + side_in[i];
+                    let dry_r = mid_in[i] - side_in[i];
+                    out_l[i] = (direct * dry_l + mix * plate_l[i]) * OUTPUT_GAIN;
+                    out_r[i] = (direct * dry_r + mix * plate_r[i]) * OUTPUT_GAIN;
+                }
+            }
         }
-        self.early.process(out_l, out_r);
         let shelf_g = self.shelf_gain;
         let lf_b0 = self.lf_b0;
         let lf_a1 = self.lf_a1;
@@ -1497,27 +1580,30 @@ impl Soundboard {
         if let Some(radiation) = &mut self.radiation {
             radiation.clear();
         }
-        self.board_l.fill(0.0);
-        self.board_r.fill(0.0);
-        self.drive.fill(0.0);
-        self.body.reset_state();
-        self.fdn.clear();
-        self.early.clear();
+        match &mut self.stage {
+            BoardStage::Legacy {
+                board_l,
+                board_r,
+                drive,
+                body,
+                fdn,
+                early,
+                ..
+            } => {
+                board_l.fill(0.0);
+                board_r.fill(0.0);
+                drive.fill(0.0);
+                body.reset_state();
+                fdn.clear();
+                early.clear();
+            }
+            BoardStage::OpenPlate { radiator, .. } => radiator.clear(),
+        }
         self.lf_state = [(0.0, 0.0); 2];
         self.shelf_state = [0.0; 2];
         // The level is the host's, not the instrument's, so a reset keeps it;
         // a ramp in progress lands, since there is nothing left to click.
         self.level.settle();
-    }
-
-    /// Renders the board's stereo response to the mono voice sum.
-    fn board(&mut self) {
-        self.drive.copy_from_slice(&self.mono);
-        // `process_add` accumulates and the mode gains already carry BODY_MIX,
-        // so the body resonances land straight on top of the dry drive.
-        self.body.process_add(&self.mono, &mut self.drive);
-        self.fdn
-            .process(&self.drive, &mut self.board_l, &mut self.board_r);
     }
 }
 
@@ -1962,6 +2048,7 @@ mod tests {
         let mut v = Preset::default().soundboard;
         // Isolated soundboard / mic / shelf / FDN unit tests bypass the new
         // LF dipole & early-reflection stages unless testing them directly.
+        v.board_mix = 0.35;
         v.body_mix = 0.7;
         v.fdn_t60_lf = 0.4;
         v.fdn_t60_hf = 0.1;
@@ -1974,6 +2061,7 @@ mod tests {
             hf_hz: 4_000.0,
             lid_scale: 1.0,
         };
+        v.open_plate = None;
         v
     }
 
@@ -2244,7 +2332,10 @@ mod tests {
 
     /// Steady-state amplitude of the body bank alone at `freq`, unit sine in.
     fn body_response(freq: f32) -> f32 {
-        let mut body = Soundboard::new(&voicing()).body;
+        let mut body = match Soundboard::new(&voicing()).stage {
+            BoardStage::Legacy { body, .. } => body,
+            _ => unreachable!("legacy voicing fixture"),
+        };
         let (mut y, mut peak) = ([0.0f32; BLOCK], 0.0f32);
         // The lowest mode has T60 ≈ 0.6 s; settle well past that before reading.
         let settle = 300;
@@ -3690,6 +3781,200 @@ mod tests {
         assert!(
             peak > LIMIT_THRESHOLD && peak <= 1.0,
             "expected safety limiter to bound overload into ({LIMIT_THRESHOLD}, 1.0], got {peak}"
+        );
+    }
+
+    #[test]
+    fn open_plate_preserves_mono_fold_down_invariance_with_mics() {
+        let mut v = voicing();
+        v.board_mix = 1.0;
+        v.open_plate = Some(crate::preset::OpenPlateVoicing {
+            body_trim_db: -0.8,
+            presence_db: 0.8,
+            air_shelf_db: -6.0,
+            ..crate::preset::OpenPlateVoicing::default()
+        });
+        let mv = mic_voicing();
+        for pan in [-0.6f32, 0.0, 0.6] {
+            let mut sb_pan = Soundboard::new(&v);
+            let mut sb_mics = Soundboard::with_mics(&v, Some(&mv));
+            let mut state = 0x1234_5678u32;
+            let noise: Vec<f32> = (0..120 * BLOCK)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    0.02 * ((state >> 8) as f32 / (1 << 23) as f32 - 1.0)
+                })
+                .collect();
+            let (pl, pr) = render_pair(&mut sb_pan, pan, 120, |t| noise[t]);
+            let (ml, mr) = render_pair(&mut sb_mics, pan, 120, |t| noise[t]);
+            let (mut worst, mut level) = (0.0f32, 0.0f32);
+            let (mut diff_sq, mut ref_sq) = (0.0f64, 0.0f64);
+            for i in 0..pl.len() {
+                let mp = 0.5 * (pl[i] + pr[i]);
+                let mm = 0.5 * (ml[i] + mr[i]);
+                worst = worst.max((mp - mm).abs());
+                level = level.max(mp.abs());
+                diff_sq += f64::from(mp - mm).powi(2);
+                ref_sq += f64::from(mp).powi(2);
+            }
+            assert!(level > 0.01);
+            let peak_db = 20.0 * (worst / level).log10();
+            let rms_db = 10.0 * (diff_sq / ref_sq.max(1e-30)).log10();
+            assert!(
+                peak_db < -100.0 && rms_db < -110.0,
+                "pan {pan}: open_plate broke mono invariance (peak {peak_db:.1} dB, rms {rms_db:.1} dB)"
+            );
+        }
+    }
+
+    #[test]
+    fn open_plate_preserves_broadband_unity_gain_and_resets_cleanly() {
+        let mut bypass_v = voicing();
+        bypass_v.board_mix = 0.0;
+        bypass_v.shelf_gain_db = 0.0;
+        bypass_v.lf_radiation_hz = 10.0;
+        let mut open_v = bypass_v.clone();
+        open_v.board_mix = 1.0;
+        open_v.open_plate = Some(crate::preset::OpenPlateVoicing::default());
+
+        let mut dry = Soundboard::new(&bypass_v);
+        let mut open = Soundboard::new(&open_v);
+        let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+        let (mut dry_e, mut open_e) = (0.0f64, 0.0f64);
+        let level = 0.02 / OUTPUT_GAIN;
+        let mut state = 0x2545_f491u32;
+        for b in 0..320 {
+            let mut noise = [0.0f32; BLOCK];
+            if b < 240 {
+                for x in noise.iter_mut() {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    *x = level * ((state >> 8) as f32 / (1 << 23) as f32 - 1.0);
+                }
+            }
+            for (sb, e) in [(&mut dry, &mut dry_e), (&mut open, &mut open_e)] {
+                sb.begin_block();
+                sb.add_voice(&noise, 0.0);
+                sb.process(&mut l, &mut r);
+                *e += l
+                    .iter()
+                    .zip(&r)
+                    .map(|(&a, &b)| 0.5 * (f64::from(a).powi(2) + f64::from(b).powi(2)))
+                    .sum::<f64>();
+            }
+        }
+        let ratio_db = 10.0 * (open_e / dry_e).log10();
+        assert!(
+            ratio_db.abs() < 0.15,
+            "open_plate mean-channel white gain is {ratio_db:+.3} dB off bypass"
+        );
+
+        // Drive the radiator mid-ring so overlap buffers and history partitions hold live audio,
+        // then reset and verify exact silence AND bit-identical response to a fresh board.
+        let mut burst = [0.0f32; BLOCK];
+        burst[0] = 0.5 / OUTPUT_GAIN;
+        burst[127] = -0.3 / OUTPUT_GAIN;
+        for _ in 0..3 {
+            open.begin_block();
+            open.add_voice(&burst, 0.4);
+            open.process(&mut l, &mut r);
+        }
+        assert!(l.iter().any(|&x| x.abs() > 1e-4));
+
+        open.reset();
+        open.begin_block();
+        open.process(&mut l, &mut r);
+        assert!(l.iter().chain(&r).all(|&x| x == 0.0));
+
+        let mut fresh = Soundboard::new(&open_v);
+        let (mut fl, mut fr) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+        for b in 0..20 {
+            open.begin_block();
+            fresh.begin_block();
+            if b == 0 {
+                open.add_voice(&burst, -0.25);
+                fresh.add_voice(&burst, -0.25);
+            }
+            open.process(&mut l, &mut r);
+            fresh.process(&mut fl, &mut fr);
+            assert_eq!(l, fl, "reset board L diverged from fresh at block {b}");
+            assert_eq!(r, fr, "reset board R diverged from fresh at block {b}");
+        }
+    }
+
+    #[test]
+    fn open_plate_board_mix_crossfades_switches_and_drains_cleanly() {
+        let mut base = voicing();
+        base.shelf_gain_db = 0.0;
+        base.lf_radiation_hz = 10.0;
+        base.open_plate = Some(crate::preset::OpenPlateVoicing::default());
+
+        let mut v_dry = base.clone();
+        v_dry.board_mix = 0.0;
+        let mut v_mid = base.clone();
+        v_mid.board_mix = 0.35;
+        let mut v_wet = base.clone();
+        v_wet.board_mix = 1.0;
+
+        let mut sb_dry = Soundboard::new(&v_dry);
+        let mut sb_mid = Soundboard::new(&v_mid);
+        let mut sb_wet = Soundboard::new(&v_wet);
+
+        let amp = 0.01 / OUTPUT_GAIN;
+        let (dl, dr) = render_pair(&mut sb_dry, 0.25, 20, |t| if t == 0 { amp } else { 0.0 });
+        let (ml, mr) = render_pair(&mut sb_mid, 0.25, 20, |t| if t == 0 { amp } else { 0.0 });
+        let (wl, wr) = render_pair(&mut sb_wet, 0.25, 20, |t| if t == 0 { amp } else { 0.0 });
+
+        // 1. board_mix = 0.35 must equal 0.65 * dry + 0.35 * wet within f32 tolerance.
+        let mut max_err = 0.0f32;
+        for i in 0..dl.len() {
+            let exp_l = 0.65 * dl[i] + 0.35 * wl[i];
+            let exp_r = 0.65 * dr[i] + 0.35 * wr[i];
+            max_err = max_err
+                .max((ml[i] - exp_l).abs())
+                .max((mr[i] - exp_r).abs());
+        }
+        assert!(
+            max_err < 1.0e-5,
+            "board_mix=0.35 crossfade diverged from 0.65*dry + 0.35*wet by {max_err:e}"
+        );
+
+        // 2. A board constructed dry (board_mix=0.0) and switched to 1.0 before input
+        //    must render bit-identically to a board constructed at 1.0.
+        let mut sb_switched = Soundboard::new(&v_dry);
+        sb_switched.set_board_mix(1.0);
+        assert_eq!(sb_switched.board_mix(), 1.0);
+        let (sl, sr) = render_pair(&mut sb_switched, 0.25, 20, |t| {
+            if t == 0 { amp } else { 0.0 }
+        });
+        assert_eq!(sl, wl, "dry->wet board L diverged from wet-constructed");
+        assert_eq!(sr, wr, "dry->wet board R diverged from wet-constructed");
+
+        // 3. Runtime bypass (1.0 -> 0.0 -> 1.0 across > 2048 silent samples) must NOT
+        //    freeze and resurrect the pre-bypass FIR tail.
+        let mut sb_drain = Soundboard::new(&v_wet);
+        let mut imp = [0.0f32; BLOCK];
+        imp[0] = amp;
+        let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+        sb_drain.begin_block();
+        sb_drain.add_voice(&imp, 0.25);
+        sb_drain.process(&mut l, &mut r);
+
+        sb_drain.set_board_mix(0.0);
+        for _ in 0..20 {
+            sb_drain.begin_block();
+            sb_drain.process(&mut l, &mut r);
+        }
+
+        sb_drain.set_board_mix(1.0);
+        sb_drain.begin_block();
+        sb_drain.process(&mut l, &mut r);
+        let peak = l
+            .iter()
+            .chain(&r)
+            .fold(0.0f32, |m, &x| m.max(x.abs()));
+        assert!(
+            peak < 1.0e-6,
+            "pre-bypass FIR tail resurrected after >2048 silent samples (peak {peak:e})"
         );
     }
 }

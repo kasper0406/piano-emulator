@@ -89,9 +89,10 @@ fn with_ab057c7s_hammer_law(mut preset: Preset) -> Preset {
     preset
 }
 
-/// The shipped preset with only `fdn_t60_lf` put back to the 0.4 s `ab057c7`
-/// shipped (hand-set long before PR 7, and kept by it).
+/// The shipped preset with the legacy FDN board put back to the 0.4 s
+/// `fdn_t60_lf` `ab057c7` shipped (hand-set long before PR 7, and kept by it).
 fn with_ab057c7s_board_decay(mut preset: Preset) -> Preset {
+    preset.soundboard.open_plate = None;
     preset.soundboard.fdn_t60_lf = 0.4;
     preset.validate().expect("ab057c7's decay is legal");
     preset

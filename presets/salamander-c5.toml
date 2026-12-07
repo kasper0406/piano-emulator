@@ -243,23 +243,29 @@ reflection_gain = 0.85
 [hammer.velocity_curve]
 velocities = [
     1.0,
+    32.0,
+    64.0,
+    96.0,
     127.0,
 ]
 
 [[hammer.velocity_curve.registers]]
 key = 60
 speeds = [
-    0.2,
-    6.0,
+    0.19,
+    0.56,
+    1.32,
+    2.75,
+    5.95,
 ]
 
 [soundboard]
-board_mix = 0.35
+board_mix = 1.0
 body_mix = 0.5
 board_level = 1.44
 lf_radiation_hz = 40.0
 shelf_hz = 4000.0
-shelf_gain_db = -4.0
+shelf_gain_db = 0.0
 fdn_t60_lf = 0.65
 fdn_t60_hf = 0.1
 fdn_hf_hz = 8000.0
@@ -269,6 +275,18 @@ dispersion = 0.56
 mix = 0.4
 hf_hz = 4400.0
 lid_scale = 1.0
+
+[soundboard.open_plate]
+plate_mix = 0.88
+stereo_width = 0.64
+stereo_corner_hz = 225.0
+t60_lf_s = 0.095
+t60_mid_s = 0.06
+t60_hf_s = 0.03
+lid_mix = 0.35
+body_trim_db = -0.8
+presence_db = 0.8
+air_shelf_db = -7.5
 
 [[soundboard.body_modes]]
 hz = 42.0

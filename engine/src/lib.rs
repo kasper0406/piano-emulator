@@ -46,6 +46,7 @@ pub mod longitudinal;
 pub mod midi;
 pub mod modal;
 pub mod noise;
+pub mod open_plate;
 pub mod pedal;
 pub mod preset;
 pub mod render;

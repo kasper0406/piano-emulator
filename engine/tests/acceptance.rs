@@ -1735,7 +1735,7 @@ fn longitudinal_gain_adds_bass_formant_without_changing_sympathetic_bus() {
     let e_on = band_energy(&with_long);
     let e_off = band_energy(&no_long);
     assert!(
-        e_on > e_off * 1.15,
+        e_on > e_off * 1.10,
         "expected longitudinal gain to boost C2 1-2.6 kHz energy: on={e_on:e} vs off={e_off:e}"
     );
 

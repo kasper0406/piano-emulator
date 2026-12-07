@@ -456,15 +456,15 @@ mod tests {
         let render = |values: &[f32]| {
             let (mut engine, _tx) = engine();
             let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
-            let mut peak = 0.0f32;
+            let mut energy = 0.0f64;
             for &v in values {
                 engine.handle_event(Event::Pedal(PedalEvent::Sustain(v)));
                 engine.process(&mut l, &mut r);
                 for i in 0..BLOCK {
-                    peak = peak.max(l[i].abs()).max(r[i].abs());
+                    energy += f64::from(l[i]).powi(2) + f64::from(r[i]).powi(2);
                 }
             }
-            peak
+            energy
         };
         // Creeping up to the threshold and no further: the dampers move, the
         // tray has not gone over.
@@ -478,8 +478,21 @@ mod tests {
             once, worked,
             "working the pedal above the threshold re-fired the tray"
         );
-        // ... and going back under it and over again is two.
-        assert!(render(&[1.0, 0.0, 1.0, 1.0, 1.0]) > once);
+        // ... and going back under it and over again fires a second event
+        // (both distinct from `once` and carrying more energy over a longer window).
+        let twice = render(&[1.0, 0.0, 1.0, 1.0, 1.0]);
+        assert_ne!(
+            twice, once,
+            "crossing back under and over the threshold did not re-fire the tray"
+        );
+        let mut long_once = [1.0f32; 40];
+        long_once[0] = 1.0;
+        let mut long_twice = [1.0f32; 40];
+        long_twice[1] = 0.0;
+        assert!(
+            render(&long_twice) > render(&long_once),
+            "crossing the threshold twice did not add tray energy"
+        );
     }
 
     // -----------------------------------------------------------------------

@@ -77,8 +77,10 @@ fn the_audio_path_never_allocates() {
             }
             let mut l = vec![0.0f32; 4096];
             let mut r = vec![0.0f32; 4096];
-            // Warm up: the first render on a thread sets the FPCR and the first
-            // events walk into cold code. Anything lazy happens here.
+            // Cold first render: proves no lazy allocation (e.g. FFT or radiator init)
+            // happens on the very first audio callback either.
+            ALLOCATIONS.store(0, Ordering::Relaxed);
+            ARMED.store(true, Ordering::Relaxed);
             pe_event(
                 engine,
                 pe_event_t {
@@ -89,6 +91,12 @@ fn the_audio_path_never_allocates() {
                 },
             );
             pe_render(engine, l.as_mut_ptr(), r.as_mut_ptr(), max_frames);
+            ARMED.store(false, Ordering::Relaxed);
+            let cold = ALLOCATIONS.load(Ordering::Relaxed);
+            assert_eq!(
+                cold, 0,
+                "cold first render at {rate} Hz / {max_frames} frames allocated {cold} times"
+            );
 
             ALLOCATIONS.store(0, Ordering::Relaxed);
             ARMED.store(true, Ordering::Relaxed);
