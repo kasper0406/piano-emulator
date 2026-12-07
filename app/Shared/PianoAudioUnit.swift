@@ -25,14 +25,13 @@
 //
 //  ## Event timing
 //
-//  An event takes effect at the start of the 128-frame block that contains its
-//  sample (`DECISIONS.md` 55). The render block honours that *across host
-//  buffer boundaries*: it keeps a running engine-frame count, and splits its
-//  own rendering at the 128-frame grid points the events fall on, so a host
-//  running 512- or 1024-frame buffers gets the same 2.7 ms quantisation as one
-//  running 128 — and not the buffer-sized quantisation that applying everything
-//  at the top of the block would give. That equality is what
-//  `app/ParityHarness` measures.
+//  One scheduler inside `ffi/` owns host time, 48 kHz engine time, and sinc
+//  render-ahead. The render block collects the callback's `AURenderEvent`s
+//  with their host-frame offsets into `pe_render_state.event_scratch` and hands
+//  them to `pe_render_events` before any resampler chunk is pulled: at 48 kHz
+//  this honours the exact 128-frame engine block grid (`DECISIONS.md` 55), and
+//  at 44.1 / 96 kHz events map onto the 48 kHz source timeline without
+//  collapsing onto cached resampler chunks.
 //
 //  SPDX-License-Identifier: MIT
 
@@ -50,20 +49,33 @@ public final class PianoAudioUnit: AUAudioUnit {
     /// freed in `deinit`; the render block only ever sees this pointer.
     private let state: UnsafeMutablePointer<pe_render_state>
 
+    /// Serializes control-plane lifecycle operations (`allocateRenderResources`,
+    /// `deallocateRenderResources`, `reset`, `replacePreset`, `fullState`,
+    /// `post`, and metadata queries) off the audio thread. Never acquired by
+    /// `internalRenderBlock`.
+    private let lifecycleLock = NSLock()
+
+    /// Whether render resources are currently allocated and live engines may be
+    /// published to the audio thread. Guarded by `lifecycleLock` so a
+    /// concurrent `replacePreset` can never publish an engine after
+    /// `deallocateRenderResources` begins teardown.
+    private var resourcesActive = false
+
     /// The engine the render block is currently using, as the main thread sees
     /// it. `nil` between `deallocateRenderResources` and the next allocate.
+    /// Guarded by `lifecycleLock`.
     private var liveEngine: OpaquePointer?
 
     /// Engines a preset change replaced. They are still reachable by a render
     /// that was in flight at the moment of the swap, so they are freed at
-    /// `deallocateRenderResources` and not before.
+    /// `deallocateRenderResources` and not before. Guarded by `lifecycleLock`.
     private var retiredEngines: [OpaquePointer] = []
 
     private var scratchLeft: UnsafeMutablePointer<Float>?
     private var scratchRight: UnsafeMutablePointer<Float>?
 
     /// The preset the engine is built from, as TOML. Never `nil`: the AU has an
-    /// instrument from the moment it exists.
+    /// instrument from the moment it exists. Guarded by `lifecycleLock`.
     private var presetText: String
 
     private var _currentPreset: AUAudioUnitPreset?
@@ -345,6 +357,8 @@ public final class PianoAudioUnit: AUAudioUnit {
     /// when there is one (`pe_save_state` is the authority), from the text we
     /// were last given when there is not.
     private func currentPresetText() -> String {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
         guard let engine = liveEngine else { return presetText }
         let needed = pe_save_state(engine, nil, 0)
         guard needed > 0 else { return presetText }
@@ -356,26 +370,31 @@ public final class PianoAudioUnit: AUAudioUnit {
         return String(decoding: buffer[0..<written], as: UTF8.self)
     }
 
-    /// Builds a new engine on this thread and publishes it. The old one is
-    /// retired, never freed here: see the file comment.
+    /// Builds a new engine off the audio thread and publishes it. The old one
+    /// is retired, never freed here: see the file comment.
     private func replacePreset(with toml: String) {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
         presetText = toml
-        guard renderResourcesAllocated, let previous = liveEngine else { return }
-        guard let replacement = makeEngine(rate: pe_host_sample_rate(previous),
-                                           maxFrames: UInt32(pe_max_frames(previous)))
+        guard resourcesActive, let previous = liveEngine else { return }
+        guard
+            let replacement = makeEngine(
+                toml: presetText,
+                rate: pe_host_sample_rate(previous),
+                maxFrames: UInt32(pe_max_frames(previous)))
         else { return }
         liveEngine = replacement
         retiredEngines.append(previous)
         pe_state_set_engine(state, UnsafeMutableRawPointer(replacement))
     }
 
-    private func makeEngine(rate: Double, maxFrames: UInt32) -> OpaquePointer? {
+    private func makeEngine(toml: String, rate: Double, maxFrames: UInt32) -> OpaquePointer? {
         guard let engine = pe_create(rate, maxFrames) else {
             PianoAudioUnit.log.error("pe_create refused \(rate) Hz / \(maxFrames) frames")
             return nil
         }
-        if !presetText.isEmpty {
-            var bytes = Array(presetText.utf8)
+        if !toml.isEmpty {
+            var bytes = Array(toml.utf8)
             // `pe_status` cannot be named from Swift either (see
             // `MIDITranslation.Kind`), so the comparison is on the raw value.
             let status = bytes.withUnsafeMutableBufferPointer { buffer -> Int32 in
@@ -418,6 +437,7 @@ public final class PianoAudioUnit: AUAudioUnit {
         }
         try super.allocateRenderResources()
 
+        lifecycleLock.lock()
         let frames = Int(maximumFramesToRender)
         let left = UnsafeMutablePointer<Float>.allocate(capacity: frames)
         let right = UnsafeMutablePointer<Float>.allocate(capacity: frames)
@@ -431,8 +451,10 @@ public final class PianoAudioUnit: AUAudioUnit {
 
         guard
             let engine = makeEngine(
+                toml: presetText,
                 rate: outputBus.format.sampleRate, maxFrames: maximumFramesToRender)
         else {
+            lifecycleLock.unlock()
             super.deallocateRenderResources()
             throw NSError(
                 domain: NSOSStatusErrorDomain, code: Int(kAudioUnitErr_FailedInitialization),
@@ -440,19 +462,34 @@ public final class PianoAudioUnit: AUAudioUnit {
         }
         if let previous = liveEngine { retiredEngines.append(previous) }
         liveEngine = engine
-        pe_state_set_frames(state, 0)
-        // NaN compares unequal to everything, so the first render block pushes
-        // every pedal position into the fresh engine.
-        for index in 0..<PE_PARAM_COUNT {
-            pe_state_set_applied(state, index, Float.nan)
-        }
+        resourcesActive = true
+        pe_state_bump_reset_generation(state)
         pe_state_publish_meter(state, 0, 0, 0)
         pe_state_set_engine(state, UnsafeMutableRawPointer(engine))
+        lifecycleLock.unlock()
     }
 
     public override func deallocateRenderResources() {
+        // Flip `resourcesActive = false` and clear the published engine under
+        // `lifecycleLock` BEFORE calling `super.deallocateRenderResources()` so
+        // a concurrent `replacePreset` cannot publish a new engine after
+        // teardown begins (which would otherwise leave `state->engine` pointing
+        // to destroyed memory).
+        lifecycleLock.lock()
+        resourcesActive = false
         pe_state_set_engine(state, nil)
+        lifecycleLock.unlock()
+
         super.deallocateRenderResources()
+
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        guard !resourcesActive else { return }
+        // Safe: render resources are deallocated and no render is in flight.
+        // Clearing `applied_engine` prevents pointer-reuse aliasing if a later
+        // `pe_create` allocates at the same address as a destroyed engine.
+        pe_state_set_applied_engine(state, nil)
+        pe_state_bump_reset_generation(state)
         if let engine = liveEngine {
             pe_destroy(engine)
             liveEngine = nil
@@ -467,12 +504,18 @@ public final class PianoAudioUnit: AUAudioUnit {
     }
 
     public override func reset() {
-        // `pe_reset` is a main-thread call and must not race a render, which is
-        // what the host guarantees when it calls `reset`.
+        super.reset()
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        // `pe_reset` must not race a render (guaranteed by the AUv3 host
+        // contract) or a concurrent preset replacement (serialized by
+        // `lifecycleLock`). Per AUv3 contract, `reset()` clears DSP state
+        // without resetting AU parameters, so bump `reset_generation` to
+        // silently restore current parameter values on the next render.
         if let engine = liveEngine {
             pe_reset(engine)
         }
-        pe_state_set_frames(state, 0)
+        pe_state_bump_reset_generation(state)
         pe_state_publish_meter(state, 0, 0, 0)
     }
 
@@ -487,19 +530,25 @@ public final class PianoAudioUnit: AUAudioUnit {
     /// single-producer, so exactly one thread may call this: the main one.
     @discardableResult
     public func post(_ event: pe_event_t) -> Bool {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
         guard let liveEngine else { return false }
-        return pe_post_event(liveEngine, event)
+        let posted = pe_post_event(liveEngine, event)
+        if posted {
+            PianoAudioUnit.recordMidiPedalState(event, state: state)
+        }
+        return posted
     }
 
     // MARK: - metering, for a UI that wants one
 
     public var activeVoices: Int { Int(pe_state_voices(state)) }
 
-    /// The pedal positions the render block last pushed into the engine, in
-    /// `PE_PARAM_*` order.
+    /// The parameter values the render block last pushed into the engine, in
+    /// `PE_PARAM_*` order (read atomically via `pe_state_applied`).
     ///
-    /// For tests: it is the audio thread's own copy, and reading it while a
-    /// render is in flight tells you about a block that may already be over.
+    /// For tests: reading it while a render is in flight is race-free and
+    /// observes either the previous or current block's values.
     /// It is here because the parameter *tree*'s value is not evidence — a
     /// change that arrives in the render event list never passes through the
     /// tree — and "the event reached the engine" is the thing worth asserting.
@@ -512,10 +561,14 @@ public final class PianoAudioUnit: AUAudioUnit {
     /// True when the host runs at the engine's own rate and the output is
     /// bit-for-bit what the offline renderer writes.
     public var resamplerBypassed: Bool {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
         guard let liveEngine else { return false }
         return pe_is_bypassed(liveEngine)
     }
     public var engineHostSampleRate: Double {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
         guard let liveEngine else { return outputBus.format.sampleRate }
         return pe_host_sample_rate(liveEngine)
     }
@@ -589,44 +642,67 @@ public final class PianoAudioUnit: AUAudioUnit {
             return noErr
         }
         let engine = OpaquePointer(rawEngine)
+        guard let scratch = pe_state_event_scratch(state) else {
+            return kAudioUnitErr_FailedInitialization
+        }
 
-        // Pedal positions the host moved between render calls.
-        applyParameterChanges(state: state, engine: engine)
+        // Bind the audio thread's applied-parameter cache to both the live
+        // engine pointer (detecting concurrent preset swaps) and the reset
+        // generation (detecting `allocateRenderResources` / `reset`).
+        // Restore held pedals silently (`pe_set_pedals_silent`) rather than
+        // synthesizing a spurious pedal-down thump when the pedal was already
+        // held across a reset or preset change.
+        let resetGeneration = pe_state_reset_generation(state)
+        if rawEngine != pe_state_applied_engine(state)
+            || resetGeneration != pe_state_applied_reset_generation(state)
+        {
+            pe_state_set_applied_engine(state, rawEngine)
+            pe_state_set_applied_reset_generation(state, resetGeneration)
+            let rawSustain = pe_state_param(state, PE_PARAM_SUSTAIN)
+            let rawSostenuto = pe_state_param(state, PE_PARAM_SOSTENUTO)
+            let rawUnaCorda = pe_state_param(state, PE_PARAM_UNA_CORDA)
+            let rawTrim = pe_state_param(state, PE_PARAM_OUTPUT_TRIM)
+            let sustain = rawSustain.isFinite ? rawSustain : 0
+            let sostenuto = rawSostenuto.isFinite ? rawSostenuto : 0
+            let unaCorda = rawUnaCorda.isFinite ? rawUnaCorda : 0
+            pe_set_pedals_silent(engine, sustain, sostenuto, unaCorda)
+            pe_state_set_applied(state, PE_PARAM_SUSTAIN, sustain)
+            pe_state_set_applied(state, PE_PARAM_SOSTENUTO, sostenuto)
+            pe_state_set_applied(state, PE_PARAM_UNA_CORDA, unaCorda)
+            if rawTrim.isFinite {
+                _ = pe_set_output_level(engine, rawTrim)
+                pe_state_set_applied(state, PE_PARAM_OUTPUT_TRIM, rawTrim)
+            } else {
+                pe_state_set_applied(state, PE_PARAM_OUTPUT_TRIM, 0)
+            }
+        }
 
-        let base = pe_state_frames(state)
+        var eventCount = 0
+        // Pedal and trim positions the host moved between render calls (or
+        // replayed into a freshly allocated / swapped / reset engine).
+        applyParameterChanges(
+            state: state, engine: engine, scratch: scratch, eventCount: &eventCount)
+
         let now = AUEventSampleTime(timestamp.pointee.mSampleTime)
         var rendered: AUAudioFrameCount = 0
+        var maxQueuedOffset: AUAudioFrameCount = 0
         var cursor: UnsafePointer<AURenderEvent>? = events
 
         while let event = cursor {
             let head = event.pointee.head
             let offset = eventOffset(head.eventSampleTime, now: now, frameCount: frameCount)
-
-            // The 128-frame block this event's sample belongs to. Render up to
-            // it — but never backwards: an event whose block has already gone
-            // by lands on the next one, which is the same 2.7 ms grain.
-            let absolute = base &+ UInt64(offset)
-            let blockStart = absolute - (absolute % UInt64(PE_BLOCK))
-            if blockStart > base &+ UInt64(rendered) {
-                let target = AUAudioFrameCount(min(blockStart &- base, UInt64(frameCount)))
-                if target > rendered {
-                    pe_render(engine, left + Int(rendered), right + Int(rendered), target - rendered)
-                    rendered = target
-                    pe_state_set_frames(state, base &+ UInt64(rendered))
-                }
-            }
-
-            apply(
-                event: event, head: head, state: state, engine: engine,
-                eventListOffset: eventListOffset, packetWordsOffset: packetWordsOffset)
+            collect(
+                event: event, head: head, offset: offset, state: state, engine: engine,
+                left: left, right: right, rendered: &rendered, maxQueuedOffset: &maxQueuedOffset,
+                scratch: scratch, eventCount: &eventCount, eventListOffset: eventListOffset,
+                packetWordsOffset: packetWordsOffset)
             cursor = UnsafePointer(head.next)
         }
 
-        if rendered < frameCount {
-            pe_render(
-                engine, left + Int(rendered), right + Int(rendered), frameCount - rendered)
-            rendered = frameCount
-            pe_state_set_frames(state, base &+ UInt64(rendered))
+        if rendered < frameCount || eventCount > 0 {
+            pe_render_events(
+                engine, left + Int(rendered), right + Int(rendered),
+                frameCount - rendered, scratch, eventCount)
         }
 
         // The meter. The trim is already in these samples: it is the engine's
@@ -660,8 +736,133 @@ public final class PianoAudioUnit: AUAudioUnit {
     }
 
     @inline(__always)
+    private static func recordMidiPedalState(
+        _ peEvent: pe_event_t,
+        state: UnsafeMutablePointer<pe_render_state>
+    ) {
+        // Mirror MIDI-delivered pedal controllers (CC64/66/67 and AllOff) into
+        // the atomic parameter/applied slots so silent pedal restoration after
+        // a live preset replacement or reset preserves MIDI-held pedals.
+        switch peEvent.kind {
+        case MIDITranslation.Kind.sustain:
+            let v = min(max(peEvent.value, 0), 1)
+            pe_state_set_param(state, PE_PARAM_SUSTAIN, v)
+            pe_state_set_applied(state, PE_PARAM_SUSTAIN, v)
+        case MIDITranslation.Kind.sostenuto:
+            let v: Float = peEvent.value >= 0.5 ? 1 : 0
+            pe_state_set_param(state, PE_PARAM_SOSTENUTO, v)
+            pe_state_set_applied(state, PE_PARAM_SOSTENUTO, v)
+        case MIDITranslation.Kind.unaCorda:
+            let v: Float = peEvent.value >= 0.5 ? 1 : 0
+            pe_state_set_param(state, PE_PARAM_UNA_CORDA, v)
+            pe_state_set_applied(state, PE_PARAM_UNA_CORDA, v)
+        case MIDITranslation.Kind.allOff:
+            pe_state_set_param(state, PE_PARAM_SUSTAIN, 0)
+            pe_state_set_applied(state, PE_PARAM_SUSTAIN, 0)
+            pe_state_set_param(state, PE_PARAM_SOSTENUTO, 0)
+            pe_state_set_applied(state, PE_PARAM_SOSTENUTO, 0)
+            pe_state_set_param(state, PE_PARAM_UNA_CORDA, 0)
+            pe_state_set_applied(state, PE_PARAM_UNA_CORDA, 0)
+        default:
+            break
+        }
+    }
+
+    @inline(__always)
+    private static func appendEvent(
+        _ peEvent: pe_event_t,
+        offset: AUAudioFrameCount,
+        rendered: inout AUAudioFrameCount,
+        maxQueuedOffset: inout AUAudioFrameCount,
+        engine: OpaquePointer,
+        left: UnsafeMutablePointer<Float>,
+        right: UnsafeMutablePointer<Float>,
+        scratch: UnsafeMutablePointer<pe_timed_event_t>,
+        eventCount: inout Int
+    ) {
+        if eventCount >= Int(PE_MAX_BLOCK_EVENTS) {
+            let flushEnd = offset > rendered ? offset : rendered
+            let flushFrames = flushEnd - rendered
+            if offset >= maxQueuedOffset {
+                // Chronological fast path (guaranteed for conforming AU hosts):
+                // every queued event has offset <= flushEnd, so flush them all.
+                pe_render_events(
+                    engine, left + Int(rendered), right + Int(rendered),
+                    flushFrames, scratch, eventCount)
+                rendered = flushEnd
+                maxQueuedOffset = rendered
+                eventCount = 0
+            } else {
+                // Out-of-order burst: flush only events with local offset <=
+                // flushFrames so later events (e.g. CC120 at 127) stay in
+                // scratch and cannot execute ahead of an earlier incoming note.
+                var dueCount = 0
+                for i in 0..<eventCount {
+                    if scratch[i].frame_offset <= UInt32(flushFrames) {
+                        if dueCount != i {
+                            let tmp = scratch[dueCount]
+                            scratch[dueCount] = scratch[i]
+                            scratch[i] = tmp
+                        }
+                        dueCount += 1
+                    }
+                }
+                if dueCount > 0 {
+                    pe_render_events(
+                        engine, left + Int(rendered), right + Int(rendered),
+                        flushFrames, scratch, dueCount)
+                    rendered = flushEnd
+                    let kept = eventCount - dueCount
+                    var newMax = rendered
+                    for i in 0..<kept {
+                        var ev = scratch[dueCount + i]
+                        ev.frame_offset =
+                            ev.frame_offset > UInt32(flushFrames)
+                            ? ev.frame_offset - UInt32(flushFrames) : 0
+                        let absOff = rendered + AUAudioFrameCount(ev.frame_offset)
+                        if absOff > newMax { newMax = absOff }
+                        scratch[i] = ev
+                    }
+                    eventCount = kept
+                    maxQueuedOffset = newMax
+                } else {
+                    // Every queued event is strictly after `offset`: render
+                    // silence up to `flushEnd` and deliver this earlier event
+                    // directly without disturbing the later queued events.
+                    pe_render_events(
+                        engine, left + Int(rendered), right + Int(rendered),
+                        flushFrames, nil, 0)
+                    rendered = flushEnd
+                    var newMax = rendered
+                    for i in 0..<eventCount {
+                        scratch[i].frame_offset =
+                            scratch[i].frame_offset > UInt32(flushFrames)
+                            ? scratch[i].frame_offset - UInt32(flushFrames) : 0
+                        let absOff = rendered + AUAudioFrameCount(scratch[i].frame_offset)
+                        if absOff > newMax { newMax = absOff }
+                    }
+                    maxQueuedOffset = newMax
+                    var immediate = pe_timed_event_t(frame_offset: 0, event: peEvent)
+                    pe_render_events(engine, nil, nil, 0, &immediate, 1)
+                    return
+                }
+            }
+        }
+        let localOffset = offset > rendered ? offset - rendered : 0
+        if offset > maxQueuedOffset {
+            maxQueuedOffset = offset
+        }
+        scratch[eventCount] = pe_timed_event_t(
+            frame_offset: UInt32(localOffset), event: peEvent)
+        eventCount += 1
+    }
+
+    @inline(__always)
     private static func applyParameterChanges(
-        state: UnsafeMutablePointer<pe_render_state>, engine: OpaquePointer
+        state: UnsafeMutablePointer<pe_render_state>,
+        engine: OpaquePointer,
+        scratch: UnsafeMutablePointer<pe_timed_event_t>,
+        eventCount: inout Int
     ) {
         // The trim goes to the engine on every render, not only when it
         // changes: it is one atomic store, the engine acts only on a new value,
@@ -670,10 +871,11 @@ public final class PianoAudioUnit: AUAudioUnit {
         _ = pe_set_output_level(engine, pe_state_param(state, PE_PARAM_OUTPUT_TRIM))
         for index in 0..<PE_PARAM_COUNT {
             let value = pe_state_param(state, index)
-            guard value != pe_state_applied(state, index) else { continue }
+            guard value.isFinite, value != pe_state_applied(state, index) else { continue }
             pe_state_set_applied(state, index, value)
             if let event = pedalEvent(index: index, value: value) {
-                pe_event(engine, event)
+                scratch[eventCount] = pe_timed_event_t(frame_offset: 0, event: event)
+                eventCount += 1
             }
         }
     }
@@ -699,33 +901,85 @@ public final class PianoAudioUnit: AUAudioUnit {
     }
 
     @inline(__always)
-    private static func apply(
-        event: UnsafePointer<AURenderEvent>,
-        head: AURenderEventHeader,
+    private static func collectParameterEvent(
+        _ parameter: AUParameterEvent,
+        offset: AUAudioFrameCount,
         state: UnsafeMutablePointer<pe_render_state>,
         engine: OpaquePointer,
+        left: UnsafeMutablePointer<Float>,
+        right: UnsafeMutablePointer<Float>,
+        rendered: inout AUAudioFrameCount,
+        maxQueuedOffset: inout AUAudioFrameCount,
+        scratch: UnsafeMutablePointer<pe_timed_event_t>,
+        eventCount: inout Int
+    ) {
+        // The address is compared *before* it is narrowed. A host reaching us
+        // through the AUv2 bridge schedules parameter events under the hashed
+        // `AudioUnitParameterID` rather than under the tree's address, and
+        // `Int32(someUInt64)` traps on those — which is precisely what
+        // `auval`'s render tests found, and what the
+        // `an_address_no_parameter_has_is_ignored_rather_than_fatal` case in
+        // the harness now pins.
+        guard parameter.parameterAddress < AUParameterAddress(PE_PARAM_COUNT),
+            parameter.value.isFinite
+        else { return }
+        let index = Int32(parameter.parameterAddress)
+        let previous = pe_state_applied(state, index)
+        pe_state_set_param(state, index, parameter.value)
+        pe_state_set_applied(state, index, parameter.value)
+        if let pedal = pedalEvent(index: index, value: parameter.value) {
+            appendEvent(
+                pedal, offset: offset, rendered: &rendered, maxQueuedOffset: &maxQueuedOffset,
+                engine: engine, left: left, right: right, scratch: scratch,
+                eventCount: &eventCount)
+        } else if index == PE_PARAM_OUTPUT_TRIM, parameter.value != previous {
+            // Schedule output-trim changes on the engine timeline so a
+            // mid-block trim event never forces a partial render that splits a
+            // 128-frame engine block at 48 kHz.
+            let trimEvent = pe_event_t(
+                kind: MIDITranslation.Kind.outputLevel, key: 0, vel: 0, value: parameter.value)
+            appendEvent(
+                trimEvent, offset: offset, rendered: &rendered, maxQueuedOffset: &maxQueuedOffset,
+                engine: engine, left: left, right: right, scratch: scratch,
+                eventCount: &eventCount)
+        }
+    }
+
+    @inline(__always)
+    private static func collect(
+        event: UnsafePointer<AURenderEvent>,
+        head: AURenderEventHeader,
+        offset: AUAudioFrameCount,
+        state: UnsafeMutablePointer<pe_render_state>,
+        engine: OpaquePointer,
+        left: UnsafeMutablePointer<Float>,
+        right: UnsafeMutablePointer<Float>,
+        rendered: inout AUAudioFrameCount,
+        maxQueuedOffset: inout AUAudioFrameCount,
+        scratch: UnsafeMutablePointer<pe_timed_event_t>,
+        eventCount: inout Int,
         eventListOffset: Int,
         packetWordsOffset: Int
     ) {
         switch head.eventType {
-        case .parameter, .parameterRamp:
-            let parameter = event.pointee.parameter
-            // The address is compared *before* it is narrowed. A host reaching
-            // us through the AUv2 bridge schedules parameter events under the
-            // hashed `AudioUnitParameterID` rather than under the tree's
-            // address, and `Int32(someUInt64)` traps on those — which is
-            // precisely what `auval`'s render tests found, and what the
-            // `an_address_no_parameter_has_is_ignored_rather_than_fatal` case
-            // in the harness now pins.
-            guard parameter.parameterAddress < AUParameterAddress(PE_PARAM_COUNT) else { return }
-            let index = Int32(parameter.parameterAddress)
-            pe_state_set_param(state, index, parameter.value)
-            pe_state_set_applied(state, index, parameter.value)
-            if let pedal = pedalEvent(index: index, value: parameter.value) {
-                pe_event(engine, pedal)
-            } else if index == PE_PARAM_OUTPUT_TRIM {
-                // At the event's block, like a pedal, and ramped by the engine.
-                _ = pe_set_output_level(engine, parameter.value)
+        case .parameter:
+            collectParameterEvent(
+                event.pointee.parameter, offset: offset, state: state, engine: engine,
+                left: left, right: right, rendered: &rendered, maxQueuedOffset: &maxQueuedOffset,
+                scratch: scratch, eventCount: &eventCount)
+
+        case .parameterRamp:
+            // None of our parameters advertise `.flag_CanRamp` because the
+            // engine owns its physical damper ramp and 20 ms output-trim
+            // smoother. Per Apple's AUParameter scheduling contract, a nonzero
+            // ramp duration on a non-rampable parameter leaves it unchanged; a
+            // zero-duration ramp is a step change.
+            if event.pointee.parameter.rampDurationSampleFrames == 0 {
+                collectParameterEvent(
+                    event.pointee.parameter, offset: offset, state: state, engine: engine,
+                    left: left, right: right, rendered: &rendered,
+                    maxQueuedOffset: &maxQueuedOffset, scratch: scratch,
+                    eventCount: &eventCount)
             }
 
         case .MIDI:
@@ -735,7 +989,11 @@ public final class PianoAudioUnit: AUAudioUnit {
                 statusByte: midi.data.0, d1: midi.data.1,
                 d2: midi.length >= 3 ? midi.data.2 : 0)
             {
-                pe_event(engine, translated)
+                recordMidiPedalState(translated, state: state)
+                appendEvent(
+                    translated, offset: offset, rendered: &rendered,
+                    maxQueuedOffset: &maxQueuedOffset, engine: engine, left: left, right: right,
+                    scratch: scratch, eventCount: &eventCount)
             }
 
         case .midiEventList:
@@ -747,7 +1005,11 @@ public final class PianoAudioUnit: AUAudioUnit {
                     .advanced(by: packetWordsOffset)
                     .assumingMemoryBound(to: UInt32.self)
                 MIDITranslation.parseUMP(words, count: Int(packet.pointee.wordCount)) {
-                    pe_event(engine, $0)
+                    recordMidiPedalState($0, state: state)
+                    appendEvent(
+                        $0, offset: offset, rendered: &rendered,
+                        maxQueuedOffset: &maxQueuedOffset, engine: engine, left: left,
+                        right: right, scratch: scratch, eventCount: &eventCount)
                 }
             }
 

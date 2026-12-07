@@ -630,70 +630,7 @@ pub struct EarlyReflectionsVoicing {
     pub lid_scale: f32,
 }
 
-fn default_open_plate_presence_hz() -> f32 {
-    1_400.0
-}
-
-fn is_default_open_plate_presence_hz(v: &f32) -> bool {
-    *v == default_open_plate_presence_hz()
-}
-
-fn default_open_plate_air_hz() -> f32 {
-    5_800.0
-}
-
-fn is_default_open_plate_air_hz(v: &f32) -> bool {
-    *v == default_open_plate_air_hz()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OpenPlateVoicing {
-    #[serde(serialize_with = "short::scalar")]
-    pub plate_mix: f32,
-    #[serde(serialize_with = "short::scalar")]
-    pub stereo_width: f32,
-    #[serde(serialize_with = "short::scalar")]
-    pub stereo_corner_hz: f32,
-    #[serde(serialize_with = "short::scalar")]
-    pub t60_lf_s: f32,
-    #[serde(serialize_with = "short::scalar")]
-    pub t60_mid_s: f32,
-    #[serde(serialize_with = "short::scalar")]
-    pub t60_hf_s: f32,
-    #[serde(serialize_with = "short::scalar")]
-    pub lid_mix: f32,
-    #[serde(
-        default,
-        skip_serializing_if = "is_zero",
-        serialize_with = "short::scalar"
-    )]
-    pub body_trim_db: f32,
-    #[serde(
-        default = "default_open_plate_presence_hz",
-        skip_serializing_if = "is_default_open_plate_presence_hz",
-        serialize_with = "short::scalar"
-    )]
-    pub presence_hz: f32,
-    #[serde(
-        default,
-        skip_serializing_if = "is_zero",
-        serialize_with = "short::scalar"
-    )]
-    pub presence_db: f32,
-    #[serde(
-        default = "default_open_plate_air_hz",
-        skip_serializing_if = "is_default_open_plate_air_hz",
-        serialize_with = "short::scalar"
-    )]
-    pub air_shelf_hz: f32,
-    #[serde(
-        default,
-        skip_serializing_if = "is_zero",
-        serialize_with = "short::scalar"
-    )]
-    pub air_shelf_db: f32,
-}
+pub use piano_emulator_schema::OpenPlateVoicing;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1622,53 +1559,7 @@ impl Preset {
             finite("soundboard.body_modes.gain", mode.gain)?;
         }
         if let Some(op) = &s.open_plate {
-            within("soundboard.open_plate.plate_mix", op.plate_mix, 0.0, 1.5)?;
-            within(
-                "soundboard.open_plate.stereo_width",
-                op.stereo_width,
-                0.0,
-                1.0,
-            )?;
-            within(
-                "soundboard.open_plate.stereo_corner_hz",
-                op.stereo_corner_hz,
-                80.0,
-                600.0,
-            )?;
-            within("soundboard.open_plate.t60_lf_s", op.t60_lf_s, 0.04, 0.20)?;
-            within("soundboard.open_plate.t60_mid_s", op.t60_mid_s, 0.02, 0.14)?;
-            within("soundboard.open_plate.t60_hf_s", op.t60_hf_s, 0.01, 0.08)?;
-            within("soundboard.open_plate.lid_mix", op.lid_mix, 0.0, 0.8)?;
-            within(
-                "soundboard.open_plate.body_trim_db",
-                op.body_trim_db,
-                -6.0,
-                6.0,
-            )?;
-            within(
-                "soundboard.open_plate.presence_hz",
-                op.presence_hz,
-                400.0,
-                3_000.0,
-            )?;
-            within(
-                "soundboard.open_plate.presence_db",
-                op.presence_db,
-                -6.0,
-                6.0,
-            )?;
-            within(
-                "soundboard.open_plate.air_shelf_hz",
-                op.air_shelf_hz,
-                2_500.0,
-                16_000.0,
-            )?;
-            within(
-                "soundboard.open_plate.air_shelf_db",
-                op.air_shelf_db,
-                -18.0,
-                6.0,
-            )?;
+            op.validate().map_err(|e| Error::Preset(e.to_string()))?;
         }
         if let Some(r) = &s.radiation {
             if r.hz.is_empty() {

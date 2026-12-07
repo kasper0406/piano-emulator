@@ -50,18 +50,13 @@ const HALF_N: usize = FFT_N / 2;
 /// Construction-time FFT length for causal spectral conditioning of the 2048-sample kernels.
 const DESIGN_FFT: usize = 8192;
 
-/// Validated parameter rails for `[soundboard.open_plate]`.
-pub const OPEN_PLATE_MIX: (f32, f32) = (0.0, 1.5);
-pub const OPEN_PLATE_STEREO_WIDTH: (f32, f32) = (0.0, 1.0);
-pub const OPEN_PLATE_STEREO_CORNER_HZ: (f32, f32) = (80.0, 600.0);
-pub const OPEN_PLATE_T60_LF: (f32, f32) = (0.04, 0.20);
-pub const OPEN_PLATE_T60_MID: (f32, f32) = (0.02, 0.14);
-pub const OPEN_PLATE_T60_HF: (f32, f32) = (0.01, 0.08);
-pub const OPEN_PLATE_LID_MIX: (f32, f32) = (0.0, 0.8);
-pub const OPEN_PLATE_TRIM_DB: (f32, f32) = (-6.0, 6.0);
-pub const OPEN_PLATE_PRESENCE_HZ: (f32, f32) = (400.0, 3_000.0);
-pub const OPEN_PLATE_AIR_HZ: (f32, f32) = (2_500.0, 16_000.0);
-pub const OPEN_PLATE_AIR_DB: (f32, f32) = (-18.0, 6.0);
+/// Validated parameter rails for `[soundboard.open_plate]` (re-exported from
+/// the shared wire schema crate).
+pub use piano_emulator_schema::{
+    OPEN_PLATE_AIR_DB, OPEN_PLATE_AIR_HZ, OPEN_PLATE_LID_MIX, OPEN_PLATE_MIX,
+    OPEN_PLATE_PRESENCE_HZ, OPEN_PLATE_STEREO_CORNER_HZ, OPEN_PLATE_STEREO_WIDTH,
+    OPEN_PLATE_T60_HF, OPEN_PLATE_T60_LF, OPEN_PLATE_T60_MID, OPEN_PLATE_TRIM_DB,
+};
 
 /// Peak floor below which a block is considered silent for the idle fast-path.
 const QUIET_THRESHOLD: f32 = 1.0e-20;

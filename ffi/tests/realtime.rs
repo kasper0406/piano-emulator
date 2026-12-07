@@ -145,12 +145,60 @@ fn the_audio_path_never_allocates() {
                     2 => max_frames / 2 + 1,
                     _ => max_frames * 3,
                 };
-                pe_render(
-                    engine,
-                    l.as_mut_ptr(),
-                    r.as_mut_ptr(),
-                    frames.clamp(1, 4096),
-                );
+                let n = frames.clamp(1, 4096);
+                if i % 2 == 0 {
+                    // Deliberately unsorted timestamps + output level + CC123/CC120
+                    // so heapsort, timeline splitting, and silent pedal restore are
+                    // all exercised under the zero-allocation guard.
+                    let batch = [
+                        pe_timed_event_t {
+                            frame_offset: n / 2,
+                            event: event(
+                                if i % 40 == 0 {
+                                    pe_event_kind::PE_EVENT_ALL_SOUND_OFF
+                                } else if i % 20 == 0 {
+                                    pe_event_kind::PE_EVENT_ALL_NOTES_OFF
+                                } else {
+                                    pe_event_kind::PE_EVENT_NOTE_OFF
+                                },
+                                44 + (i % 40),
+                                64,
+                                0.0,
+                            ),
+                        },
+                        pe_timed_event_t {
+                            frame_offset: 0,
+                            event: event(
+                                pe_event_kind::PE_EVENT_NOTE_ON,
+                                44 + (i % 40),
+                                70,
+                                0.0,
+                            ),
+                        },
+                        pe_timed_event_t {
+                            frame_offset: n / 4,
+                            event: event(
+                                pe_event_kind::PE_EVENT_OUTPUT_LEVEL,
+                                0,
+                                0,
+                                [0.0, -3.0, 3.0, -6.0][(i / 2 % 4) as usize],
+                            ),
+                        },
+                    ];
+                    if i % 40 == 0 {
+                        pe_set_pedals_silent(engine, 0.5, 0.0, 0.0);
+                    }
+                    pe_render_events(
+                        engine,
+                        l.as_mut_ptr(),
+                        r.as_mut_ptr(),
+                        n,
+                        batch.as_ptr(),
+                        batch.len(),
+                    );
+                } else {
+                    pe_render(engine, l.as_mut_ptr(), r.as_mut_ptr(), n);
+                }
             }
             ARMED.store(false, Ordering::Relaxed);
             let count = ALLOCATIONS.load(Ordering::Relaxed);

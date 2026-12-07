@@ -9,9 +9,10 @@
 //
 //  What is read is what the engine reads, no more: note on / note off on every
 //  channel and every group, release velocity, CC 64 as a continuous sustain,
-//  CC 66 and CC 67 as switches. Pitch bend, aftertouch, program change,
-//  per-note controllers, sysex and the whole utility layer are ignored — the
-//  Piano Profile's registered controllers are `DISTRIBUTION.md` M9.
+//  CC 66 and CC 67 as switches, CC 120 as All Sound Off, and CC 123 as All
+//  Notes Off. Pitch bend, aftertouch, program change, per-note controllers,
+//  sysex and the whole utility layer are ignored — the Piano Profile's
+//  registered controllers are `DISTRIBUTION.md` M9.
 //
 //  SPDX-License-Identifier: MIT
 
@@ -24,6 +25,8 @@ public enum MIDITranslation {
     static let ccSustain: UInt8 = 64
     static let ccSostenuto: UInt8 = 66
     static let ccUnaCorda: UInt8 = 67
+    static let ccAllSoundOff: UInt8 = 120
+    static let ccAllNotesOff: UInt8 = 123
     /// A switched controller is down at 64 and up below it.
     static let switchThreshold: UInt8 = 64
     /// MIDI 2.0 32-bit equivalent of `switchThreshold` (min-center-max maps
@@ -115,6 +118,9 @@ public enum MIDITranslation {
         public static let sostenuto = PE_EVENT_SOSTENUTO.rawValue
         public static let unaCorda = PE_EVENT_UNA_CORDA.rawValue
         public static let allOff = PE_EVENT_ALL_OFF.rawValue
+        public static let allNotesOff = PE_EVENT_ALL_NOTES_OFF.rawValue
+        public static let allSoundOff = PE_EVENT_ALL_SOUND_OFF.rawValue
+        public static let outputLevel = PE_EVENT_OUTPUT_LEVEL.rawValue
     }
 
     public static func event(
@@ -134,6 +140,10 @@ public enum MIDITranslation {
             return event(Kind.sostenuto, value: down ? 1.0 : 0.0)
         case ccUnaCorda:
             return event(Kind.unaCorda, value: down ? 1.0 : 0.0)
+        case ccAllSoundOff:
+            return event(Kind.allSoundOff)
+        case ccAllNotesOff:
+            return event(Kind.allNotesOff)
         default:
             return nil
         }

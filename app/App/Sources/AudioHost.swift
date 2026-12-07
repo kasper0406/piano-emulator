@@ -224,6 +224,10 @@ final class AUMIDISender: PianoNoteSink, @unchecked Sendable {
             send(status: 0xB0, d1: 66, d2: event.value != 0 ? 127 : 0)
         case MIDITranslation.Kind.unaCorda:
             send(status: 0xB0, d1: 67, d2: event.value != 0 ? 127 : 0)
+        case MIDITranslation.Kind.allNotesOff:
+            send(status: 0xB0, d1: 123, d2: 0)
+        case MIDITranslation.Kind.allSoundOff:
+            send(status: 0xB0, d1: 120, d2: 0)
         default:
             break
         }
@@ -262,11 +266,9 @@ final class AUMIDISender: PianoNoteSink, @unchecked Sendable {
     }
 
     func allNotesOff() {
-        // CC 123 is not one of the three controllers the engine reads, so the
-        // panic is spelled out: every key released, every pedal up.
-        for key in 21...108 {
-            send(status: 0x80, d1: UInt8(key), d2: 64)
-        }
+        // Standalone panic button: release all held keys (CC 123) and lift all
+        // three pedals.
+        send(status: 0xB0, d1: 123, d2: 0)
         send(status: 0xB0, d1: 64, d2: 0)
         send(status: 0xB0, d1: 66, d2: 0)
         send(status: 0xB0, d1: 67, d2: 0)

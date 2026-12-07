@@ -183,6 +183,8 @@ static int playable(unsigned key) {
 #define CC_SUSTAIN 64
 #define CC_SOSTENUTO 66
 #define CC_UNA_CORDA 67
+#define CC_ALL_SOUND_OFF 120
+#define CC_ALL_NOTES_OFF 123
 #define SWITCH_THRESHOLD 64
 #define DEFAULT_RELEASE_VELOCITY 64
 #define DEFAULT_US_PER_BEAT 500000.0
@@ -228,6 +230,12 @@ static int translate(unsigned status, unsigned d1, unsigned d2, pe_event_t *out)
         case CC_UNA_CORDA:
             out->kind = PE_EVENT_UNA_CORDA;
             out->value = down ? 1.0f : 0.0f;
+            return 1;
+        case CC_ALL_SOUND_OFF:
+            out->kind = PE_EVENT_ALL_SOUND_OFF;
+            return 1;
+        case CC_ALL_NOTES_OFF:
+            out->kind = PE_EVENT_ALL_NOTES_OFF;
             return 1;
         default:
             return 0;

@@ -26,7 +26,7 @@ tab_width = 4
 parse_deps = false
 
 [export]
-include = ["pe_event_kind", "pe_status", "pe_event_t"]
+include = ["pe_event_kind", "pe_status", "pe_event_t", "pe_timed_event_t"]
 # The resampler's own constants are Rust-internal detail with no `pe_` prefix;
 # a C header is a namespace and they do not belong in it.
 exclude = ["SINC_LEN", "F_CUTOFF", "OVERSAMPLING"]

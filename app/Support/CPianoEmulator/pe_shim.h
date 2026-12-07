@@ -24,10 +24,13 @@
 #ifndef PE_SHIM_H
 #define PE_SHIM_H
 
+#include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+
+#include "../../../ffi/include/piano_emulator.h"
 
 /* Parameter slots, in `AUParameterTree` address order. */
 #define PE_PARAM_SUSTAIN 0
@@ -36,43 +39,61 @@
 #define PE_PARAM_OUTPUT_TRIM 3
 #define PE_PARAM_COUNT 4
 
-/* The engine's own block. An event takes effect at the start of the 128-frame
- * block that contains its sample (`DECISIONS.md` 55), and the render block
- * splits its rendering on that grid so that a host's buffer size cannot move an
- * onset. Same number as `ffi/harness/render.c`'s `BLOCK`, for the same reason:
- * the two have to agree for the parity harness to be sample-exact. */
-#define PE_BLOCK 128
+/* Pre-allocated scratch capacity for timestamped events collected per AU
+ * render callback before calling `pe_render_events`. Matches the FFI
+ * scheduler's pre-allocated capacity (4096 events); if a single host buffer
+ * ever delivers more than this many events, the render block flushes in
+ * block-aligned chunks without allocating. */
+#define PE_MAX_BLOCK_EVENTS 4096
 
 /* Everything the render block reads or writes.
  *
  * Ownership, field by field:
  *
- *   engine    main -> audio. Published with a release store when the preset
- *             changes; the audio thread loads it once per render call. An
- *             engine is never destroyed while render resources are allocated —
- *             the replaced ones are held and freed in
- *             `deallocateRenderResources` — so the pointer the audio thread
- *             loads is always live.
- *   params    any -> audio. Float bits, written by the parameter tree's value
- *             observer, which a host may call from any thread.
+ *   engine            main -> audio. Published with a release store when the
+ *                     preset changes; the audio thread loads it once per
+ *                     render call. An engine is never destroyed while render
+ *                     resources are allocated — the replaced ones are held and
+ *                     freed in `deallocateRenderResources` — so the pointer
+ *                     the audio thread loads is always live and never reused
+ *                     during a live session.
+ *   reset_generation  main -> audio. Incremented on allocate, deallocate, and
+ *                     reset (never concurrent with a render). Paired with
+ *                     `applied_engine` (which detects live preset swaps by
+ *                     unique pointer identity) so the audio thread re-applies
+ *                     all current parameters to any fresh, swapped, or reset
+ *                     engine without racing `applied[]`.
+ *   params            any -> audio. Float bits, written by the parameter
+ *                     tree's value observer, which a host may call from any
+ *                     thread.
  *   voices,
- *   peak_*    audio -> any. Metering, read by a UI at its own leisure; a stale
- *             read is a wrong pixel and nothing else, so these are relaxed.
- *   applied,
- *   frames    audio only. No atomics: nothing else ever touches them.
+ *   peak_*            audio -> any. Metering, read by a UI at its own leisure;
+ *                     a stale read is a wrong pixel and nothing else, so these
+ *                     are relaxed.
+ *   applied           audio -> any. Atomic float bits of the last parameter
+ *                     values pushed into the engine, so `appliedParameters`
+ *                     can inspect them without a C data race.
+ *   applied_engine,
+ *   applied_reset_generation,
+ *   event_scratch     audio only (aside from `deallocateRenderResources`
+ *                     clearing `applied_engine` when no render is in flight).
  */
 typedef struct {
     _Atomic(void *) engine;
+    _Atomic uint64_t reset_generation;
     _Atomic uint32_t params[PE_PARAM_COUNT];
     _Atomic uint32_t voices;
     _Atomic uint32_t peak_left;
     _Atomic uint32_t peak_right;
-    /* Last parameter values pushed into the engine, so a render call only
-     * emits an event for a parameter that actually moved. */
-    float applied[PE_PARAM_COUNT];
-    /* Engine frames rendered since `allocateRenderResources`. This is what
-     * keeps an event on the 128-frame grid across host buffer boundaries. */
-    uint64_t frames;
+    /* Engine pointer and reset generation the `applied[]` cache belongs to. */
+    void *applied_engine;
+    uint64_t applied_reset_generation;
+    /* Last parameter values pushed into the engine (atomic float bits), so a
+     * render call only emits an event for a parameter that actually moved and
+     * test/UI reads of `appliedParameters` never race the render thread. */
+    _Atomic uint32_t applied[PE_PARAM_COUNT];
+    /* Pre-allocated per-block event scratch for `pe_render_events`. */
+    pe_timed_event_t event_scratch[PE_MAX_BLOCK_EVENTS];
     /* Scratch output, used only when the host hands us a null buffer list. */
     float *scratch_left;
     float *scratch_right;
@@ -96,10 +117,14 @@ static inline uint32_t pe_float_to_bits(float f) {
 static inline void pe_state_init(pe_render_state *s) {
     memset(s, 0, sizeof *s);
     atomic_store_explicit(&s->engine, (void *)0, memory_order_release);
+    atomic_store_explicit(&s->reset_generation, 1, memory_order_release);
+    s->applied_engine = (void *)0;
+    s->applied_reset_generation = 0;
     for (int i = 0; i < PE_PARAM_COUNT; i++) {
         atomic_store_explicit(&s->params[i], pe_float_to_bits(0.0f),
                               memory_order_relaxed);
-        s->applied[i] = 0.0f;
+        atomic_store_explicit(&s->applied[i], pe_float_to_bits(NAN),
+                              memory_order_relaxed);
     }
     /* The trim starts at unity, not at zero: it is a gain, and its parameter
      * is in dB where zero is unity. Both halves say the same thing. */
@@ -115,6 +140,33 @@ static inline void pe_state_set_engine(pe_render_state *s, void *engine) {
     atomic_store_explicit(&s->engine, engine, memory_order_release);
 }
 
+static inline uint64_t pe_state_reset_generation(const pe_render_state *s) {
+    return atomic_load_explicit(&s->reset_generation, memory_order_acquire);
+}
+
+static inline void pe_state_bump_reset_generation(pe_render_state *s) {
+    atomic_fetch_add_explicit(&s->reset_generation, 1, memory_order_release);
+}
+
+static inline void *pe_state_applied_engine(const pe_render_state *s) {
+    return s->applied_engine;
+}
+
+static inline void pe_state_set_applied_engine(pe_render_state *s,
+                                               void *engine) {
+    s->applied_engine = engine;
+}
+
+static inline uint64_t
+pe_state_applied_reset_generation(const pe_render_state *s) {
+    return s->applied_reset_generation;
+}
+
+static inline void pe_state_set_applied_reset_generation(pe_render_state *s,
+                                                         uint64_t generation) {
+    s->applied_reset_generation = generation;
+}
+
 static inline float pe_state_param(const pe_render_state *s, int index) {
     return pe_bits_to_float(
         atomic_load_explicit(&s->params[index], memory_order_relaxed));
@@ -127,20 +179,18 @@ static inline void pe_state_set_param(pe_render_state *s, int index,
 }
 
 static inline float pe_state_applied(const pe_render_state *s, int index) {
-    return s->applied[index];
+    return pe_bits_to_float(
+        atomic_load_explicit(&s->applied[index], memory_order_relaxed));
 }
 
 static inline void pe_state_set_applied(pe_render_state *s, int index,
                                         float value) {
-    s->applied[index] = value;
+    atomic_store_explicit(&s->applied[index], pe_float_to_bits(value),
+                          memory_order_relaxed);
 }
 
-static inline uint64_t pe_state_frames(const pe_render_state *s) {
-    return s->frames;
-}
-
-static inline void pe_state_set_frames(pe_render_state *s, uint64_t frames) {
-    s->frames = frames;
+static inline pe_timed_event_t *pe_state_event_scratch(pe_render_state *s) {
+    return s->event_scratch;
 }
 
 static inline void pe_state_publish_meter(pe_render_state *s, uint32_t voices,

@@ -77,9 +77,17 @@ fn the_header_declares_exactly_what_the_crate_exports() {
             "the header declares `{name}` but the crate does not export it"
         );
     }
-    // The one struct the ABI passes by value, at the size the header states.
+    // The structs the ABI passes by value, at the sizes the header states.
     assert_eq!(std::mem::size_of::<piano_emulator_ffi::pe_event_t>(), 16);
     assert_eq!(std::mem::align_of::<piano_emulator_ffi::pe_event_t>(), 4);
+    assert_eq!(
+        std::mem::size_of::<piano_emulator_ffi::pe_timed_event_t>(),
+        20
+    );
+    assert_eq!(
+        std::mem::align_of::<piano_emulator_ffi::pe_timed_event_t>(),
+        4
+    );
 }
 
 /// The strict half, when the tool that wrote the header is available: byte for

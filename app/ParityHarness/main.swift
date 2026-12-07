@@ -325,6 +325,10 @@ func bytes(for event: pe_event_t) -> (UInt8, UInt8, UInt8) {
         return (0xB0, 66, event.value != 0 ? 127 : 0)
     case MIDITranslation.Kind.unaCorda:
         return (0xB0, 67, event.value != 0 ? 127 : 0)
+    case MIDITranslation.Kind.allNotesOff:
+        return (0xB0, 123, 0)
+    case MIDITranslation.Kind.allSoundOff:
+        return (0xB0, 120, 0)
     default:
         return (0, 0, 0)
     }
