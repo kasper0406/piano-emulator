@@ -444,6 +444,17 @@ impl Voice {
         );
     }
 
+    /// A key release without key-off mechanism noise, respecting active
+    /// sustain/sostenuto pedals (used by MIDI CC 123 All Notes Off).
+    pub fn release_key(&mut self, pedals: &PedalState) {
+        if !self.held {
+            return;
+        }
+        self.held = false;
+        self.update_dampers(pedals);
+        self.damper_step = damper_step(DEFAULT_RELEASE_VELOCITY);
+    }
+
     /// Recomputes the damper target from the current pedal state. Cheap; call
     /// it on every pedal or key change.
     pub fn update_dampers(&mut self, pedals: &PedalState) {
@@ -478,6 +489,12 @@ impl Voice {
         // The strings run while they are ringing, while a hammer is in flight,
         // and whenever the bus can reach them.
         let strings_live = !self.strings_idle() || (bus.is_active() && self.damper_target < 1.0);
+        let damper = if strings_live {
+            Some(self.transition_damper())
+        } else {
+            self.advance_idle_damper();
+            None
+        };
         // The segments have no damper at all, so the damper does not appear
         // here: they run while they still hold something, and whenever anything
         // can drive them — this key's own strings, or the bus with another
@@ -516,30 +533,22 @@ impl Voice {
         // `notes.duplex` table never touches any of this.
         let mut struck = false;
 
-        if strings_live {
-            if self.damper_current != self.damper_target {
-                let delta = self.damper_target - self.damper_current;
-                self.damper_current += delta.clamp(-self.damper_step, self.damper_step);
-                self.string.set_damper(self.damper_current);
+        if strings_live && self.hammer.is_active() {
+            if duplex_live {
+                self.duplex_burst.fill(0.0);
+                self.hammer.add_pulse(&mut self.duplex_burst, 0, 1.0);
+                struck = true;
             }
-
-            if self.hammer.is_active() {
-                if duplex_live {
-                    self.duplex_burst.fill(0.0);
-                    self.hammer.add_pulse(&mut self.duplex_burst, 0, 1.0);
-                    struck = true;
-                }
-                // One common, unskewed, unit-share pulse. The per-string shares
-                // and the small timing skew — the hammer is not perfectly square
-                // to the strings — are inside the modes' complex gains, which is
-                // the whole point of the eigen construction: `N` input buffers
-                // collapse into `2N` complex scalars. Under una corda the hammer
-                // misses one string of the group, which is the strike vector's
-                // *direction* changing, and `PianoString::set_una_corda` swaps
-                // the gain table the note-on selected.
-                self.hammer.add_pulse(self.string.excitation_mut(), 0, 1.0);
-                self.hammer.advance(BLOCK);
-            }
+            // One common, unskewed, unit-share pulse. The per-string shares
+            // and the small timing skew — the hammer is not perfectly square
+            // to the strings — are inside the modes' complex gains, which is
+            // the whole point of the eigen construction: `N` input buffers
+            // collapse into `2N` complex scalars. Under una corda the hammer
+            // misses one string of the group, which is the strike vector's
+            // *direction* changing, and `PianoString::set_una_corda` swaps
+            // the gain table the note-on selected.
+            self.hammer.add_pulse(self.string.excitation_mut(), 0, 1.0);
+            self.hammer.advance(BLOCK);
         }
 
         // One drive buffer, read by the strings and by the segments both: there
@@ -547,25 +556,20 @@ impl Voice {
         // strings take it scaled by how far their damper is off them; the
         // segments take all of it, always, because nothing dampens them.
         let mut drive = [0.0f32; BLOCK];
-        let strings_driven = strings_live && self.damper_current < 1.0;
+        let strings_driven = damper.is_some_and(|d| d.new_pos < 1.0);
         let duplex_driven = duplex_live && bus.is_active();
         if strings_driven || duplex_driven {
             bus.drive(self.index, &self.previous_out, &mut drive);
         }
 
-        if strings_live {
+        if let Some(damper) = damper {
             // Undamped strings pick up the rest of the instrument.
             if strings_driven {
-                let gain = 1.0 - self.damper_current;
+                let gain = 1.0 - damper.new_pos;
                 self.string.add_excitation_all(&drive, gain);
             }
 
-            // Once per rendered block, after the damper has moved and before
-            // either polarization is limited: the ramp is this voice's felt
-            // travelling from where it was to where the damper has just put it,
-            // and computing it twice would advance it twice.
-            let struck_now = std::mem::take(&mut self.strike_pending);
-            let felt = self.felt_ramp(struck_now);
+            let felt = damper.felt;
 
             if self.string_side {
                 self.side_out.fill(0.0);
@@ -763,10 +767,12 @@ impl Voice {
             let x = *v + *h;
             let y = soft_limit(x, threshold);
             threshold *= felt.step;
-            // A common gain, so the note's stereo image is not moved by the
-            // damper: `x` is only zero where both planes are, and there the
-            // scale is 1 exactly. The strings' own side, when the group reads
-            // one, takes the same gain for the same reason.
+            // A common mid-derived gain, so the note's stereo image is not
+            // moved by the damper: whenever `|x| <= threshold` (including mid
+            // zero crossings where polarizations cancel), `soft_limit` returns
+            // `x` unchanged and `scale` is `1.0` without dividing by `x`. The
+            // strings' own side, when the group reads one, takes the same gain
+            // for the same reason.
             let scale = if y == x { 1.0 } else { y / x };
             *v *= scale;
             *h *= scale;
@@ -833,45 +839,103 @@ impl Voice {
     ///   therefore still releases the limit in one step rather than a ramp —
     ///   the one discontinuity left on this path, and the one the alternative
     ///   is worse than (`DECISIONS.md` 218).
-    fn felt_ramp(&mut self, struck_now: bool) -> Option<FeltRamp> {
-        if struck_now || self.damper_target < self.damper_current {
-            // Freshly struck or damper still retreating: the felt is clear of
-            // the string, and the block is not limited at all. Note that small
-            // continuous-pedal adjustments (`damper_current - damper_target <=
-            // damper_step`, e.g. half-pedal CC64 jitter 69 -> 72) complete
-            // before this check and therefore ramp `felt_engage` smoothly down
-            // to `damper_current` without a single-sample snap.
+    /// Advances scalar damper travel while the strings are idle, keeping idle
+    /// cost O(1) (no modal pole updates until the strings wake) so a pedal
+    /// held down during silence has already lifted the damper before the first
+    /// strike or sympathetic excitation arrives.
+    fn advance_idle_damper(&mut self) {
+        if self.damper_current != self.damper_target {
+            let delta = self.damper_target - self.damper_current;
+            self.damper_current += delta.clamp(-self.damper_step, self.damper_step);
+        }
+        if self.felt_engage != 0.0 {
+            self.felt_engage = 0.0;
+        }
+        if self.felt_seated {
+            self.felt_seated = false;
+        }
+        if self.strike_pending {
+            self.strike_pending = false;
+        }
+    }
+
+    /// Unified per-block damper travel and felt-limiter transition.
+    ///
+    /// Computes `old_pos`, `new_pos`, `strike_edge`, and `felt` together once
+    /// per live string block:
+    /// - If the damper travelled while the strings were idle, snaps the silent
+    ///   resonators' poles straight to `old_pos` so the wake-up block begins
+    ///   at the true physical damper position.
+    /// - Steps `damper_current` toward `damper_target` and updates string
+    ///   damping when it moves.
+    /// - Uses `strike_edge` (`strike_pending`) as the explicit fast-clear
+    ///   event for a sounding hammer strike, and gives ordinary CC64 retreat
+    ///   (`new_pos < old_pos`) a continuous felt release instead of snapping
+    ///   `felt_engage` to zero at the one-block-step threshold.
+    fn transition_damper(&mut self) -> DamperTransition {
+        let old_pos = self.damper_current;
+        if self.string.damper() != old_pos {
+            self.string.snap_damper(old_pos);
+        }
+        let new_pos = if old_pos != self.damper_target {
+            let delta = self.damper_target - old_pos;
+            let next = old_pos + delta.clamp(-self.damper_step, self.damper_step);
+            self.damper_current = next;
+            self.string.set_damper(next);
+            next
+        } else {
+            old_pos
+        };
+        let strike_edge = std::mem::take(&mut self.strike_pending);
+        let felt = self.compute_felt_ramp(old_pos, new_pos, strike_edge);
+        DamperTransition {
+            old_pos,
+            new_pos,
+            strike_edge,
+            felt,
+        }
+    }
+
+    /// Computes this block's felt-limiter threshold ramp from `(old_pos,
+    /// new_pos, strike_edge)` and advances [`Voice::felt_engage`].
+    fn compute_felt_ramp(
+        &mut self,
+        old_pos: f32,
+        new_pos: f32,
+        strike_edge: bool,
+    ) -> Option<FeltRamp> {
+        if strike_edge {
+            // Sounding strike fast-clear: the real action lifts the damper
+            // before the hammer arrives, so a freshly struck attack block is
+            // never limited against a stale pre-strike `felt_reference`.
             self.felt_seated = false;
             self.felt_engage = 0.0;
             return None;
         }
-        let to = if self.damper_current < 1.0 {
-            // Arriving, or held part way down by a half pedal: the felt is
-            // exactly where the damper is, and stays there for as long as the
-            // pedal holds it — which is the interaction interval this whole
-            // mechanism exists to render.
-            self.felt_seated = false;
-            self.damper_current
-        } else if !self.felt_seated {
-            // The block the damper lands on: the arrival finishes at the
-            // deepest the felt ever reaches.
-            self.felt_seated = true;
-            1.0
-        } else {
-            // Seated, and the interaction is over: the string is now decaying
-            // under the damper's full linear grip and an absolute limit
-            // anchored to the level the note had *before* the release has
-            // nothing left to say about it. It retires at the rate the damper
-            // arrived at — so a slow release keeps its felt as long as it keeps
-            // its ramp — and the note is free again by the time the damper has
-            // been down for as long as it took to land.
-            (self.felt_engage - self.damper_step).max(0.0)
-        };
         let from = self.felt_engage;
-        // The felt only ever *deepens* at [`FELT_DEEPEN_S`]; letting go is the
-        // damper's own business and stays on the ramp item 219 gave it, because
-        // a rising threshold is a limiter doing less and cannot fold anything.
-        let to = to.min(from + FELT_DEEPEN_STEP);
+        let to = if new_pos < old_pos {
+            // Damper retreating (pedal pressing down / lifting dampers, or
+            // finishing a post-strike lift): never deepen the felt, and release
+            // engagement continuously by the damper's travel rather than
+            // snapping straight to zero when the target exceeds one block step.
+            self.felt_seated = false;
+            let retreat = old_pos - new_pos;
+            (from - retreat).max(0.0).min(new_pos)
+        } else if new_pos < 1.0 {
+            // Arriving, or held part way down by a half pedal: the felt chases
+            // `new_pos` at `FELT_DEEPEN_STEP` per block.
+            self.felt_seated = false;
+            new_pos.min(from + FELT_DEEPEN_STEP)
+        } else if !self.felt_seated {
+            // The block the damper lands on: arrival finishes at full depth,
+            // still rate-limited by `FELT_DEEPEN_STEP`.
+            self.felt_seated = true;
+            1.0f32.min(from + FELT_DEEPEN_STEP)
+        } else {
+            // Seated, and the interaction is over: engagement retires at the
+            // damper's own ramp rate so release velocity controls the tail.
+            (from - self.damper_step).max(0.0)
+        };
         self.felt_engage = to;
         if from <= 0.0 && to <= 0.0 {
             return None;
@@ -919,13 +983,14 @@ impl Voice {
         self.felt_reference = peak.max(self.felt_reference * RELEASE);
     }
 
-    /// Immediate silence, used by `AllOff`.
-    pub fn reset(&mut self) {
+    /// Immediate silence while preserving the current pedal state's damper
+    /// position (used by MIDI CC 120 All Sound Off).
+    pub fn silence(&mut self, pedals: &PedalState) {
         self.held = false;
         self.hammer.reset();
         self.string.reset();
-        // The one thing that stops a segment. `AllOff` is a panic button, not a
-        // gesture: no key and no pedal reaches this.
+        // The one thing that stops a segment. `AllOff` / `AllSoundOff` is a
+        // panic button, not a gesture: no key and no pedal reaches this.
         self.duplex.reset();
         self.duplex_out.fill(0.0);
         self.duplex_burst.fill(0.0);
@@ -942,10 +1007,26 @@ impl Voice {
         self.felt_seated = false;
         self.strike_pending = false;
         self.damper_step = damper_step(DEFAULT_RELEASE_VELOCITY);
-        self.damper_current = if crate::pedal::has_damper(self.key) { 1.0 } else { 0.0 };
+        self.damper_current = pedals.damper_amount(self.index, false);
         self.damper_target = self.damper_current;
         self.string.snap_damper(self.damper_current);
     }
+
+    /// Immediate silence with all dampers restored to rest, used by `AllOff`.
+    pub fn reset(&mut self) {
+        self.silence(&PedalState::new());
+    }
+}
+
+/// One block's damper travel and felt-limiter transition.
+#[derive(Clone, Copy)]
+struct DamperTransition {
+    #[allow(dead_code)]
+    old_pos: f32,
+    new_pos: f32,
+    #[allow(dead_code)]
+    strike_edge: bool,
+    felt: Option<FeltRamp>,
 }
 
 /// Damper ramp rate, as a fraction of the way to the target per block, for a
@@ -1939,6 +2020,72 @@ mod tests {
             (v.felt_engage - expected).abs() < 1e-4,
             "small pedal jitter snapped felt_engage to {} instead of {expected}",
             v.felt_engage
+        );
+    }
+
+    /// Moving half-pedal CC64 from 69 to 102 vs 103 crosses the one-block
+    /// damper-step boundary (`33/127 ≈ 0.2598` vs `34/127 ≈ 0.2677` against
+    /// `0.2667`). Both must release `felt_engage` continuously rather than
+    /// snapping 103 straight to zero.
+    #[test]
+    fn half_pedal_release_is_continuous_across_the_one_block_step_boundary() {
+        let setup = || {
+            let mut pedals = PedalState::new();
+            pedals.set_sustain(1.0);
+            let mut v = voice(36);
+            v.update_dampers(&pedals);
+            v.note_on(100, &pedals, 0);
+            let quiet = bus();
+            let mut board = board();
+            let mut out = [0.0f32; BLOCK];
+            for _ in 0..20 {
+                v.process(&mut out, &quiet, &mut board);
+            }
+            v.note_off(DEFAULT_RELEASE_VELOCITY, &pedals, 20 * BLOCK as u64);
+            pedals.set_sustain(69.0 / 127.0);
+            v.update_dampers(&pedals);
+            for _ in 0..20 {
+                v.process(&mut out, &quiet, &mut board);
+            }
+            assert!(v.felt_engage > 0.40);
+            (v, pedals, board)
+        };
+
+        let quiet = bus();
+        let (mut v102, mut p102, mut b102) = setup();
+        p102.set_sustain(102.0 / 127.0);
+        v102.update_dampers(&p102);
+        let mut out102 = [0.0f32; BLOCK];
+        v102.process(&mut out102, &quiet, &mut b102);
+
+        let (mut v103, mut p103, mut b103) = setup();
+        p103.set_sustain(103.0 / 127.0);
+        v103.update_dampers(&p103);
+        let mut out103 = [0.0f32; BLOCK];
+        v103.process(&mut out103, &quiet, &mut b103);
+
+        // Neither may snap to zero; their post-block engagements must differ
+        // only by the small ~0.007 travel difference (~1 LSB of CC64).
+        assert!(
+            v103.felt_engage > 0.15,
+            "CC64 69 -> 103 snapped felt_engage to {}",
+            v103.felt_engage
+        );
+        let engage_diff = (v102.felt_engage - v103.felt_engage).abs();
+        assert!(
+            engage_diff < 0.02,
+            "one-count cliff between CC64 102 ({}) and 103 ({})",
+            v102.felt_engage,
+            v103.felt_engage
+        );
+        let peak102 = out102.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        let max_sample_diff = out102
+            .iter()
+            .zip(&out103)
+            .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(
+            max_sample_diff < peak102 * 0.05,
+            "CC64 69 -> 102 vs 103 waveform cliff: max_diff={max_sample_diff:e} vs peak={peak102:e}"
         );
     }
 }

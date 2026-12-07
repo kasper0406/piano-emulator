@@ -47,6 +47,7 @@
 
 #[cfg(target_os = "macos")]
 pub mod live;
+pub mod slew;
 pub mod ump;
 
 use crate::engine::EventSender;
@@ -94,10 +95,12 @@ impl EventInput {
     }
 }
 
-/// MIDI controller numbers for the three pedals.
+/// MIDI controller numbers for the three pedals and channel-mode panic messages.
 const CC_SUSTAIN: u8 = 64;
 const CC_SOSTENUTO: u8 = 66;
 const CC_UNA_CORDA: u8 = 67;
+const CC_ALL_SOUND_OFF: u8 = 120;
+const CC_ALL_NOTES_OFF: u8 = 123;
 
 /// A switched controller is down at 64 and up below it — the convention every
 /// sustain-capable controller follows.
@@ -217,6 +220,8 @@ fn translate(message: MidiMessage) -> Option<Event> {
                 CC_SUSTAIN => Some(Event::Pedal(PedalEvent::Sustain(value as f32 / 127.0))),
                 CC_SOSTENUTO => Some(Event::Pedal(PedalEvent::Sostenuto(switch))),
                 CC_UNA_CORDA => Some(Event::Pedal(PedalEvent::UnaCorda(switch))),
+                CC_ALL_SOUND_OFF => Some(Event::AllSoundOff),
+                CC_ALL_NOTES_OFF => Some(Event::AllNotesOff),
                 _ => None,
             }
         }

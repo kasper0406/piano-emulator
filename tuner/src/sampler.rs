@@ -165,6 +165,11 @@ pub enum SamplerEvent {
     Sostenuto(bool),
     /// Una corda. Nothing in the instrument definition responds to it.
     UnaCorda(bool),
+    /// MIDI CC 123 (All Notes Off): release held keys while respecting sustain.
+    AllNotesOff,
+    /// MIDI CC 120 (All Sound Off): release all sounding voices immediately
+    /// without clearing the sustain pedal.
+    AllSoundOff,
     /// Everything off: every sounding voice is released, no release samples
     /// fire (a panic is not a key coming up), the pedal is lifted.
     AllOff,
@@ -508,6 +513,8 @@ struct Voice {
     gain: f32,
     /// Frame the release began at, if it has.
     released_at: Option<usize>,
+    /// Frame at which CC 120 (`AllSoundOff`) hard-stopped this voice.
+    stopped_at: Option<usize>,
     /// Seconds from the start of the release to silence.
     release_s: f64,
     /// The group whose triggering switches this voice off, where the file
@@ -676,6 +683,35 @@ impl Sampler {
             // The instrument definition maps nothing to either, so neither can
             // change a sample.
             SamplerEvent::Sostenuto(_) | SamplerEvent::UnaCorda(_) => {}
+            SamplerEvent::AllNotesOff => {
+                if state.cc64 >= SUSTAIN_THRESHOLD {
+                    for notes in state.sounding.values_mut() {
+                        for note in notes {
+                            note.key_up = true;
+                        }
+                    }
+                } else {
+                    let keys = state.released_in_order();
+                    for key in keys {
+                        let notes = state.sounding.remove(&key).unwrap_or_default();
+                        for note in notes {
+                            self.release(state, note, key, frame, false)?;
+                        }
+                    }
+                }
+            }
+            SamplerEvent::AllSoundOff => {
+                // Hard-stop every voice already active at this frame (held
+                // notes, releasing notes, release samples, and pedal noise)
+                // while preserving `cc64` and all audio before `frame`.
+                state.sounding.clear();
+                for voice in &mut state.voices {
+                    if voice.start <= frame {
+                        let stop = voice.stopped_at.map_or(frame, |s| s.min(frame));
+                        voice.stopped_at = Some(stop);
+                    }
+                }
+            }
             SamplerEvent::AllOff => {
                 let keys = state.released_in_order();
                 for key in keys {
@@ -808,6 +844,7 @@ impl Sampler {
             start: frame,
             gain: gain as f32,
             released_at: None,
+            stopped_at: None,
             release_s,
             off_by,
         });
@@ -897,10 +934,11 @@ impl Render {
 /// keeps a thirty-second phrase to one multiply per sample.
 fn mix(voice: &Voice, rate: f64, left: &mut [f32], right: &mut [f32]) {
     let frames = left.len();
-    if voice.start >= frames {
+    let limit = voice.stopped_at.map_or(frames, |s| s.min(frames));
+    if voice.start >= limit {
         return;
     }
-    let count = voice.buffer.frames().min(frames - voice.start);
+    let count = voice.buffer.frames().min(limit - voice.start);
     let step = db_to_amp(RELEASE_FLOOR_DB / (voice.release_s * rate));
     let mut envelope = 1.0f64;
     for i in 0..count {
@@ -1117,6 +1155,8 @@ pub mod engine_events {
                     Event::Pedal(PedalEvent::Sustain(v)) => SamplerEvent::Sustain(v),
                     Event::Pedal(PedalEvent::Sostenuto(on)) => SamplerEvent::Sostenuto(on),
                     Event::Pedal(PedalEvent::UnaCorda(on)) => SamplerEvent::UnaCorda(on),
+                    Event::AllNotesOff => SamplerEvent::AllNotesOff,
+                    Event::AllSoundOff => SamplerEvent::AllSoundOff,
                     Event::AllOff => SamplerEvent::AllOff,
                 };
                 TimedEvent::new(f64::from(e.time_s), event)
@@ -1147,6 +1187,8 @@ pub mod engine_events {
                     SamplerEvent::Sustain(v) => Event::Pedal(PedalEvent::Sustain(v)),
                     SamplerEvent::Sostenuto(v) => Event::Pedal(PedalEvent::Sostenuto(v)),
                     SamplerEvent::UnaCorda(v) => Event::Pedal(PedalEvent::UnaCorda(v)),
+                    SamplerEvent::AllNotesOff => Event::AllNotesOff,
+                    SamplerEvent::AllSoundOff => Event::AllSoundOff,
                     SamplerEvent::AllOff => Event::AllOff,
                 };
                 RenderEvent::new(e.time_s as f32, event)
@@ -2099,6 +2141,47 @@ mod tests {
             sampler.cached_buffers() >= 12,
             "{}",
             sampler.cached_buffers()
+        );
+    }
+
+    #[test]
+    fn all_sound_off_hard_stops_active_voices_and_preserves_sustain() {
+        let fixture = Fixture::new("cc120-cc123");
+        fixture.sine("note.wav", 220.0, 0.5, 2.0);
+        let path = fixture.sfz(
+            "<group> amp_veltrack=0 ampeg_release=1.5\n\
+             <region> sample=samples/note.wav lokey=59 hikey=63 pitch_keycenter=60\n",
+        );
+        let mut sampler = Sampler::with_config(&path, config()).unwrap();
+
+        // CC120 at 0.30 s must hard-stop immediately at frame 0.30*RATE (no
+        // 1.5 s release tail), while leaving sustain down for the subsequent
+        // note at 0.50 s.
+        let cc120_events = vec![
+            TimedEvent::new(0.0, SamplerEvent::Sustain(1.0)),
+            TimedEvent::new(0.05, SamplerEvent::NoteOn { key: 60, vel: 100 }),
+            TimedEvent::new(0.30, SamplerEvent::AllSoundOff),
+            TimedEvent::new(0.50, SamplerEvent::NoteOn { key: 60, vel: 100 }),
+            TimedEvent::new(0.55, SamplerEvent::AllNotesOff),
+        ];
+        let out = sampler.render(&cc120_events, 1.0).unwrap();
+        let stop_frame = (0.30 * f64::from(RATE)).round() as usize;
+        let restart_frame = (0.50 * f64::from(RATE)).round() as usize;
+        assert!(
+            rms(&out.channels[0], 0.10, 0.25) > 0.1,
+            "audio before CC120 missing"
+        );
+        assert!(
+            out.channels[0][stop_frame..restart_frame]
+                .iter()
+                .all(|&x| x == 0.0),
+            "CC120 left audible samples after stop frame"
+        );
+        // After CC120 preserved sustain=1.0, CC123 at 0.55 s released the key
+        // while sustain kept the 0.50 s note ringing cleanly past 0.70 s.
+        assert!(
+            rms(&out.channels[0], 0.70, 0.90) > 0.1,
+            "CC120/CC123 failed to preserve sustain hold"
         );
     }
 

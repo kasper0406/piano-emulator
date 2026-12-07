@@ -366,6 +366,7 @@ impl Hammer {
     pub fn reset(&mut self) {
         self.len = 0;
         self.cursor = 0;
+        self.una_corda = false;
     }
 }
 

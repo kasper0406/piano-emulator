@@ -184,21 +184,42 @@ impl Engine {
                 }
             }
             Event::Pedal(p) => self.handle_pedal(p),
-            Event::AllOff => {
-                self.pedals.reset();
-                self.resonance.reset();
-                self.soundboard.reset();
-                self.held = [false; NUM_KEYS];
-                self.pedal_down.1.reset();
-                self.pedal_up.1.reset();
-                self.pedal_out.fill(0.0);
-                self.spill_l.fill(0.0);
-                self.spill_r.fill(0.0);
-                self.spill_pos = BLOCK;
-                for v in &mut self.voices {
-                    v.reset();
+            Event::AllNotesOff => {
+                // MIDI CC 123: release every currently held key while leaving
+                // sustain, sostenuto, and una corda pedals untouched.
+                for (i, held) in self.held.iter_mut().enumerate() {
+                    if *held {
+                        *held = false;
+                        self.voices[i].release_key(&self.pedals);
+                    }
                 }
             }
+            Event::AllSoundOff => {
+                // MIDI CC 120: immediately silence all sound while keeping the
+                // current pedal state intact.
+                self.silence_audio(false);
+            }
+            Event::AllOff => {
+                self.silence_audio(true);
+            }
+        }
+    }
+
+    fn silence_audio(&mut self, reset_pedals: bool) {
+        if reset_pedals {
+            self.pedals.reset();
+        }
+        self.resonance.reset();
+        self.soundboard.reset();
+        self.held = [false; NUM_KEYS];
+        self.pedal_down.1.reset();
+        self.pedal_up.1.reset();
+        self.pedal_out.fill(0.0);
+        self.spill_l.fill(0.0);
+        self.spill_r.fill(0.0);
+        self.spill_pos = BLOCK;
+        for v in &mut self.voices {
+            v.silence(&self.pedals);
         }
     }
 

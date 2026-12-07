@@ -363,6 +363,14 @@ pub enum Event {
         key: u8,
     },
     Pedal(PedalEvent),
+    /// MIDI CC 123 (All Notes Off): release every currently held key while
+    /// preserving active sustain/sostenuto/una-corda pedal state.
+    AllNotesOff,
+    /// MIDI CC 120 (All Sound Off): immediately silence all sounding voices,
+    /// resonance, board, and mechanism bursts while preserving pedal state.
+    AllSoundOff,
+    /// Full internal panic/reset: immediately silence everything and clear all
+    /// pedals.
     AllOff,
 }
 
