@@ -40,7 +40,7 @@ with two AKG C414 in AB about 12 cm above the strings.
 | source | <https://freepats.zenvoid.org/Piano/acoustic-grand-piano.html> |
 | shape | 30 keys at minor thirds A0–C8, 16 velocity layers, 48 kHz native |
 | fetch | `data/fetch_salamander.sh` |
-| ships | estimated parameters only |
+| ships | estimated parameters plus authored clean-room `open_plate` spruce soundboard voicing |
 | does not ship | the recordings, in any form, whole or excerpted |
 
 ## `presets/concert-grand-d.toml` — Steinway D concert grand
@@ -63,7 +63,7 @@ transfers unchanged.
 | source | <https://archive.org/details/bitKlavierGrand_PianoBar_48k24b>, <https://bitklavier.com/the-bitklavier-grand/> |
 | shape | 30 keys at minor thirds A0–C8, 16 velocity layers, 48 kHz native; 88 chromatic key-off, 90 release resonances, 4 pedal |
 | fetch | `data/fetch_bitklavier.sh` (md5, sha1 and sha256 all checked) |
-| ships | estimated parameters only |
+| ships | estimated parameters plus authored clean-room `open_plate` spruce soundboard voicing |
 | does not ship | the recordings, in any form, whole or excerpted |
 
 **Four editorial processes were applied to this library before it was
@@ -108,7 +108,7 @@ acoustically neutral per VCSL's own contribution standard.
 | source | <https://github.com/sgossner/VCSL>, bundle at <https://versilian-studios.com/vcsl-keys/> |
 | shape | 45 keys — whole tones A0 upward plus C8 — over the full 88-key compass, 2 velocity layers, published at 44.1 kHz / 24 bit |
 | fetch | `data/fetch_vcsl_knight_upright.sh` |
-| ships | estimated parameters only |
+| ships | estimated parameters plus authored clean-room `open_plate` spruce soundboard voicing |
 | does not ship | the recordings, in any form, whole or excerpted |
 
 CC0 asks for nothing. The attribution above is recorded anyway: knowing which

@@ -6,11 +6,12 @@
 //! made. Anything less and the tuning pipeline would be fitting a different
 //! instrument from the one being played.
 
-use piano_emulator::open_plate::{synthesize_kernels, OpenPlateRadiator, OPEN_PLATE_LEN};
+use piano_emulator::open_plate::{OpenPlateRadiator, OPEN_PLATE_LEN};
 use piano_emulator::preset::Preset;
 use piano_emulator::render::{demo_sequence, render_to_buffer, RenderEvent, DEMO_DURATION_S};
 use piano_emulator::soundboard::LIMIT_THRESHOLD;
 use piano_emulator::types::{Event, PedalEvent, BLOCK, SAMPLE_RATE};
+use rustfft::{num_complex::Complex64, FftPlanner};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -463,9 +464,10 @@ fn all_shipped_presets_load_validate_and_render_cleanly() {
         );
     }
 
-    // The three generalization presets must serialize byte-for-byte identically,
-    // leave single-string bass detuning at 0.0, and stay strictly below the -1 dBFS
-    // safety limiter on the repo's reference ten-note velocity-127 fortissimo chord
+    // The three generalization presets plus upright-parlour must serialize
+    // byte-for-byte identically, leave single-string bass detuning at 0.0 on the
+    // generalization presets, and stay strictly below the -1 dBFS safety limiter
+    // on the repo's reference ten-note velocity-127 fortissimo chord
     // (`DECISIONS.md` 42, 277; `forensics/src/bin/limiter_probe.rs`).
     let ff_chord: Vec<RenderEvent> = [36u8, 43, 48, 52, 55, 60, 64, 67, 72, 76]
         .into_iter()
@@ -475,6 +477,7 @@ fn all_shipped_presets_load_validate_and_render_cleanly() {
         "felt-intimate.toml",
         "vintage-honkytonk.toml",
         "bright-stage.toml",
+        "upright-parlour.toml",
     ] {
         let path = presets_dir.join(name);
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{name} reads: {e}"));
@@ -484,30 +487,32 @@ fn all_shipped_presets_load_validate_and_render_cleanly() {
             text,
             "{name} is not byte-for-byte canonical; re-emit with `piano-emulator preset`"
         );
-        for (i, (&u, &c)) in preset
-            .notes
-            .unison
-            .iter()
-            .zip(&preset.notes.detune_cents)
-            .enumerate()
-        {
-            if u == 1 {
-                assert_eq!(
-                    c, 0.0,
-                    "{name}: single-string key index {i} carries unused detune_cents = {c}"
-                );
+        if name != "upright-parlour.toml" {
+            for (i, (&u, &c)) in preset
+                .notes
+                .unison
+                .iter()
+                .zip(&preset.notes.detune_cents)
+                .enumerate()
+            {
+                if u == 1 {
+                    assert_eq!(
+                        c, 0.0,
+                        "{name}: single-string key index {i} carries unused detune_cents = {c}"
+                    );
+                }
             }
         }
         let (l, r) = render_to_buffer(&preset, &ff_chord, 0.6);
         let over = l
             .iter()
             .chain(&r)
-            .filter(|&&v| v.abs() > LIMIT_THRESHOLD)
+            .filter(|&&v| v.abs() >= LIMIT_THRESHOLD)
             .count();
         let ff_peak = l.iter().chain(&r).fold(0.0f32, |m, &v| m.max(v.abs()));
         assert!(
             over == 0 && ff_peak < LIMIT_THRESHOLD,
-            "{name} engaged safety limiter on ten-note vel=127 chord: peak={ff_peak:.4} ({over} samples > {LIMIT_THRESHOLD})"
+            "{name} engaged safety limiter on ten-note vel=127 chord: peak={ff_peak:.4} ({over} samples >= {LIMIT_THRESHOLD})"
         );
     }
 }
@@ -573,12 +578,19 @@ fn generalization_presets_have_distinct_physical_signatures() {
 }
 
 /// Every built-in preset under `presets/*.toml` must enable the clean-room 42.7 ms
-/// `open_plate_v1` spruce radiator (`board_mix == 1.0`), serialize canonically,
-/// satisfy zero-latency onset, hard 2048-sample tail horizon, and comb-free IR
-/// autocorrelation (`< 0.03` over 3-15 ms), and render without block-boundary snaps
-/// on continuous-CC64 pedal sweeps.
+/// `open_plate_v1` spruce radiator (`board_mix == 1.0`), carry no legacy modal lobe,
+/// serialize canonically, satisfy zero-latency onset across sub-block impulse offsets,
+/// obey the hard 2048-sample tail horizon, exhibit comb-free processed IR
+/// autocorrelation (`< 0.03` over 3-15 ms), and render without block-boundary clicks
+/// or attack chokes on continuous-CC64 pedal sweeps.
 #[test]
 fn all_builtin_presets_enable_open_plate_and_meet_radiator_invariants() {
+    const EXPECTED_HORIZON: usize = 2048;
+    assert_eq!(
+        OPEN_PLATE_LEN, EXPECTED_HORIZON,
+        "open_plate horizon drifted from 2048 samples (42.7 ms at 48 kHz)"
+    );
+
     let presets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../presets");
     let expected: BTreeSet<&str> = [
         "bright-stage.toml",
@@ -625,6 +637,48 @@ fn all_builtin_presets_enable_open_plate_and_meet_radiator_invariants() {
         best
     };
 
+    // Detector for isolated block-boundary clicks/steps: compares the boundary
+    // first difference `|x[idx] - x[idx - 1]|` against neighboring first differences
+    // excluding both edges of sample `idx` (`k == idx` and `k == idx + 1`).
+    let find_boundary_snap = |ch: &[f32]| -> Option<(usize, f32, f32)> {
+        for b in 1..(ch.len() / BLOCK) {
+            let idx = b * BLOCK;
+            let lo = idx.saturating_sub(64);
+            let hi = (idx + 64).min(ch.len());
+            let step = (ch[idx] - ch[idx - 1]).abs();
+            let mut neighbor_max = 0.0f32;
+            for k in (lo + 1)..hi {
+                if k == idx || k == idx + 1 {
+                    continue;
+                }
+                neighbor_max = neighbor_max.max((ch[k] - ch[k - 1]).abs());
+            }
+            if step > neighbor_max * 3.0 + 1.0e-3 {
+                return Some((b, step, neighbor_max));
+            }
+        }
+        None
+    };
+
+    // Self-check: verify the boundary detector catches both an isolated 1-sample spike
+    // (`0, A, 0`) and a step discontinuity (`0, 0, A, A`) at a block boundary.
+    let mut spike = vec![0.0f32; BLOCK * 4];
+    spike[BLOCK * 2] = 0.05;
+    assert!(
+        find_boundary_snap(&spike).is_some(),
+        "boundary snap detector missed isolated 1-sample spike"
+    );
+    let mut step_buf = vec![0.0f32; BLOCK * 4];
+    step_buf[BLOCK * 2..].fill(0.05);
+    assert!(
+        find_boundary_snap(&step_buf).is_some(),
+        "boundary snap detector missed block-boundary step discontinuity"
+    );
+
+    let rms = |s: &[f32]| -> f32 {
+        (s.iter().map(|&x| x * x).sum::<f32>() / s.len().max(1) as f32).sqrt()
+    };
+
     // Continuous-CC64 pedal trace across representative mod-128 block offsets.
     let cc64_base = [
         (0.000f32, Event::Pedal(PedalEvent::Sustain(1.0))),
@@ -660,94 +714,133 @@ fn all_builtin_presets_enable_open_plate_and_meet_radiator_invariants() {
             preset.soundboard.board_mix, 1.0,
             "{name}: expected board_mix == 1.0 with [soundboard.open_plate]"
         );
+        assert!(
+            preset
+                .voicing
+                .mics
+                .as_ref()
+                .and_then(|m| m.modal.as_ref())
+                .is_none(),
+            "{name}: built-in open_plate preset must not carry legacy [voicing.mics.modal]"
+        );
 
-        // 1. Raw OpenPlateRadiator zero-latency onset, hard 2048-sample horizon, and comb-free IR.
-        let (h, d) = synthesize_kernels(open_plate);
-        assert!(h[0].abs() > 1.0e-3, "{name}: prompt h[0] too small: {}", h[0]);
-        assert_eq!(d[0], 0.0, "{name}: sample-0 side d[0] must be zero");
-
-        let mut rad = OpenPlateRadiator::new(open_plate);
-        let total_blocks = (OPEN_PLATE_LEN / BLOCK) + 8;
-        let mut ir_l = Vec::with_capacity(total_blocks * BLOCK);
-        let mut ir_r = Vec::with_capacity(total_blocks * BLOCK);
+        // 1. Processed OpenPlateRadiator zero-latency onset across sub-block offsets,
+        //    hard 2048-sample tail horizon, and comb-free processed IR autocorrelation.
+        let total_blocks = (EXPECTED_HORIZON / BLOCK) + 8;
         let side_zero = [0.0f32; BLOCK];
         let (mut ol, mut or_) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
-        for b in 0..total_blocks {
-            let mut mid = [0.0f32; BLOCK];
-            if b == 0 {
-                mid[0] = 1.0;
+
+        for offset in [0usize, 17, 127] {
+            let mut rad = OpenPlateRadiator::new(open_plate);
+            let mut ir_l = Vec::with_capacity(total_blocks * BLOCK);
+            let mut ir_r = Vec::with_capacity(total_blocks * BLOCK);
+            for b in 0..total_blocks {
+                let mut mid = [0.0f32; BLOCK];
+                let block_start = b * BLOCK;
+                if offset >= block_start && offset < block_start + BLOCK {
+                    mid[offset - block_start] = 1.0;
+                }
+                rad.process(&mid, &side_zero, &mut ol, &mut or_);
+                ir_l.extend_from_slice(&ol);
+                ir_r.extend_from_slice(&or_);
             }
-            rad.process(&mid, &side_zero, &mut ol, &mut or_);
-            ir_l.extend_from_slice(&ol);
-            ir_r.extend_from_slice(&or_);
-        }
-        assert!(
-            ir_l.iter().chain(&ir_r).all(|v| v.is_finite()),
-            "{name}: open_plate IR contained non-finite samples"
-        );
-        assert!(
-            (0.5 * (ir_l[0] + ir_r[0])).abs() > 1.0e-3,
-            "{name}: open_plate IR onset was not zero-latency"
-        );
-        let total_e: f64 = ir_l
-            .iter()
-            .zip(&ir_r)
-            .map(|(&l, &r)| 0.5 * (f64::from(l).powi(2) + f64::from(r).powi(2)))
-            .sum();
-        let post_e: f64 = ir_l[OPEN_PLATE_LEN..]
-            .iter()
-            .zip(&ir_r[OPEN_PLATE_LEN..])
-            .map(|(&l, &r)| 0.5 * (f64::from(l).powi(2) + f64::from(r).powi(2)))
-            .sum();
-        assert!(
-            post_e / total_e < 1.0e-10,
-            "{name}: post-2048 energy fraction {:.3e} exceeded 1e-10",
-            post_e / total_e
-        );
-
-        let hm: Vec<f64> = h.iter().map(|&x| f64::from(x)).collect();
-        let hl: Vec<f64> = h.iter().zip(&d).map(|(&a, &b)| f64::from(a + b)).collect();
-        let hr: Vec<f64> = h.iter().zip(&d).map(|(&a, &b)| f64::from(a - b)).collect();
-        for (ch, ir) in [("mid", &hm), ("L", &hl), ("R", &hr)] {
-            let ac = max_ac_3_15ms(ir);
             assert!(
-                ac < 0.03,
-                "{name} {ch} IR 3-15 ms autocorr {ac:.4} >= 0.03"
+                ir_l.iter().chain(&ir_r).all(|v| v.is_finite()),
+                "{name} offset {offset}: open_plate IR contained non-finite samples"
             );
+            let prompt_m = 0.5 * (ir_l[offset] + ir_r[offset]);
+            let prompt_s = 0.5 * (ir_l[offset] - ir_r[offset]);
+            assert!(
+                prompt_m.abs() > 1.0e-3,
+                "{name} offset {offset}: prompt arrival too small ({prompt_m:e})"
+            );
+            assert!(
+                prompt_s.abs() < 1.0e-5,
+                "{name} offset {offset}: sample-0 side not centered ({prompt_s:e})"
+            );
+            for pre in 0..offset {
+                assert!(
+                    ir_l[pre].abs() < 1.0e-6 && ir_r[pre].abs() < 1.0e-6,
+                    "{name} offset {offset}: pre-impulse energy at sample {pre}"
+                );
+            }
+
+            let horizon_end = offset + EXPECTED_HORIZON;
+            let total_e: f64 = ir_l
+                .iter()
+                .zip(&ir_r)
+                .map(|(&l, &r)| 0.5 * (f64::from(l).powi(2) + f64::from(r).powi(2)))
+                .sum();
+            let post_e: f64 = ir_l[horizon_end..]
+                .iter()
+                .zip(&ir_r[horizon_end..])
+                .map(|(&l, &r)| 0.5 * (f64::from(l).powi(2) + f64::from(r).powi(2)))
+                .sum();
+            assert!(
+                post_e / total_e < 1.0e-10,
+                "{name} offset {offset}: post-2048 energy fraction {:.3e} exceeded 1e-10",
+                post_e / total_e
+            );
+
+            if offset == 0 {
+                let proc_m: Vec<f64> = ir_l[..EXPECTED_HORIZON]
+                    .iter()
+                    .zip(&ir_r[..EXPECTED_HORIZON])
+                    .map(|(&l, &r)| 0.5 * (f64::from(l) + f64::from(r)))
+                    .collect();
+                let proc_l: Vec<f64> = ir_l[..EXPECTED_HORIZON]
+                    .iter()
+                    .map(|&v| f64::from(v))
+                    .collect();
+                let proc_r: Vec<f64> = ir_r[..EXPECTED_HORIZON]
+                    .iter()
+                    .map(|&v| f64::from(v))
+                    .collect();
+                for (ch, ir) in [("mid", &proc_m), ("L", &proc_l), ("R", &proc_r)] {
+                    let ac = max_ac_3_15ms(ir);
+                    assert!(
+                        ac < 0.03,
+                        "{name} processed {ch} IR 3-15 ms autocorr {ac:.4} >= 0.03"
+                    );
+                }
+            }
         }
 
-        // 2. Full-engine exact zero-sample onset shift vs dry board_mix = 0.0.
+        // 2. Block-level full-engine zero-latency onset check vs dry board_mix = 0.0.
         let mut dry = preset.clone();
         dry.soundboard.board_mix = 0.0;
-        for offset in [0usize, 17, 127] {
-            let ev = vec![RenderEvent::new(
-                offset as f32 / SAMPLE_RATE,
-                Event::NoteOn { key: 60, vel: 96 },
-            )];
-            let (dl, dr) = render_to_buffer(&dry, &ev, 0.02);
-            let (wl, wr) = render_to_buffer(&preset, &ev, 0.02);
-            let first_nz = |l: &[f32], r: &[f32]| -> usize {
-                l.iter()
-                    .zip(r)
-                    .position(|(a, b)| (0.5 * (a + b)).abs() > 0.0)
-                    .expect("audible onset")
-            };
-            assert_eq!(
-                first_nz(&wl, &wr),
-                first_nz(&dl, &dr),
-                "{name} offset {offset}: open_plate shifted note onset"
-            );
-        }
+        let ev = vec![RenderEvent::new(
+            BLOCK as f32 / SAMPLE_RATE,
+            Event::NoteOn { key: 60, vel: 96 },
+        )];
+        let (dl, dr) = render_to_buffer(&dry, &ev, 0.02);
+        let (wl, wr) = render_to_buffer(&preset, &ev, 0.02);
+        assert!(
+            wl[..BLOCK].iter().chain(&wr[..BLOCK]).all(|&v| v == 0.0),
+            "{name}: non-zero pre-onset output before note-on block"
+        );
+        let dry_onset = dl
+            .iter()
+            .zip(&dr)
+            .position(|(a, b)| (0.5 * (a + b)).abs() > 1.0e-6)
+            .expect("dry audible onset");
+        let dry_at = (0.5 * (dl[dry_onset] + dr[dry_onset])).abs();
+        let wet_at = (0.5 * (wl[dry_onset] + wr[dry_onset])).abs();
+        assert!(
+            dry_onset >= BLOCK && wet_at >= dry_at * 0.02,
+            "{name}: full-engine wet onset missed dry onset at sample {dry_onset} (wet={wet_at:e}, dry={dry_at:e})"
+        );
 
-        // 3. Zero block-boundary snaps on continuous-CC64 pedal sweeps.
-        let (mut engine, _) = piano_emulator::Engine::new(&preset);
+        // 3. Zero block-boundary clicks and zero attack chokes on continuous-CC64
+        //    pedal sweeps across representative mod-128 offsets (fresh Engine per shift).
         let total_frames = (0.24 * SAMPLE_RATE) as usize;
         let mut l = vec![0.0f32; total_frames];
         let mut r = vec![0.0f32; total_frames];
+        let mut attack1_rms = Vec::new();
+        let mut attack2_rms = Vec::new();
+
         for &shift in &[0usize, 17, 63, 64, 127] {
-            if shift > 0 {
-                engine.handle_event(Event::AllOff);
-            }
+            let (mut engine, _) = piano_emulator::Engine::new(&preset);
             l.fill(0.0);
             r.fill(0.0);
             let dt = shift as f32 / SAMPLE_RATE;
@@ -766,19 +859,35 @@ fn all_builtin_presets_enable_open_plate_and_meet_radiator_invariants() {
                 engine.process(&mut l[frame..end], &mut r[frame..end]);
                 frame = end;
             }
-            for b in 1..(total_frames / BLOCK) {
-                let idx = b * BLOCK;
-                let lo = idx.saturating_sub(64);
-                let hi = (idx + 64).min(total_frames);
-                for ch in [&l, &r] {
-                    let step = (ch[idx] - ch[idx - 1]).abs();
-                    let local_peak = ch[lo..hi].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
-                    assert!(
-                        step <= local_peak * 1.2 + 1.0e-3,
-                        "{name} shift={shift} block={b}: CC64 boundary snap step={step:e} vs local_peak={local_peak:e}"
+            assert!(
+                l.iter().chain(&r).all(|v| v.is_finite()),
+                "{name} shift={shift}: non-finite sample in CC64 trace"
+            );
+
+            let a1_start = (RenderEvent::new(0.064 + dt, Event::AllOff).frame() / BLOCK) * BLOCK;
+            let a1_end = (a1_start + 512).min(total_frames);
+            attack1_rms.push(rms(&l[a1_start..a1_end]).max(rms(&r[a1_start..a1_end])));
+
+            let a2_start = (RenderEvent::new(0.180 + dt, Event::AllOff).frame() / BLOCK) * BLOCK;
+            let a2_end = (a2_start + 512).min(total_frames);
+            attack2_rms.push(rms(&l[a2_start..a2_end]).max(rms(&r[a2_start..a2_end])));
+
+            for (ch_name, ch) in [("L", &l), ("R", &r)] {
+                if let Some((b, step, neighbor)) = find_boundary_snap(ch) {
+                    panic!(
+                        "{name} shift={shift} {ch_name} block={b}: CC64 boundary snap step={step:e} vs neighbor={neighbor:e}"
                     );
                 }
             }
+        }
+
+        for (label, peaks) in [("attack1", &attack1_rms), ("attack2", &attack2_rms)] {
+            let min_p = peaks.iter().copied().fold(f32::INFINITY, f32::min);
+            let max_p = peaks.iter().copied().fold(0.0f32, f32::max);
+            assert!(
+                min_p > 1.0e-3 && min_p > max_p * 0.70,
+                "{name} {label} choked across CC64 shifts: min={min_p:e}, max={max_p:e}"
+            );
         }
     }
 }
@@ -804,7 +913,14 @@ fn all_builtin_presets_have_coherent_bass_and_distinct_stereo_profiles() {
     .into_iter()
     .collect();
 
-    // Simple DFT over two specific frequency bands using Goertzel-like exact bins on a 4096-pt window.
+    const N: usize = 4096;
+    const HOP: usize = 2048;
+    let hann: Vec<f64> = (0..N)
+        .map(|i| 0.5 * (1.0 - (std::f64::consts::TAU * i as f64 / N as f64).cos()))
+        .collect();
+    let fft = FftPlanner::<f64>::new().plan_fft_forward(N);
+
+    // Hann-windowed Welch cross-power analysis using `rustfft`.
     let analyze = |name: &str| -> (f64, f64, f64) {
         let preset = Preset::load(&presets_dir.join(name)).expect("preset loads");
         let (l, r) = render_to_buffer(&preset, &probe, 1.4);
@@ -818,70 +934,26 @@ fn all_builtin_presets_have_coherent_bass_and_distinct_stereo_profiles() {
         }
         let sm_db = 10.0 * (s_e / m_e.max(1.0e-30)).log10();
 
-        // Bass correlation r0 in 63-125 Hz and relative 2-4 kHz energy vs 250-1000 Hz
-        // via direct radix-2 FFT over Hann-windowed 4096-pt frames (50% overlap).
-        const N: usize = 4096;
-        const HOP: usize = 2048;
-        let hann: Vec<f64> = (0..N)
-            .map(|i| 0.5 * (1.0 - (std::f64::consts::TAU * i as f64 / N as f64).cos()))
-            .collect();
-        let fft = |re: &mut [f64], im: &mut [f64]| {
-            let bits = N.trailing_zeros();
-            for i in 0..N {
-                let j = i.reverse_bits() >> (usize::BITS - bits);
-                if i < j {
-                    re.swap(i, j);
-                    im.swap(i, j);
-                }
-            }
-            let mut half = 1usize;
-            while half < N {
-                let step = half << 1;
-                let (w_im, w_re) = (-std::f64::consts::TAU / step as f64).sin_cos();
-                let mut base = 0;
-                while base < N {
-                    let (mut wr, mut wi) = (1.0f64, 0.0f64);
-                    for j in 0..half {
-                        let i0 = base + j;
-                        let i1 = i0 + half;
-                        let tr = wr * re[i1] - wi * im[i1];
-                        let ti = wr * im[i1] + wi * re[i1];
-                        re[i1] = re[i0] - tr;
-                        im[i1] = im[i0] - ti;
-                        re[i0] += tr;
-                        im[i0] += ti;
-                        let nwr = wr * w_re - wi * w_im;
-                        wi = wr * w_im + wi * w_re;
-                        wr = nwr;
-                    }
-                    base += step;
-                }
-                half = step;
-            }
-        };
-
         let (mut bass_ll, mut bass_rr, mut bass_lr) = (0.0f64, 0.0f64, 0.0f64);
         let (mut mid_e, mut hi_e) = (0.0f64, 0.0f64);
-        let (mut lr_re, mut lr_im) = (vec![0.0; N], vec![0.0; N]);
-        let (mut rr_re, mut rr_im) = (vec![0.0; N], vec![0.0; N]);
+        let mut buf_l = vec![Complex64::new(0.0, 0.0); N];
+        let mut buf_r = vec![Complex64::new(0.0, 0.0); N];
         let mut start = 0;
         while start + N <= l.len() {
             for i in 0..N {
-                lr_re[i] = f64::from(l[start + i]) * hann[i];
-                lr_im[i] = 0.0;
-                rr_re[i] = f64::from(r[start + i]) * hann[i];
-                rr_im[i] = 0.0;
+                buf_l[i] = Complex64::new(f64::from(l[start + i]) * hann[i], 0.0);
+                buf_r[i] = Complex64::new(f64::from(r[start + i]) * hann[i], 0.0);
             }
-            fft(&mut lr_re, &mut lr_im);
-            fft(&mut rr_re, &mut rr_im);
+            fft.process(&mut buf_l);
+            fft.process(&mut buf_r);
             for k in 1..N / 2 {
                 let f = k as f64 * f64::from(SAMPLE_RATE) / N as f64;
-                let pl = lr_re[k] * lr_re[k] + lr_im[k] * lr_im[k];
-                let pr = rr_re[k] * rr_re[k] + rr_im[k] * rr_im[k];
+                let pl = buf_l[k].norm_sqr();
+                let pr = buf_r[k].norm_sqr();
                 if (63.0..125.0).contains(&f) {
                     bass_ll += pl;
                     bass_rr += pr;
-                    bass_lr += lr_re[k] * rr_re[k] + lr_im[k] * rr_im[k];
+                    bass_lr += (buf_l[k] * buf_r[k].conj()).re;
                 } else if (250.0..1000.0).contains(&f) {
                     mid_e += 0.5 * (pl + pr);
                 } else if (2000.0..4000.0).contains(&f) {

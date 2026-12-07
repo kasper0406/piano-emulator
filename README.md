@@ -607,10 +607,10 @@ preset's own `description` field.
 | `presets/default.toml` | — | — | — | the hand-tuned v1 instrument, written out in full |
 | `presets/salamander-c5.toml` | Yamaha C5 grand | Salamander Grand Piano V3 (Alexander Holm) | CC BY 3.0 | 30 keys at minor thirds, 16 layers, 48 kHz native |
 | `presets/concert-grand-d.toml` | Steinway D concert grand, Taplin Auditorium, Princeton | bitKlavier Grand Sample Library, Piano Bar image (Daniel Trueman) | CC BY 4.0 | 30 keys at minor thirds, 16 layers, 48 kHz native |
-| `presets/upright-parlour.toml` | Knight upright | VCSL "Upright Piano, Knight" (Versilian Studios / Simon Dalzell) | CC0 1.0 | 45 keys at whole tones + C8, 2 layers, resampled 44.1 → 48 kHz at fetch |
-| `presets/felt-intimate.toml` | — | — | MIT | physically voiced soft-felt chamber piano: elevated felt hysteresis, cushioned contact width, warm soundboard roll-off with audible felt overtone detail, natural close-miked room mic pair |
-| `presets/vintage-honkytonk.toml` | — | — | MIT | physically voiced aged parlour upright: charming vintage bar-piano unison spread (~8–10 c median, 0 c on single-string bass), bounded per-note tuning drift (±2–10 c), stiff short strings, warm vintage upright decay, room-miked stereo cabinet |
-| `presets/bright-stage.toml` | — | — | MIT | physically voiced bright pop/stage grand: compressed hammer velocity range, crisp voiced felt, balanced upper presence shelf & radiation, wide stereo stage mics, lush sustained FDN tail |
+| `presets/upright-parlour.toml` | Knight upright | VCSL "Upright Piano, Knight" (Versilian Studios / Simon Dalzell) | CC0 1.0 | 45 keys at whole tones + C8, 2 layers, resampled 44.1 → 48 kHz at fetch; compact open-plate spruce soundboard |
+| `presets/felt-intimate.toml` | — | — | MIT | physically voiced soft-felt chamber piano: elevated felt hysteresis, cushioned contact width, warm soundboard roll-off with audible felt overtone detail, close-miked intimate open-plate spruce soundboard |
+| `presets/vintage-honkytonk.toml` | — | — | MIT | physically voiced aged parlour upright: charming vintage bar-piano unison spread (~8–10 c median, 0 c on single-string bass), bounded per-note tuning drift (±2–10 c), stiff short strings, warm vintage upright decay, compact open-plate spruce board with woody upper-mid bite |
+| `presets/bright-stage.toml` | — | — | MIT | physically voiced bright pop/stage grand: compressed hammer velocity range, crisp voiced felt, balanced upper presence shelf & radiation, wide open-lid stereo stage open-plate spruce soundboard |
 
 The two new presets carry **five of the seven factory stages** — survey,
 sympathetic, fit, tail, level. `noise` refuses on both libraries (its inversion
