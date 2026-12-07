@@ -230,6 +230,11 @@ width = 0.3
 diffuse_coherence = 0.739
 source_extent_m = 0.161
 
+[voicing.mics.unison_field]
+depth = 0.53133214
+tilt = -0.2247051
+lo_hz = 141.59912
+
 [hammer]
 felt_hysteresis = 0.15
 una_corda_stiffness = 0.7

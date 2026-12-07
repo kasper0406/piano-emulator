@@ -209,6 +209,21 @@ pub fn engine_fingerprint() -> Fingerprint {
             let (left, right) = render_to_buffer(&preset, &events, duration_s);
             print.samples(&left).samples(&right);
         }
+        // The strings' side through the branches the held note above does not
+        // take (`DECISIONS.md` 548): a release, so the felt limiter's side
+        // scaling runs, with the polarizations together and spread apart (each
+        // plane with its own side), which are two different limiters.
+        for spread in [0.0, 0.3] {
+            let mut preset = Preset::default();
+            preset.voicing.mics = Some(probe_mics());
+            preset.voicing.polarization_pan_spread = spread;
+            let events = [
+                RenderEvent::new(0.0, Event::NoteOn { key, vel }),
+                RenderEvent::new(0.5 * duration_s, Event::NoteOff { key, vel: 64 }),
+            ];
+            let (left, right) = render_to_buffer(&preset, &events, duration_s);
+            print.samples(&left).samples(&right);
+        }
         print
     })
 }
@@ -244,6 +259,19 @@ fn probe_mics() -> MicVoicing {
             lo_hz: 220.0,
             hi_hz: 300.0,
             lift: 0.99,
+        }),
+        // **Carried, because a preset installs one** (`DECISIONS.md` 548). The
+        // strings' own side is the one stage of the pair whose sound is not in
+        // the preset's TOML alone — its per-string draws, their seed and their
+        // read-out are engine code — so a change to any of them under an
+        // unchanged `[voicing.mics.unison_field]` would otherwise read stale
+        // entries. C4 is three-strung, so the probe note takes the branch;
+        // the tilt is not zero, so the frequency law is inside the print too.
+        // Adding it misses every entry written before it, once.
+        unison_field: Some(piano_emulator::preset::UnisonField {
+            depth: 0.5,
+            tilt: -0.3,
+            lo_hz: 140.0,
         }),
     }
 }

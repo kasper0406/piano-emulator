@@ -75,7 +75,7 @@ use crate::resonance::{BridgeFilter, MAX_BRIDGE_LOOP_GAIN, MAX_COUPLING};
 use crate::soundboard::{
     EARLY_DISPERSION, EARLY_HF_HZ, EARLY_LID_SCALE, EARLY_MIX, LF_RADIATION_HZ, MAX_MIC_SPACING_M,
     MAX_PAN_SPREAD, MIC_DIFFUSE_COHERENCE, MIC_HEIGHT_M, MIC_MODAL_HZ, MIC_MODAL_LIFT,
-    MIC_SOURCE_EXTENT_M, MIC_SPAN_M, MIC_WIDTH,
+    MIC_SOURCE_EXTENT_M, MIC_SPAN_M, MIC_UNISON_FIELD_DEPTH, MIC_UNISON_FIELD_HZ, MIC_UNISON_FIELD_TILT, MIC_WIDTH,
 };
 use crate::string::{
     PartialShaping, StringParams, MAX_COMB_FLOOR, MAX_CONTACT_WIDTH, MAX_PARTIAL_GAIN,
@@ -355,6 +355,53 @@ pub struct MicVoicing {
     /// [`ModalBand`] and `soundboard::ModalLobe`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modal: Option<ModalBand>,
+    /// The unison's **per-string reading** at the pair (`DECISIONS.md` 548):
+    /// each string of a group meets the bridge at its own point, so the two
+    /// capsules weigh the strings of one unison slightly differently, and the
+    /// side carries the strings' *disagreement* — which beats with the
+    /// unison's own detuning — rather than a fixed share of their sum.
+    ///
+    /// Absent — the default, and every preset before item 548 — is no such
+    /// reading: the strings are summed before the pair as they always were,
+    /// and the render is bit for bit what it was. See [`UnisonField`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unison_field: Option<UnisonField>,
+}
+
+/// How differently the two capsules weigh the strings of one unison.
+///
+/// Per string `j` of a group and per partial, the pair reads the string's
+/// bridge force through `H_M (1 + T_key + delta_j)`: `T_key` is the side every
+/// string of the key shares (the geometry, the rest of `[voicing.mics]`), and
+/// `delta_j` is that string's own departure from it, drawn once per key,
+/// partial and polarization with **zero sum over the group**. A zero sum is
+/// what makes it a decorrelation and not an image: the in-phase motion of the
+/// group — the prompt sound, which carries the note — reads almost no
+/// `delta`, and what does is the strings' disagreement, which grows and
+/// shrinks as the unison beats. So the side drifts **within** a partial at the
+/// note's own beat rate, peaks where the sum dips, and leaves no fixed
+/// per-partial image behind (`DECISIONS.md` 548).
+///
+/// `|delta_j|` has an RMS of `depth (f / 1 kHz)^tilt` over the group, held at
+/// or under one, and rolled off under `lo_hz` as a fourth-order Butterworth
+/// edge: below the board's first modes with a nodal line between the
+/// capsules the plate moves as one radiator and the strings' few millimetres
+/// of separation along the bridge are no difference at all to it (the
+/// recording's own pair stops seeing one radiator at 127-143 Hz, `DECISIONS.md`
+/// 369). A key of one string has no group to disagree with and reads nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnisonField {
+    /// RMS of `|delta_j|` at 1 kHz, `soundboard::MIC_UNISON_FIELD_DEPTH`.
+    #[serde(serialize_with = "short::scalar")]
+    pub depth: f32,
+    /// Exponent of the frequency law, `soundboard::MIC_UNISON_FIELD_TILT`:
+    /// `0` is flat, `-0.5` is −3 dB per octave.
+    #[serde(serialize_with = "short::scalar")]
+    pub tilt: f32,
+    /// Bottom edge, Hz, `soundboard::MIC_UNISON_FIELD_HZ`.
+    #[serde(serialize_with = "short::scalar")]
+    pub lo_hz: f32,
 }
 
 /// The board's mode-controlled band: two edges and a lift.
@@ -1875,6 +1922,26 @@ impl Preset {
                     )));
                 }
             }
+            if let Some(u) = &m.unison_field {
+                within(
+                    "voicing.mics.unison_field.depth",
+                    u.depth,
+                    MIC_UNISON_FIELD_DEPTH.0,
+                    MIC_UNISON_FIELD_DEPTH.1,
+                )?;
+                within(
+                    "voicing.mics.unison_field.tilt",
+                    u.tilt,
+                    MIC_UNISON_FIELD_TILT.0,
+                    MIC_UNISON_FIELD_TILT.1,
+                )?;
+                within(
+                    "voicing.mics.unison_field.lo_hz",
+                    u.lo_hz,
+                    MIC_UNISON_FIELD_HZ.0,
+                    MIC_UNISON_FIELD_HZ.1,
+                )?;
+            }
         }
         if v.horizontal_offset_hz.len() != MAX_UNISON {
             return Err(PresetError::invalid(format!(
@@ -3240,6 +3307,7 @@ impl Default for Preset {
                     diffuse_coherence: 2.0,
                     source_extent_m: 0.20,
                     modal: None,
+                    unison_field: None,
                 }),
                 longitudinal_gain: 0.15,
                 // ... and the bus it couples through is still the flat one.
@@ -3767,6 +3835,7 @@ mod tests {
                 hi_hz: 330.0,
                 lift: 0.95,
             }),
+            unison_field: None,
         };
         break_it(&mut mics);
         mics
@@ -3776,6 +3845,24 @@ mod tests {
         let mut bridge = flat_bridge(Vec::new());
         bridge.backbone.truncate(1);
         bridge
+    }
+
+    /// `[voicing.mics.unison_field]` is optional and round-trips: absent stays
+    /// absent (every preset before `DECISIONS.md` 548 reads and writes the same
+    /// bytes), and present reads back what was written.
+    #[test]
+    fn the_unison_field_is_optional_and_round_trips() {
+        let mut p = Preset::default();
+        p.voicing.mics = Some(mics_with(|_| {}));
+        let text = p.to_toml();
+        assert!(!text.contains("unison_field"), "an absent section was written");
+        assert_eq!(Preset::from_toml(&text).expect("reads").voicing.mics.unwrap().unison_field, None);
+        p.voicing.mics = Some(mics_with(|m| {
+            m.unison_field = Some(UnisonField { depth: 0.47, tilt: -0.25, lo_hz: 140.0 })
+        }));
+        p.validate().expect("a legal section");
+        let back = Preset::from_toml(&p.to_toml()).expect("reads");
+        assert_eq!(back.voicing.mics.unwrap().unison_field, Some(UnisonField { depth: 0.47, tilt: -0.25, lo_hz: 140.0 }));
     }
 
     #[test]
@@ -3796,7 +3883,7 @@ mod tests {
 
         // Every one of these would reach the DSP as a divide by zero, a NaN,
         // or a resonator pole outside the unit circle.
-        let breakages: [fn(&mut Preset); 176] = [
+        let breakages: [fn(&mut Preset); 184] = [
             |p: &mut Preset| p.notes.f0_hz[3] = 0.0,
             |p: &mut Preset| p.notes.sigma0[3] = -1.0,
             |p: &mut Preset| p.notes.inharmonicity_b[3] = -1e-4,
@@ -4304,6 +4391,47 @@ mod tests {
                     })
                 }))
             },
+            // The strings' own side (`DECISIONS.md` 548): each bound, and NaN.
+            |p: &mut Preset| {
+                p.voicing.mics = Some(mics_with(|m| {
+                    m.unison_field = Some(UnisonField { depth: MIC_UNISON_FIELD_DEPTH.1 + 0.01, tilt: 0.0, lo_hz: 140.0 })
+                }))
+            },
+            |p: &mut Preset| {
+                p.voicing.mics = Some(mics_with(|m| {
+                    m.unison_field = Some(UnisonField { depth: -0.01, tilt: 0.0, lo_hz: 140.0 })
+                }))
+            },
+            |p: &mut Preset| {
+                p.voicing.mics = Some(mics_with(|m| {
+                    m.unison_field = Some(UnisonField { depth: 0.5, tilt: MIC_UNISON_FIELD_TILT.1 + 0.01, lo_hz: 140.0 })
+                }))
+            },
+            |p: &mut Preset| {
+                p.voicing.mics = Some(mics_with(|m| {
+                    m.unison_field = Some(UnisonField { depth: 0.5, tilt: MIC_UNISON_FIELD_TILT.0 - 0.01, lo_hz: 140.0 })
+                }))
+            },
+            |p: &mut Preset| {
+                p.voicing.mics = Some(mics_with(|m| {
+                    m.unison_field = Some(UnisonField { depth: f32::NAN, tilt: 0.0, lo_hz: 140.0 })
+                }))
+            },
+            |p: &mut Preset| {
+                p.voicing.mics = Some(mics_with(|m| {
+                    m.unison_field = Some(UnisonField { depth: 0.5, tilt: f32::NAN, lo_hz: 140.0 })
+                }))
+            },
+            |p: &mut Preset| {
+                p.voicing.mics = Some(mics_with(|m| {
+                    m.unison_field = Some(UnisonField { depth: 0.5, tilt: 0.0, lo_hz: MIC_UNISON_FIELD_HZ.0 - 1.0 })
+                }))
+            },
+            |p: &mut Preset| {
+                p.voicing.mics = Some(mics_with(|m| {
+                    m.unison_field = Some(UnisonField { depth: 0.5, tilt: 0.0, lo_hz: f32::NAN })
+                }))
+            },
         ];
         for break_it in breakages {
             let mut p = Preset::default();
@@ -4554,6 +4682,7 @@ mod tests {
                 hi_hz: 330.0,
                 lift: 0.95,
             }),
+            unison_field: None,
         };
         preset.voicing.mics = Some(mics);
         preset.validate().expect("the shipped geometry validates");
@@ -4580,6 +4709,7 @@ mod tests {
                     hi_hz: MIC_MODAL_HZ.1,
                     lift: MIC_MODAL_LIFT.1,
                 }),
+                unison_field: None,
             },
             MicVoicing {
                 spacing_m: 1.0e-4,
@@ -4589,6 +4719,7 @@ mod tests {
                 diffuse_coherence: MIC_DIFFUSE_COHERENCE.0,
                 source_extent_m: MIC_SOURCE_EXTENT_M.0,
                 modal: None,
+                unison_field: None,
             },
         ] {
             let mut p = Preset::default();

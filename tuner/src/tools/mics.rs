@@ -24,6 +24,7 @@
 //! | `modal` | `[voicing.mics.modal]`'s two edges and its lift | the same | a coarse grid then the same search |
 //! | `band` | the two edges, the lift, `width` and `diffuse_coherence` | the same | `modal`'s grid and search over all five at once |
 //! | `place` | `spacing_m`, `span_m`, `width`, `diffuse_coherence` | the same | the geometry again, after the band is settled, under the constrained objective (`DECISIONS.md` 459) |
+//! | `unison` | `[voicing.mics.unison_field]`'s `depth`, `tilt` and `lo_hz` | the recorded keys' **drifting** per-partial side (`realism::partial_drift`) | a coarse grid then Nelder-Mead, with the melody board's image columns and the recording's per-partial level-difference spread as hard constraints; **only run when named** (`DECISIONS.md` 548) |
 //!
 //! `band` is what to run: since `DECISIONS.md` 379 the mode-controlled term is
 //! an anti-phase copy of the pair's own sum rather than a gain on a signal
@@ -92,7 +93,7 @@ use std::path::PathBuf;
 
 use rayon::prelude::*;
 
-use piano_emulator::preset::{MicVoicing, ModalBand, Preset};
+use piano_emulator::preset::{MicVoicing, ModalBand, Preset, UnisonField};
 use piano_emulator::render::{render_to_buffer, RenderEvent};
 use piano_emulator::types::Event;
 use piano_tuner::cache;
@@ -433,6 +434,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                         hi_hz: n[head + 1],
                         lift: n[head + 2],
                     }),
+                    unison_field: None,
                 });
             }
             _ => positional.push(arg),
@@ -450,8 +452,9 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             .cloned()
             .unwrap_or_else(|| "presets/salamander-c5.toml".into()),
     );
-    const STAGES: [&str; 9] = [
+    const STAGES: [&str; 10] = [
         "geometry", "profile", "coherence", "image", "modal", "band", "place", "extent", "grid",
+        "unison",
     ];
     if let Some(unknown) = stages.iter().find(|s| !STAGES.contains(&s.as_str())) {
         return Err(format!(
@@ -461,6 +464,8 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
     let wants = |name: &str| set.is_none() && (stages.is_empty() || stages.iter().any(|s| s == name));
+    // `unison` is never part of the default run: it is a stage somebody asks for.
+    let wants_unison = set.is_none() && stages.iter().any(|s| s == "unison");
 
     let sfz = data.join("SalamanderGrandPiano-V3+20200602.sfz");
     if !sfz.exists() {
@@ -736,6 +741,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         diffuse_coherence: base.voicing.mics.map_or(1.0, |m| m.diffuse_coherence),
         source_extent_m: base.voicing.mics.map_or(0.0, |m| m.source_extent_m),
         modal: base.voicing.mics.and_then(|m| m.modal),
+        unison_field: base.voicing.mics.and_then(|m| m.unison_field),
     };
     let mut voicing = set.unwrap_or(measured);
     let mut trimmed = None;
@@ -1030,6 +1036,36 @@ coherence {:.4} -> {:.3} bars out",
         }
     }
 
+    // ---- the strings' own side (`DECISIONS.md` 548) -------------------------
+    //
+    // `unison_field.depth` and `.tilt`: how differently the pair reads the
+    // strings of one unison. Read off the part of the recording's per-partial
+    // side that **drifts** over the note (`realism::partial_drift`), because a
+    // per-string reading puts its side there and nowhere else; the fixed part
+    // is an image, which the neutral policy keeps (`DECISIONS.md` 466, 486).
+    let mut unison_tables: Option<UnisonRead> = None;
+    if wants_unison {
+        println!(
+            "\nunison: [voicing.mics.unison_field] depth, tilt and lo_hz, on the recorded keys' drifting \
+per-partial side, with the melody board's image columns and the recording's per-partial |ILD| p90 as hard constraints"
+        );
+        let reference = unison_read_reference(&data, &sfz, &rows, FIT_VELOCITY)?;
+        let (best, evaluated) =
+            unison_search(&base, voicing, &rows, &melody_board, &reference, voicing.unison_field);
+        match best {
+            Some(b) => println!(
+                "  unison: depth {:.4} tilt {:+.4} lo_hz {:.2} ({evaluated} evaluations)",
+                b.depth, b.tilt, b.lo_hz
+            ),
+            None => println!(
+                "  unison: no feasible field beats none ({evaluated} evaluations); the section is \
+left out"
+            ),
+        }
+        voicing.unison_field = best;
+        unison_tables = Some(reference);
+    }
+
     if let (Some(trim), true) = (trimmed, wants("image")) {
         let held = gate_excess(&columns_for_voicing(&base, &rows, trim, FIT_VELOCITY));
         let free = gate_excess(&columns_for_voicing(&base, &rows, voicing, FIT_VELOCITY));
@@ -1064,6 +1100,13 @@ geometry held, {free:.3} with it free"
         Some(b) => println!(
             "  [modal] lo_hz {:.1}  hi_hz {:.1}  lift {:.4}",
             b.lo_hz, b.hi_hz, b.lift
+        ),
+    }
+    match voicing.unison_field {
+        None => println!("  [unison_field]    absent — the strings summed before the pair"),
+        Some(u) => println!(
+            "  [unison_field] depth {:.4}  tilt {:+.4}  lo_hz {:.2}",
+            u.depth, u.tilt, u.lo_hz
         ),
     }
     let floor_ms = delay_floor_ms(&rows);
@@ -1161,11 +1204,437 @@ and after ({} red, {:.2} bars out):\n{}\n{}",
         }
     }
 
+    if let Some(reference) = &unison_tables {
+        unison_report(&data, &sfz, &layers, &rows, &base, &fitted, reference, holdout)?;
+    }
+
     if let Some(path) = out {
         fitted.save(&path)?;
         println!("wrote {}", path.display());
     } else {
         println!("(no --out: nothing written)");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The strings' own side (`[voicing.mics.unison_field]`, `DECISIONS.md` 548)
+// ---------------------------------------------------------------------------
+
+/// Wall time the unison search is allowed, seconds. Report-and-stop: when it
+/// is spent every further candidate scores as infinitely bad and the best
+/// point seen so far is what is reported.
+const UNISON_TIME_BOX_S: f64 = 25.0 * 60.0;
+
+/// Nelder-Mead evaluations after the grid.
+const UNISON_EVALUATIONS: usize = 60;
+
+const UNISON_GRID_DEPTH: [f32; 4] = [0.3, 0.5, 0.7, 0.9];
+const UNISON_GRID_TILT: [f32; 3] = [-0.6, -0.3, 0.0];
+/// Either side of the recording's own one-radiator edge, 127-143 Hz
+/// (`DECISIONS.md` 369).
+const UNISON_GRID_LO_HZ: [f32; 3] = [100.0, 140.0, 200.0];
+const UNISON_BOUNDS_DEPTH: (f32, f32) = (0.0, 1.0);
+const UNISON_BOUNDS_TILT: (f32, f32) = (-1.0, 1.0);
+const UNISON_BOUNDS_LO_HZ: (f32, f32) = (40.0, 400.0);
+
+/// The scoreboard bands the objective holds to the recording, two-sided:
+/// 125-250 to 2k-6k. 6-12 kHz is out because it holds a handful of partials
+/// either side.
+const UNISON_BANDS: std::ops::RangeInclusive<usize> = 1..=4;
+
+/// The band the objective holds one-sided, [`UNISON_FLOOR_BAND`] (63-125):
+/// where `lo_hz` is decided. The recording's bass partials carry almost no
+/// drifting side (−43.5 dB at v90), and the instrument without the field already
+/// carries more than that (−29 dB, from the stereo stage it is added to), which no
+/// value of this field can take away. So the field is charged only for what it
+/// *adds* there: the engine's drift above the higher of the recording's and
+/// the field-less engine's own.
+const UNISON_FLOOR_BAND: usize = 0;
+
+/// Fewest partials a band may hold, on either side, and still be scored.
+const UNISON_MIN_PARTIALS: usize = 20;
+
+/// The objective's unit, dB of drifting side over mid.
+const UNISON_SCALE_DB: f64 = 3.0;
+
+/// The melody board's image columns the neutral policy gates (`DECISIONS.md`
+/// 466, 485). The strings' side is built to leave no fixed per-partial image,
+/// and these are the columns that would say otherwise; all five are green on
+/// the parent.
+const UNISON_IMAGE_COLUMNS: [&str; 5] = ["gradient", "balance", "splitting", "comb", "cue"];
+
+/// Charged per red image column, and per band whose per-partial `|ILD|` p90
+/// exceeds the recording's own.
+const UNISON_PENALTY: f64 = 100.0;
+
+/// What one side of the comparison reads off one set of takes.
+struct UnisonRead {
+    drift: Vec<Vec<realism::PartialDrift>>,
+    sides: Vec<Vec<realism::PartialSide>>,
+}
+
+impl UnisonRead {
+    fn from_keys(per_key: Vec<(Vec<realism::PartialSide>, Vec<realism::PartialDrift>)>) -> Self {
+        let (sides, drift) = per_key.into_iter().unzip();
+        UnisonRead { drift, sides }
+    }
+
+    fn drift_summary(&self) -> Vec<realism::PartialDriftBand> {
+        realism::partial_drift_summary(&self.drift)
+    }
+
+    fn side_summary(&self) -> Vec<realism::PartialSideBand> {
+        realism::partial_side_summary(&self.sides)
+    }
+}
+
+fn unison_read(audio: &Audio) -> (Vec<realism::PartialSide>, Vec<realism::PartialDrift>) {
+    let (l, r) = (&audio.channels[0], &audio.channels[1]);
+    let sr = f64::from(audio.sample_rate);
+    let sides = realism::partial_side_ratios(l, r, sr);
+    let drift = realism::partial_drift_at(l, r, sr, &sides);
+    (sides, drift)
+}
+
+/// The recording's side at one velocity, off the disk-cached takes.
+fn unison_read_reference(
+    data: &std::path::Path,
+    sfz: &std::path::Path,
+    rows: &[Row],
+    velocity: u8,
+) -> Result<UnisonRead, piano_tuner::Error> {
+    let per_key = rows
+        .par_iter()
+        .map(|r| -> Result<_, piano_tuner::Error> {
+            let audio = render_reference(data, sfz, r.key, velocity)?;
+            Ok(unison_read(&audio))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(UnisonRead::from_keys(per_key))
+}
+
+/// The engine's side, through [`ENGINE_CACHE`].
+fn unison_read_engine(preset: &Preset, rows: &[Row], velocity: u8) -> UnisonRead {
+    UnisonRead::from_keys(
+        rows.par_iter()
+            .map(|r| unison_read(&render_engine(preset, r.key, velocity)))
+            .collect(),
+    )
+}
+
+/// The objective's distance: over [`UNISON_BANDS`] (a band with fewer than
+/// [`UNISON_MIN_PARTIALS`] on either side skipped), the squared difference of
+/// the drifting side over mid, in units of [`UNISON_SCALE_DB`].
+fn unison_distance(reference: &UnisonRead, floor: &UnisonRead, engine: &UnisonRead) -> f64 {
+    let (rd, ed) = (reference.drift_summary(), engine.drift_summary());
+    let fd = floor.drift_summary();
+    // Silence in a band reads −∞; every side is floored at −60 dB so that a
+    // recording with no drift still charges an engine with some.
+    let db = |b: &realism::PartialDriftBand| b.drift_db.max(-60.0);
+    // Which bands are scored is fixed by the recording and the field-less
+    // instrument, never by the candidate: a candidate that loses a band's
+    // partials pays the penalty rather than escaping the band's error.
+    let required = |i: usize| {
+        rd[i].count >= UNISON_MIN_PARTIALS && fd[i].count >= UNISON_MIN_PARTIALS
+    };
+    let mut sum = 0.0;
+    let i = UNISON_FLOOR_BAND;
+    if required(i) {
+        if ed[i].count < UNISON_MIN_PARTIALS {
+            sum += UNISON_PENALTY;
+        } else {
+            let over = db(&ed[i]) - db(&rd[i]).max(db(&fd[i]));
+            if over > 0.0 {
+                sum += (over / UNISON_SCALE_DB).powi(2);
+            }
+        }
+    }
+    for i in UNISON_BANDS {
+        if !required(i) {
+            continue;
+        }
+        if ed[i].count < UNISON_MIN_PARTIALS {
+            sum += UNISON_PENALTY;
+            continue;
+        }
+        sum += ((db(&ed[i]) - db(&rd[i])) / UNISON_SCALE_DB).powi(2);
+    }
+    sum
+}
+
+/// The bands whose per-partial `|ILD|` p90 is above the recording's own: a
+/// side may disagree as much as the piano's does and no more.
+fn unison_ild_excess(reference: &UnisonRead, engine: &UnisonRead) -> Vec<&'static str> {
+    let (rs, es) = (reference.side_summary(), engine.side_summary());
+    rs.iter()
+        .zip(&es)
+        // A band the recording reads is held whether or not the candidate
+        // still reads it: losing its partials is no way out of the ceiling.
+        .filter(|(r, e)| {
+            r.count >= UNISON_MIN_PARTIALS
+                && (e.count < UNISON_MIN_PARTIALS || e.p90_abs_ild_db > r.p90_abs_ild_db)
+        })
+        .map(|(r, _)| r.name)
+        .collect()
+}
+
+/// The [`UNISON_IMAGE_COLUMNS`] that are red, by name.
+fn unison_image_reds(columns: &[melody::Column]) -> Vec<&'static str> {
+    columns
+        .iter()
+        .filter(|c| UNISON_IMAGE_COLUMNS.contains(&c.metric) && !c.pass)
+        .map(|c| c.metric)
+        .collect()
+}
+
+/// One candidate's objective, and what was charged.
+fn unison_score(
+    base: &Preset,
+    voicing: MicVoicing,
+    field: Option<UnisonField>,
+    rows: &[Row],
+    melody_board: &MelodyBoard,
+    reference: &UnisonRead,
+    floor: &UnisonRead,
+) -> (f64, f64, Vec<&'static str>) {
+    let mut candidate = base.clone();
+    candidate.voicing.mics = Some(MicVoicing {
+        unison_field: field,
+        ..voicing
+    });
+    let engine = unison_read_engine(&candidate, rows, FIT_VELOCITY);
+    let distance = unison_distance(reference, floor, &engine);
+    let mut reds = unison_image_reds(&melody_board.columns(&candidate));
+    reds.extend(unison_ild_excess(reference, &engine));
+    let total = distance + UNISON_PENALTY * reds.len() as f64;
+    (total, distance, reds)
+}
+
+/// The unison stage's search: a coarse grid, then Nelder-Mead from its best
+/// point, inside [`UNISON_TIME_BOX_S`]. Returns the best feasible point any
+/// evaluation saw — `None` when none was feasible or none beat leaving the
+/// field out — and how many evaluations there were.
+fn unison_search(
+    base: &Preset,
+    voicing: MicVoicing,
+    rows: &[Row],
+    melody_board: &MelodyBoard,
+    reference: &UnisonRead,
+    seed: Option<UnisonField>,
+) -> (Option<UnisonField>, usize) {
+    let clock = std::time::Instant::now();
+    let floor = {
+        let mut bare = base.clone();
+        bare.voicing.mics = Some(MicVoicing {
+            unison_field: None,
+            ..voicing
+        });
+        unison_read_engine(&bare, rows, FIT_VELOCITY)
+    };
+    let floor = &floor;
+    // Every evaluation, with whether it was feasible (no hard constraint red).
+    let seen: std::sync::Mutex<Vec<(UnisonField, f64, bool)>> = std::sync::Mutex::new(Vec::new());
+    let evaluate = |field: UnisonField| -> f64 {
+        if clock.elapsed().as_secs_f64() > UNISON_TIME_BOX_S {
+            return f64::MAX;
+        }
+        let (total, distance, reds) =
+            unison_score(base, voicing, Some(field), rows, melody_board, reference, floor);
+        println!(
+            "  depth {:.4} tilt {:+.4} lo_hz {:7.2}: distance {distance:.4}{} = {total:.4}  [{:.0} s]",
+            field.depth,
+            field.tilt,
+            field.lo_hz,
+            if reds.is_empty() {
+                String::new()
+            } else {
+                format!(" + RED {}", reds.join(","))
+            },
+            clock.elapsed().as_secs_f64()
+        );
+        seen.lock()
+            .expect("never poisoned")
+            .push((field, total, reds.is_empty()));
+        total
+    };
+    let clamp = |f: UnisonField| UnisonField {
+        depth: f.depth.clamp(UNISON_BOUNDS_DEPTH.0, UNISON_BOUNDS_DEPTH.1),
+        tilt: f.tilt.clamp(UNISON_BOUNDS_TILT.0, UNISON_BOUNDS_TILT.1),
+        lo_hz: f.lo_hz.clamp(UNISON_BOUNDS_LO_HZ.0, UNISON_BOUNDS_LO_HZ.1),
+    };
+    let (none_total, none_distance, none_reds) =
+        unison_score(base, voicing, None, rows, melody_board, reference, floor);
+    println!(
+        "  no unison_field: distance {none_distance:.4}{} = {none_total:.4}",
+        if none_reds.is_empty() {
+            String::new()
+        } else {
+            format!(" + RED {}", none_reds.join(","))
+        }
+    );
+    let mut grid: Vec<UnisonField> = UNISON_GRID_DEPTH
+        .iter()
+        .flat_map(|&depth| {
+            UNISON_GRID_TILT.iter().flat_map(move |&tilt| {
+                UNISON_GRID_LO_HZ
+                    .iter()
+                    .map(move |&lo_hz| UnisonField { depth, tilt, lo_hz })
+            })
+        })
+        .collect();
+    // The incumbent, exactly as the preset carries it and before anything the
+    // time box can cut short: a refit may keep it, but never loses it.
+    // Scored outside the time box (`evaluate` returns early once it has run
+    // out), so a slow baseline cannot cost the preset the field it carries.
+    let incumbent = seed.map(|s| {
+        let (total, distance, reds) =
+            unison_score(base, voicing, Some(s), rows, melody_board, reference, floor);
+        println!(
+            "  incumbent depth {:.4} tilt {:+.4} lo_hz {:.2}: distance {distance:.4}{} = {total:.4}",
+            s.depth,
+            s.tilt,
+            s.lo_hz,
+            if reds.is_empty() { String::new() } else { format!(" + RED {}", reds.join(",")) }
+        );
+        seen.lock().expect("never poisoned").push((s, total, reds.is_empty()));
+        (s, total)
+    });
+    if let Some(s) = seed {
+        grid.push(clamp(s));
+    }
+    println!("  grid: {} candidates", grid.len());
+    let values: Vec<f64> = grid.par_iter().map(|&f| evaluate(f)).collect();
+    let (mut start, mut start_value) = (grid[0], f64::MAX);
+    for (&f, &v) in grid.iter().zip(&values).chain(incumbent.iter().map(|(f, v)| (f, v))) {
+        if v < start_value {
+            (start, start_value) = (f, v);
+        }
+    }
+    println!(
+        "  grid best: depth {:.3} tilt {:+.3} lo_hz {:.1} -> {start_value:.4}",
+        start.depth, start.tilt, start.lo_hz
+    );
+    let simplex = NelderMead {
+        max_evaluations: UNISON_EVALUATIONS,
+        tolerance: 1e-3,
+        initial_step: 0.1,
+    };
+    let at = |p: &[f64]| {
+        clamp(UnisonField {
+            depth: p[0] as f32,
+            tilt: p[1] as f32,
+            lo_hz: p[2].exp() as f32,
+        })
+    };
+    let minimum = simplex.minimize_batched(
+        &[
+            f64::from(start.depth),
+            f64::from(start.tilt),
+            f64::from(start.lo_hz).ln(),
+        ],
+        |points| {
+            let fields: Vec<UnisonField> = points.iter().map(|p| at(p)).collect();
+            fields.par_iter().map(|&f| evaluate(f)).collect()
+        },
+    );
+    println!(
+        "  simplex: {} evaluations, converged {}, wall {:.0} s of {:.0}",
+        minimum.evaluations,
+        minimum.converged,
+        clock.elapsed().as_secs_f64(),
+        UNISON_TIME_BOX_S
+    );
+    let seen = seen.into_inner().expect("never poisoned");
+    // The winner is the best *feasible* point — the incumbent among them —
+    // and only if it beats having no field at all: a hard constraint is hard,
+    // and a field that is not demonstrably closer to the recording than none
+    // is not installed. Feasibility comes first: if leaving the field out is
+    // itself infeasible, the best feasible field wins whatever its distance.
+    let best = seen
+        .iter()
+        .copied()
+        .filter(|x| x.2)
+        .min_by(|a, b| {
+            a.1.total_cmp(&b.1)
+                .then(a.0.depth.total_cmp(&b.0.depth))
+                .then(a.0.tilt.total_cmp(&b.0.tilt))
+                .then(a.0.lo_hz.total_cmp(&b.0.lo_hz))
+        });
+    println!(
+        "  objective: {none_total:.4} with no unison_field{}, {} at the best feasible point",
+        if none_reds.is_empty() { "" } else { " (infeasible)" },
+        best.map_or("none".to_string(), |b| format!("{:.4}", b.1))
+    );
+    let chosen = match best {
+        Some((f, total, _)) if !none_reds.is_empty() || total < none_total => Some(f),
+        _ => None,
+    };
+    (chosen, seen.len())
+}
+
+/// The drift and per-partial tables, recording beside engine before and
+/// after at the fit velocity, then the held-out layers (never fitted).
+#[allow(clippy::too_many_arguments)]
+fn unison_report(
+    data: &std::path::Path,
+    sfz: &std::path::Path,
+    layers: &realism::VelocityLayers,
+    rows: &[Row],
+    before: &Preset,
+    after: &Preset,
+    reference: &UnisonRead,
+    holdout: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let engine_before = unison_read_engine(before, rows, FIT_VELOCITY);
+    let engine_after = unison_read_engine(after, rows, FIT_VELOCITY);
+    // The field-less baseline the search used: the fitted voicing with the
+    // field taken out, so a stage run before this one moves both alike.
+    let floor = {
+        let mut bare = after.clone();
+        bare.voicing.mics = bare.voicing.mics.map(|m| MicVoicing {
+            unison_field: None,
+            ..m
+        });
+        unison_read_engine(&bare, rows, FIT_VELOCITY)
+    };
+    println!(
+        "\nPER-PARTIAL side, fixed and drifting, {} recorded keys at v{FIT_VELOCITY} (0.05-3.0 s, \
+100 ms frames, energy-pooled):\n{}",
+        rows.len(),
+        realism::partial_drift_report(&[
+            ("recording", &reference.drift_summary()),
+            ("engine before", &engine_before.drift_summary()),
+            ("engine after", &engine_after.drift_summary()),
+        ])
+    );
+    println!(
+        "PER-PARTIAL interchannel readings (0.1-2.0 s, pooled):\n{}",
+        realism::partial_side_report(&[
+            ("recording", &reference.side_summary()),
+            ("engine before", &engine_before.side_summary()),
+            ("engine after", &engine_after.side_summary()),
+        ])
+    );
+    println!(
+        "unison distance: {:.4} before, {:.4} after",
+        unison_distance(reference, &floor, &engine_before),
+        unison_distance(reference, &floor, &engine_after)
+    );
+    if holdout {
+        for velocity in held_out_velocities(layers) {
+            let recording = unison_read_reference(data, sfz, rows, velocity)?;
+            let engine = unison_read_engine(after, rows, velocity);
+            let engine_old = unison_read_engine(before, rows, velocity);
+            println!(
+                "\nHELD OUT drift — v{velocity}, never fitted:\n{}",
+                realism::partial_drift_report(&[
+                    ("recording", &recording.drift_summary()),
+                    ("engine before", &engine_old.drift_summary()),
+                    ("engine after", &engine.drift_summary()),
+                ])
+            );
+        }
     }
     Ok(())
 }
