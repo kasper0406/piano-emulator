@@ -1,8 +1,8 @@
 name = "upright-parlour"
-description = """estimated by piano-tuner from data/vcsl-knight-upright/vcsl-knight-upright.sfz; VCSL "Upright Piano, Knight" (Knight upright, Alfred Knight Ltd, London) by Versilian Studios LLC, sampled by Simon Dalzell of Ivy Audio, CC0 1.0; mechanism noise: [noise.pedal_up] is INHERITED from presets/default.toml and is not a measurement of this piano — its mechanism recordings read hotter than -21.0 dB against their own notes, which is the library's editorial gain and its room rather than the action (DECISIONS.md 531)"""
+description = """estimated by piano-tuner from data/vcsl-knight-upright/vcsl-knight-upright.sfz; VCSL "Upright Piano, Knight" (Knight upright, Alfred Knight Ltd, London) by Versilian Studios LLC, sampled by Simon Dalzell of Ivy Audio, CC0 1.0; mechanism noise: [noise.pedal_up] is INHERITED from presets/default.toml and is not a measurement of this piano — its mechanism recordings read hotter than -21.0 dB against their own notes, which is the library's editorial gain and its room rather than the action (DECISIONS.md 531); soundboard radiator: [soundboard.open_plate] is authored clean-room spruce-plate voicing rather than a measurement of the Knight cabinet"""
 
 [voicing]
-excitation_scale = 0.4
+excitation_scale = 0.3
 horizontal_gain_db = -23.0
 horizontal_decay_ratio = 0.19
 resonance_coupling = 0.026999079
@@ -249,7 +249,7 @@ speeds = [
 ]
 
 [soundboard]
-board_mix = 0.35
+board_mix = 1.0
 body_mix = 0.54
 board_level = 1.44
 lf_radiation_hz = 40.0
@@ -264,6 +264,19 @@ dispersion = 0.56
 mix = 0.42
 hf_hz = 3400.0
 lid_scale = 0.88
+
+[soundboard.open_plate]
+plate_mix = 0.74
+stereo_width = 0.4
+stereo_corner_hz = 310.0
+t60_lf_s = 0.078
+t60_mid_s = 0.046
+t60_hf_s = 0.022
+lid_mix = 0.14
+presence_hz = 680.0
+presence_db = 0.8
+air_shelf_hz = 6000.0
+air_shelf_db = -2.0
 
 [[soundboard.body_modes]]
 hz = 42.0
