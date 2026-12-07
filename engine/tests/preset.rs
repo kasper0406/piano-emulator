@@ -675,8 +675,27 @@ fn all_builtin_presets_enable_open_plate_and_meet_radiator_invariants() {
         "boundary snap detector missed block-boundary step discontinuity"
     );
 
-    let rms = |s: &[f32]| -> f32 {
-        (s.iter().map(|&x| x * x).sum::<f32>() / s.len().max(1) as f32).sqrt()
+    let render_shifted = |preset: &Preset, base: &[(f32, Event)], shift: usize, total_frames: usize| -> (Vec<f32>, Vec<f32>) {
+        let (mut engine, _) = piano_emulator::Engine::new(preset);
+        let mut l = vec![0.0f32; total_frames];
+        let mut r = vec![0.0f32; total_frames];
+        let dt = shift as f32 / SAMPLE_RATE;
+        let events: Vec<(usize, Event)> = base
+            .iter()
+            .map(|&(t, e)| (RenderEvent::new(t + dt, e).frame(), e))
+            .collect();
+        let mut next = 0;
+        let mut frame = 0;
+        while frame < total_frames {
+            let end = (frame + BLOCK).min(total_frames);
+            while next < events.len() && events[next].0 < end {
+                engine.handle_event(events[next].1);
+                next += 1;
+            }
+            engine.process(&mut l[frame..end], &mut r[frame..end]);
+            frame = end;
+        }
+        (l, r)
     };
 
     // Continuous-CC64 pedal trace across representative mod-128 block offsets.
@@ -696,6 +715,18 @@ fn all_builtin_presets_enable_open_plate_and_meet_radiator_invariants() {
         (0.180, Event::NoteOn { key: 25, vel: 100 }),
         (0.180, Event::NoteOff { key: 25, vel: 64 }),
     ];
+    // Matched controls omitting only the target attack NoteOn(s) so subtracting the
+    // control isolates the target strike energy from the sustained background halo.
+    let cc64_no_a1: Vec<(f32, Event)> = cc64_base
+        .iter()
+        .copied()
+        .filter(|&(t, e)| !((t - 0.064).abs() < 1e-6 && matches!(e, Event::NoteOn { .. })))
+        .collect();
+    let cc64_no_a2: Vec<(f32, Event)> = cc64_base
+        .iter()
+        .copied()
+        .filter(|&(t, e)| !((t - 0.180).abs() < 1e-6 && matches!(e, Event::NoteOn { .. })))
+        .collect();
 
     for name in &discovered {
         let path = presets_dir.join(name);
@@ -833,44 +864,35 @@ fn all_builtin_presets_enable_open_plate_and_meet_radiator_invariants() {
 
         // 3. Zero block-boundary clicks and zero attack chokes on continuous-CC64
         //    pedal sweeps across representative mod-128 offsets (fresh Engine per shift).
+        //    Matched controls omitting only each target NoteOn isolate the added
+        //    strike waveform from the sustained background halo.
         let total_frames = (0.24 * SAMPLE_RATE) as usize;
-        let mut l = vec![0.0f32; total_frames];
-        let mut r = vec![0.0f32; total_frames];
         let mut attack1_rms = Vec::new();
         let mut attack2_rms = Vec::new();
 
         for &shift in &[0usize, 17, 63, 64, 127] {
-            let (mut engine, _) = piano_emulator::Engine::new(&preset);
-            l.fill(0.0);
-            r.fill(0.0);
             let dt = shift as f32 / SAMPLE_RATE;
-            let events: Vec<(usize, Event)> = cc64_base
-                .iter()
-                .map(|&(t, e)| (RenderEvent::new(t + dt, e).frame(), e))
-                .collect();
-            let mut next = 0;
-            let mut frame = 0;
-            while frame < total_frames {
-                let end = (frame + BLOCK).min(total_frames);
-                while next < events.len() && events[next].0 < end {
-                    engine.handle_event(events[next].1);
-                    next += 1;
-                }
-                engine.process(&mut l[frame..end], &mut r[frame..end]);
-                frame = end;
-            }
+            let (l, r) = render_shifted(&preset, &cc64_base, shift, total_frames);
             assert!(
                 l.iter().chain(&r).all(|v| v.is_finite()),
                 "{name} shift={shift}: non-finite sample in CC64 trace"
             );
 
+            let (c1_l, c1_r) = render_shifted(&preset, &cc64_no_a1, shift, total_frames);
             let a1_start = (RenderEvent::new(0.064 + dt, Event::AllOff).frame() / BLOCK) * BLOCK;
             let a1_end = (a1_start + 512).min(total_frames);
-            attack1_rms.push(rms(&l[a1_start..a1_end]).max(rms(&r[a1_start..a1_end])));
+            attack1_rms.push(
+                rms_difference(&l[a1_start..a1_end], &c1_l[a1_start..a1_end])
+                    .max(rms_difference(&r[a1_start..a1_end], &c1_r[a1_start..a1_end])),
+            );
 
+            let (c2_l, c2_r) = render_shifted(&preset, &cc64_no_a2, shift, total_frames);
             let a2_start = (RenderEvent::new(0.180 + dt, Event::AllOff).frame() / BLOCK) * BLOCK;
             let a2_end = (a2_start + 512).min(total_frames);
-            attack2_rms.push(rms(&l[a2_start..a2_end]).max(rms(&r[a2_start..a2_end])));
+            attack2_rms.push(
+                rms_difference(&l[a2_start..a2_end], &c2_l[a2_start..a2_end])
+                    .max(rms_difference(&r[a2_start..a2_end], &c2_r[a2_start..a2_end])),
+            );
 
             for (ch_name, ch) in [("L", &l), ("R", &r)] {
                 if let Some((b, step, neighbor)) = find_boundary_snap(ch) {
