@@ -191,6 +191,15 @@ pub struct Voice {
     strike_noise_model: EventModel,
     /// Horizontal polarization's own block, used only while `spread`.
     horizontal_out: [f32; BLOCK],
+    /// The strings' own side (`DECISIONS.md` 548), used only while
+    /// `string_side`.
+    side_out: [f32; BLOCK],
+    /// The horizontal plane's side while `spread`: each plane's side is placed
+    /// where that plane's sum is, so the two keep their side-to-mid ratio.
+    side_h_out: [f32; BLOCK],
+    /// The group reads a side of its own: `[voicing.mics.unison_field]` on a key
+    /// of two or three strings. False is the voice it always was.
+    string_side: bool,
     /// This voice's output during the block the resonance bus was summed from.
     previous_out: [f32; BLOCK],
     previous_silent: bool,
@@ -274,9 +283,13 @@ impl Voice {
                 calibration.strike(key),
             ),
             horizontal_out: [0.0; BLOCK],
+            side_out: [0.0; BLOCK],
+            side_h_out: [0.0; BLOCK],
+            string_side: false,
             previous_out: [0.0; BLOCK],
             previous_silent: true,
         };
+        voice.string_side = voice.string.has_side();
         // Idle keys below G6 rest with their dampers down, already settled.
         voice.damper_current = if crate::pedal::has_damper(key) { 1.0 } else { 0.0 };
         voice.damper_target = voice.damper_current;
@@ -307,9 +320,19 @@ impl Voice {
     }
 
     /// A voice makes no sound when nothing is ringing, no hammer pulse is in
-    /// flight, and its undamped segments have gone quiet too.
+    /// flight, and its undamped segments have gone quiet too — nor the
+    /// strings' own side, which can outlast their sum (`DECISIONS.md` 590).
     pub fn is_idle(&self) -> bool {
-        self.strings_idle() && self.duplex.is_idle() && self.longitudinal.is_idle()
+        self.strings_idle()
+            && self.duplex.is_idle()
+            && self.longitudinal.is_idle()
+            && !self.side_tail()
+    }
+
+    /// The strings' own side is still sounding after their sum has gone
+    /// under the floor.
+    fn side_tail(&self) -> bool {
+        self.string_side && self.string.has_side_tail()
     }
 
     /// The strings' own half of [`Voice::is_idle`].
@@ -456,6 +479,9 @@ impl Voice {
         let duplex_live = !self.duplex.is_empty()
             && (strings_live || bus.is_active() || !self.duplex.is_idle());
         let long_live = !self.longitudinal.is_empty() && !self.longitudinal.is_idle();
+        if !strings_live && self.side_tail() {
+            self.render_side_tail(board);
+        }
         if !strings_live && !duplex_live && !long_live {
             // A key released long after its note died still thumps, and a
             // silently prepared key still lifts its damper audibly. Neither
@@ -532,20 +558,42 @@ impl Voice {
             // and computing it twice would advance it twice.
             let felt = self.felt_ramp();
 
+            if self.string_side {
+                self.side_out.fill(0.0);
+            }
             if self.spread {
                 self.horizontal_out.fill(0.0);
-                self.string.process_split(out, &mut self.horizontal_out);
+                if self.string_side {
+                    self.side_h_out.fill(0.0);
+                    self.string.process_split_side(
+                        out,
+                        &mut self.horizontal_out,
+                        &mut self.side_out,
+                        &mut self.side_h_out,
+                    );
+                } else {
+                    self.string.process_split(out, &mut self.horizontal_out);
+                }
                 // The felt is one piece of cloth on one string: it sees the
                 // whole of it, both planes at once, so the limiter is computed
                 // from the sum and applied to the two halves as a common gain.
                 self.felt_limit_split(out, felt);
                 board.add_voice(out, self.pan_vertical);
                 board.add_voice(&self.horizontal_out, self.pan_horizontal);
+                if self.string_side {
+                    board.add_side(&self.side_out, self.pan_vertical);
+                    board.add_side(&self.side_h_out, self.pan_horizontal);
+                }
                 // ... and the mono sum, for the resonance bus and the next
                 // block's coupling, is the two of them back together.
                 for (o, &h) in out.iter_mut().zip(&self.horizontal_out) {
                     *o += h;
                 }
+            } else if self.string_side {
+                self.string.process_side(out, &mut self.side_out);
+                self.felt_limit_side(out, felt);
+                board.add_voice(out, self.pan);
+                board.add_side(&self.side_out, self.pan);
             } else {
                 self.string.process(out);
                 self.felt_limit(out, felt);
@@ -590,6 +638,30 @@ impl Voice {
         self.previous_out.copy_from_slice(out);
         self.previous_silent = false;
         true
+    }
+
+    /// The strings' own side after their sum has gone (`DECISIONS.md` 590).
+    ///
+    /// A mode can read up to `|h|` times more into the side than into the
+    /// sum, so the side can still be over the floor when the sum — which is
+    /// what decides whether the strings are live — is under it. Only the
+    /// chunks still running for their side move, and only the side reaches
+    /// the board; everything else the voice does is what it does for strings
+    /// that are not live — no damper step, no felt, no bus, nothing in `out`,
+    /// no other state touched — so the voice's own output, and the mono, are
+    /// what they are without the field, in this block and every later one.
+    fn render_side_tail(&mut self, board: &mut Soundboard) {
+        self.side_out.fill(0.0);
+        if self.spread {
+            self.side_h_out.fill(0.0);
+            self.string
+                .process_side_tail(&mut self.side_out, Some(&mut self.side_h_out));
+            board.add_side(&self.side_out, self.pan_vertical);
+            board.add_side(&self.side_h_out, self.pan_horizontal);
+        } else {
+            self.string.process_side_tail(&mut self.side_out, None);
+            board.add_side(&self.side_out, self.pan);
+        }
     }
 
     /// Renders this key's mechanism noise, if any is running, straight onto the
@@ -641,6 +713,26 @@ impl Voice {
         }
     }
 
+    /// [`Voice::felt_limit`] for a group that reads its own side: the limit is
+    /// computed from the mono sum, as always, and the gain it applies to each
+    /// sample is applied to the side as well, so the damper moves the note's
+    /// level and never its image.
+    fn felt_limit_side(&mut self, mono: &mut [f32], felt: Option<FeltRamp>) {
+        let Some(felt) = felt else { return };
+        let peak = mono.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        if peak <= felt.lowest {
+            return;
+        }
+        let mut threshold = felt.start;
+        for (x, s) in mono.iter_mut().zip(self.side_out.iter_mut()) {
+            let y = soft_limit(*x, threshold);
+            threshold *= felt.step;
+            let scale = if y == *x { 1.0 } else { y / *x };
+            *x = y;
+            *s *= scale;
+        }
+    }
+
     /// The same limit computed from the two polarizations' sum and applied to
     /// both of them, for the voices whose polarizations are panned apart.
     fn felt_limit_split(&mut self, vertical: &mut [f32], felt: Option<FeltRamp>) {
@@ -653,16 +745,26 @@ impl Voice {
             return;
         }
         let mut threshold = felt.start;
-        for (v, h) in vertical.iter_mut().zip(&mut self.horizontal_out) {
+        let side = self.string_side;
+        for (i, (v, h)) in vertical
+            .iter_mut()
+            .zip(&mut self.horizontal_out)
+            .enumerate()
+        {
             let x = *v + *h;
             let y = soft_limit(x, threshold);
             threshold *= felt.step;
             // A common gain, so the note's stereo image is not moved by the
             // damper: `x` is only zero where both planes are, and there the
-            // scale is 1 exactly.
+            // scale is 1 exactly. The strings' own side, when the group reads
+            // one, takes the same gain for the same reason.
             let scale = if y == x { 1.0 } else { y / x };
             *v *= scale;
             *h *= scale;
+            if side {
+                self.side_out[i] *= scale;
+                self.side_h_out[i] *= scale;
+            }
         }
     }
 
@@ -934,7 +1036,10 @@ mod tests {
         assert!(struck > 0.0);
         v.note_off(DEFAULT_RELEASE_VELOCITY, &pedals, 0);
         // 0.5 s of damped decay must lose more than 40 dB.
-        let after = render(&mut v, (0.5 * crate::types::SAMPLE_RATE / BLOCK as f32) as usize);
+        let after = render(
+            &mut v,
+            (0.5 * crate::types::SAMPLE_RATE / BLOCK as f32) as usize,
+        );
         assert!(
             after < struck * 0.005,
             "after note-off {after} vs struck {struck}"
@@ -1190,7 +1295,10 @@ mod tests {
     /// taken from the note's own series rather than written as round numbers.
     fn duplex_hz() -> [f32; 2] {
         let p = Preset::default().string_params(DUPLEX_KEY);
-        [p.partial_freq(3), p.partial_freq(5) * 2.0f32.powf(25.0 / 1200.0)]
+        [
+            p.partial_freq(3),
+            p.partial_freq(5) * 2.0f32.powf(25.0 / 1200.0),
+        ]
     }
 
     fn duplex_preset(gain_db: f32) -> Preset {
@@ -1494,6 +1602,7 @@ mod tests {
         assert!(
             first.iter().any(|&x| x != 0.0),
             "the strike noise did not start in the hammer's own block"
+
         );
     }
 
@@ -1556,5 +1665,85 @@ mod tests {
         v.note_on(1, &pedals, 0);
         assert!(v.string().energy() >= before * 0.5);
     }
+    /// The strings' own side outlives their sum by up to `|h|` (`DECISIONS.md`
+    /// 590), and the voice renders it to the floor: on the shipped preset, a
+    /// released note's voice keeps adding its side to the board for blocks
+    /// after its strings' sum has gone idle — and through all of it the voice's
+    /// own output, which is the mono and the bus, is to the bit the same voice
+    /// without the field's.
+    #[test]
+    fn the_strings_side_is_rendered_to_its_own_floor_and_the_sum_is_untouched() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../presets/salamander-c5.toml");
+        let fielded = Preset::load(&path).expect("the shipped preset loads");
+        let mut plain = fielded.clone();
+        plain.voicing.mics.as_mut().expect("a pair").unison_field = None;
+        let pedals = PedalState::new();
+        let bus = bus();
+        let (mut tail_blocks, mut tail_moved) = (0, 0);
+        for key in [48u8, 60, 72] {
+            let mut a = voice_from(key, &fielded);
+            let mut b = voice_from(key, &plain);
+            let board = |p: &Preset| Soundboard::with_mics(&p.soundboard, p.voicing.mics.as_ref());
+            let (mut board_a, mut board_b) = (board(&fielded), board(&plain));
+            a.note_on(100, &pedals, 0);
+            b.note_on(100, &pedals, 0);
+            let mut ended = false;
+            for block in 0..20_000 {
+                if block == 100 {
+                    a.note_off(DEFAULT_RELEASE_VELOCITY, &pedals, 0);
+                    b.note_off(DEFAULT_RELEASE_VELOCITY, &pedals, 0);
+                }
+                // A tail block is read on two fresh boards, so that what
+                // differs between them is this block's side and no history.
+                let tail = a.strings_idle() && a.side_tail();
+                let (mut fresh_a, mut fresh_b);
+                let (board_a, board_b) = if tail {
+                    fresh_a = board(&fielded);
+                    fresh_b = board(&plain);
+                    (&mut fresh_a, &mut fresh_b)
+                } else {
+                    (&mut board_a, &mut board_b)
+                };
+                board_a.begin_block();
+                board_b.begin_block();
+                // Not zero, so that a voice that writes `out` when it says it
+                // is not live is seen to.
+                let (mut out_a, mut out_b) = ([0.25f32; BLOCK], [0.25f32; BLOCK]);
+                let live_a = a.process(&mut out_a, &bus, board_a);
+                let live_b = b.process(&mut out_b, &bus, board_b);
+                assert_eq!(live_a, live_b, "key {key} block {block}");
+                assert_eq!(
+                    out_a, out_b,
+                    "key {key} block {block}: the side moved the sum"
+                );
+                let (mut la, mut ra) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+                let (mut lb, mut rb) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+                board_a.process(&mut la, &mut ra);
+                board_b.process(&mut lb, &mut rb);
+                if tail {
+                    tail_blocks += 1;
+                    // ... and while it is a tail, it is on the board — but
+                    // for the block in which it is found under the floor.
+                    let moved = (0..BLOCK).any(|i| (la[i] - ra[i]) != (lb[i] - rb[i]));
+                    tail_moved += usize::from(moved);
+                    assert!(
+                        moved || !a.side_tail(),
+                        "key {key} block {block}: a side tail that never reached the board"
+                    );
+                }
+                if block > 100 && a.is_idle() {
+                    assert!(b.is_idle(), "key {key}: the field's voice ended first");
+                    ended = true;
+                    break;
+                }
+            }
+            assert!(ended, "key {key}: the note never ended");
+        }
+        assert!(tail_blocks > 0, "no key's side outlived its sum");
+        assert!(
+            tail_moved > 0,
+            "{tail_blocks} tail blocks and none reached the board"
+        );
+    }
 }
-
