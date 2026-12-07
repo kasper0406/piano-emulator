@@ -26,6 +26,13 @@
 //! of their neighbour — the board that would have seen the drawn treble's
 //! colour, which no board reading only the recorded keys can.
 //!
+//! `--presence` adds the presence board (`DECISIONS.md` 564): every recorded
+//! key's shares of 1-2, 2-5, 5-8 and 8-16 kHz and its partials 2-4 against
+//! its fundamental, over the strike (0-100 ms) and the sustain (200-1000 ms),
+//! read **per channel** (each channel's power summed, never the fold-down),
+//! per key and velocity against the recording, with bars from the same
+//! take-to-take floor.
+//!
 //! `--no-cache` renders both sides fresh: the reference cache is keyed on the
 //! instrument definition's bytes and not on the samples it names, so a library
 //! whose recordings changed under the same file names needs it.
@@ -34,7 +41,8 @@ use std::path::PathBuf;
 
 use piano_emulator::preset::Preset;
 use piano_tuner::register::{
-    measure, measure_uncached, measure_upper, measure_upper_uncached, UPPER_LOWEST_KEY, VELOCITIES,
+    measure, measure_presence, measure_presence_uncached, measure_uncached, measure_upper,
+    measure_upper_uncached, PRESENCE_LOWEST_KEY, UPPER_LOWEST_KEY, VELOCITIES,
 };
 use piano_tuner::renders::EngineRenders;
 
@@ -43,6 +51,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut velocities: Vec<u8> = VELOCITIES.to_vec();
     let mut no_cache = false;
     let mut upper = false;
+    let mut presence = false;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -66,6 +75,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             }
             "--no-cache" => no_cache = true,
             "--upper" => upper = true,
+            "--presence" => presence = true,
             _ => positional.push(a),
         }
     }
@@ -113,6 +123,22 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             measure_upper_uncached(&preset, &sfz, &velocities)?
         } else {
             measure_upper(
+                &preset,
+                &sfz,
+                &velocities,
+                &EngineRenders::at_data_root(&data),
+            )?
+        };
+        print!("{}", board.report());
+    }
+    if presence {
+        println!(
+            "\npresence board: every recorded key from {PRESENCE_LOWEST_KEY} up, per channel"
+        );
+        let board = if no_cache {
+            measure_presence_uncached(&preset, &sfz, &velocities)?
+        } else {
+            measure_presence(
                 &preset,
                 &sfz,
                 &velocities,

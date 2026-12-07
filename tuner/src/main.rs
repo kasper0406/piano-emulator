@@ -80,10 +80,14 @@ the preset factory, in the order the stages run:
         key: a shrunk, compass-smoothed per-key gain written through
         notes.partial_gains' own pinning (DECISIONS.md 457, re-opening 272)
   noise [data/salamander] [preset.toml] [--key <n>] [--out <f>]
-        [--stage balance|mechanism] [--base presets/default.toml]
+        [--stage balance|law|mechanism] [--base presets/default.toml]
         stage 2, the mechanism's balance: [noise.strike]'s level and
         velocity law, inverted on the engine's own attack against the
-        recordings' at the recorded keys. --stage mechanism is the other
+        recordings' at the recorded keys. --stage law writes velocity_db
+        alone, pivoting at the nominal velocity, least-squares on the
+        register board's strike column per channel across velocity
+        (DECISIONS.md 583-585); it may write in place, and runs after
+        the presence stage. --stage mechanism is the other
         four events instead — key_off, damper_lift, pedal_down, pedal_up,
         read off the library's own mechanism recordings and screened
         against MAX_MECHANISM_LEVEL_DB, a group that fails it inheriting

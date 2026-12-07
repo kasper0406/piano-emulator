@@ -82,7 +82,7 @@ use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 
-use piano_emulator::preset::{NoiseAnchor, Preset, SILENT_LEVEL_DB};
+use piano_emulator::preset::Preset;
 use piano_emulator::render::{render_to_buffer, RenderEvent};
 use piano_emulator::types::Event;
 use piano_tuner::cache;
@@ -92,8 +92,9 @@ use piano_tuner::estimate::attack::{
 use piano_tuner::estimate::melody::note_onset;
 use piano_tuner::estimate::noise::{fit_noise_screened, NoiseConfig};
 use piano_tuner::realism::RecordedKeys;
-use piano_tuner::survey::measure_mechanism;
+use piano_tuner::register::without_strike;
 use piano_tuner::sampler::SAMPLER_VERSION;
+use piano_tuner::survey::measure_mechanism;
 use piano_tuner::{Audio, SampleLibrary, Sampler, TimedEvent, SAMPLE_RATE};
 
 /// The velocities the balance is read at.
@@ -142,16 +143,6 @@ fn with_sampler<T>(
         }
         out
     })
-}
-
-/// The same preset with `[noise.strike]` silenced outright.
-pub fn without_strike(preset: &Preset) -> Preset {
-    let mut out = preset.clone();
-    out.noise.strike.level_db = vec![NoiseAnchor {
-        key: 21,
-        db: SILENT_LEVEL_DB,
-    }];
-    out
 }
 
 /// The three signals one render gives: the left channel, the right channel and
@@ -285,51 +276,164 @@ fn run_mechanism(
     Ok(())
 }
 
+/// `--stage law`: `[noise.strike] velocity_db`, fitted per channel on the
+/// register board's strike column (`DECISIONS.md` 583-585).
+///
+/// The balance stage above reads attack *tonality* on the mono sum at five
+/// velocities and fits a level and a slope together through 9.5 dB of scatter;
+/// its output is not spliced into the recipe. This stage moves the **slope
+/// alone**, about the nominal velocity, so the event's level at velocity 90,
+/// which the melody board's `strike` column gates, is where it was; and it
+/// reads the statistic the register gate reads: the share above 4 kHz over the
+/// first 50 ms, each channel's power summed, at the board's five velocities,
+/// over the two registers that column is gated on and the bass
+/// ([`piano_tuner::register::LAW_REGISTERS`] says why). The answer is the
+/// `velocity_db` that puts the engine's strike column on the recording's
+/// across velocity in the least-squares sense
+/// ([`piano_tuner::register::fit_law`] says why not a zero slope), found
+/// exactly by re-levelling the event (two renders per cell, as the balance
+/// stage does) rather than by a search over presets. It is re-entrant: over
+/// its own output it asks for nothing.
+fn run_law(
+    data: &Path,
+    sfz: &Path,
+    preset_path: &Path,
+    out: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use piano_tuner::register::{
+        fit_law, law_cost, law_errors, law_slope, measure, measure_law, LAW_REGISTERS,
+    };
+    use piano_tuner::renders::EngineRenders;
+    let preset = Preset::load(preset_path)?;
+    let velocities = piano_tuner::register::VELOCITIES;
+    let engine_cache = EngineRenders::at_data_root(data);
+    let board = measure(&preset, sfz, &velocities, &engine_cache)?;
+    let cells = measure_law(&board, &preset, &engine_cache);
+    let names: Vec<&str> = LAW_REGISTERS.iter().map(|r| r.name()).collect();
+    println!(
+        "the strike's velocity law: {} cells over {} at velocities {:?}, engine on {}\n\
+         [noise.strike] velocity_db {:.3} dB per unit of drive, pivoting at velocity {}",
+        cells.len(),
+        names.join(" and "),
+        velocities,
+        preset_path.display(),
+        preset.noise.strike.velocity_db,
+        piano_emulator::preset::NOMINAL_STRIKE_VELOCITY,
+    );
+    let row = |label: &str, delta: f64| {
+        let errors = law_errors(&cells, delta);
+        let line: String = errors
+            .iter()
+            .map(|(v, e)| format!("  v{v} {e:+6.2}"))
+            .collect();
+        let mean = errors.iter().map(|(_, e)| e).sum::<f64>() / errors.len().max(1) as f64;
+        println!(
+            "  {label:<10}{line}   mean {mean:+.2}   rms {:.2}   slope {:+.2} dB per 60 velocity steps",
+            law_cost(&cells, delta).sqrt(),
+            law_slope(&cells, delta) * 60.0 / 127.0
+        );
+    };
+    println!("\n>4 kHz share 0-50 ms, engine minus recording, mean of the registers' means:");
+    row("as given", 0.0);
+    let delta = match fit_law(&cells) {
+        Ok(delta) => delta,
+        Err(why) => {
+            println!(
+                "\nno law fitted within ±{} dB of velocity_db ({why}): nothing written",
+                piano_tuner::register::LAW_REACH_DB
+            );
+            return Ok(());
+        }
+    };
+    row("fitted", delta);
+    let fitted = f64::from(preset.noise.strike.velocity_db) + delta;
+    println!(
+        "\n  velocity_db  {:.3} -> {fitted:.3}  ({delta:+.3})",
+        preset.noise.strike.velocity_db
+    );
+    match out {
+        Some(path) => {
+            let mut written = preset.clone();
+            written.noise.strike.velocity_db = fitted as f32;
+            written.validate()?;
+            written.save(path)?;
+            println!("\nwrote {}", path.display());
+        }
+        None => println!("\n(no --out: nothing written)"),
+    }
+    Ok(())
+}
+
+/// Which of the three stages a run is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Balance,
+    Law,
+    Mechanism,
+}
+
 pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
-    let positional: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
-    let data = PathBuf::from(
-        positional
-            .first()
-            .map(|s| s.as_str())
-            .unwrap_or("data/salamander"),
-    );
-    let preset_path = PathBuf::from(
-        positional
-            .get(1)
-            .map(|s| s.as_str())
-            .unwrap_or("presets/salamander-c5.toml"),
-    );
+    // One pass, so that an option's value is never read as a positional
+    // (`noise --stage law` with no paths would otherwise look for a library
+    // called `law`).
+    let mut positional: Vec<&str> = Vec::new();
     let mut out: Option<PathBuf> = None;
     let mut only: Option<Vec<u8>> = None;
-    let mut mechanism = false;
+    let mut stage: Option<Stage> = None;
     let mut base = PathBuf::from("presets/default.toml");
     let mut i = 0;
     while i < args.len() {
+        let value = |i: usize| -> Result<&str, Box<dyn std::error::Error>> {
+            // a flag is never a value: `--base --stage law` is a missing value
+            args.get(i + 1)
+                .map(String::as_str)
+                .filter(|v| !v.starts_with("--"))
+                .ok_or_else(|| format!("{} needs a value", args[i]).into())
+        };
         match args[i].as_str() {
             "--out" => {
-                out = Some(PathBuf::from(&args[i + 1]));
+                out = Some(PathBuf::from(value(i)?));
                 i += 1;
             }
             "--key" => {
-                only = Some(vec![args[i + 1].parse()?]);
+                only = Some(vec![value(i)?.parse()?]);
                 i += 1;
             }
             "--stage" => {
-                match args[i + 1].as_str() {
-                    "mechanism" => mechanism = true,
-                    "balance" => mechanism = false,
+                let named = match value(i)? {
+                    "mechanism" => Stage::Mechanism,
+                    "balance" => Stage::Balance,
+                    "law" => Stage::Law,
                     other => return Err(format!("no such noise stage: {other}").into()),
+                };
+                if stage.is_some_and(|s| s != named) {
+                    return Err("one --stage per run".into());
                 }
+                stage = Some(named);
                 i += 1;
             }
             "--base" => {
-                base = PathBuf::from(&args[i + 1]);
+                base = PathBuf::from(value(i)?);
                 i += 1;
             }
-            _ => {}
+            other if other.starts_with("--") => {}
+            other => positional.push(other),
         }
         i += 1;
     }
+    let stage = stage.unwrap_or(Stage::Balance);
+    let mechanism = stage == Stage::Mechanism;
+    let law = stage == Stage::Law;
+    if law && only.is_some() {
+        return Err("--key is the balance stage's; the law is fitted over whole registers".into());
+    }
+    let data = PathBuf::from(positional.first().copied().unwrap_or("data/salamander"));
+    let preset_path = PathBuf::from(
+        positional
+            .get(1)
+            .copied()
+            .unwrap_or("presets/salamander-c5.toml"),
+    );
 
     // Whichever library this tree is, rather than Salamander's own filename:
     // `adapter::instrument_path` resolves a described library through its
@@ -348,12 +452,17 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     // library and `--base`, and the preset it is handed contributes only
     // `[noise.strike]`, which it carries through untouched — so writing in
     // place is how a preset gets regenerated through it, and it is idempotent.
-    if !mechanism && out.as_deref() == Some(preset_path.as_path()) {
+    // The law stage renders everything it reads before it writes, and writes
+    // one field, so it may write in place like `level` does.
+    if !mechanism && !law && out.as_deref() == Some(preset_path.as_path()) {
         return Err("--out may not be the preset being measured".into());
     }
 
     if mechanism {
         return run_mechanism(&sfz, &preset_path, &base, out.as_deref());
+    }
+    if law {
+        return run_law(&data, &sfz, &preset_path, out.as_deref());
     }
     let preset = Preset::load(&preset_path)?;
     let quiet = without_strike(&preset);
