@@ -172,6 +172,12 @@ pub struct Voice {
     /// limit starts to retire. Cleared the moment the damper moves off the
     /// string again, so a re-strike or a pedal starts the cycle over.
     felt_seated: bool,
+    /// Latched on a sounding `note_on` and consumed on the next live string
+    /// block so the attack block always bypasses stale felt engagement and
+    /// refreshes `felt_reference` — even if a shallow damper lift completed in
+    /// the same block or a same-block `note_off` immediately re-targeted the
+    /// damper downward.
+    strike_pending: bool,
     /// This key's *action* noise — the key-off thump and the damper lift. One
     /// burst: the key can only be in one place at a time, and a second event
     /// arriving while the first still rings retriggers it rather than layering.
@@ -257,6 +263,7 @@ impl Voice {
             felt_reference: 0.0,
             felt_engage: 0.0,
             felt_seated: false,
+            strike_pending: false,
             noise: Burst::new(),
             noise_out: [0.0; BLOCK],
             key_off_noise: EventModel::new(
@@ -380,6 +387,7 @@ impl Voice {
         // without a `[voicing.strike_direction]` ignores it.
         self.string.set_strike(pedals.una_corda(), vel);
         self.hammer.strike_midi(vel);
+        self.strike_pending = self.hammer.is_active();
         self.longitudinal.notify_strike();
         // A re-strike into a burst that is still ringing keeps its filter state
         // and restarts the envelope — the same "louder continuation" a trill
@@ -556,7 +564,8 @@ impl Voice {
             // either polarization is limited: the ramp is this voice's felt
             // travelling from where it was to where the damper has just put it,
             // and computing it twice would advance it twice.
-            let felt = self.felt_ramp();
+            let struck_now = std::mem::take(&mut self.strike_pending);
+            let felt = self.felt_ramp(struck_now);
 
             if self.string_side {
                 self.side_out.fill(0.0);
@@ -824,10 +833,14 @@ impl Voice {
     ///   therefore still releases the limit in one step rather than a ramp —
     ///   the one discontinuity left on this path, and the one the alternative
     ///   is worse than (`DECISIONS.md` 218).
-    fn felt_ramp(&mut self) -> Option<FeltRamp> {
-        if self.damper_target < self.damper_current {
-            // Leaving: the felt is clear of the string, and the block is not
-            // limited at all. See the third point above.
+    fn felt_ramp(&mut self, struck_now: bool) -> Option<FeltRamp> {
+        if struck_now || self.damper_target < self.damper_current {
+            // Freshly struck or damper still retreating: the felt is clear of
+            // the string, and the block is not limited at all. Note that small
+            // continuous-pedal adjustments (`damper_current - damper_target <=
+            // damper_step`, e.g. half-pedal CC64 jitter 69 -> 72) complete
+            // before this check and therefore ramp `felt_engage` smoothly down
+            // to `damper_current` without a single-sample snap.
             self.felt_seated = false;
             self.felt_engage = 0.0;
             return None;
@@ -927,6 +940,7 @@ impl Voice {
         self.felt_reference = 0.0;
         self.felt_engage = 0.0;
         self.felt_seated = false;
+        self.strike_pending = false;
         self.damper_step = damper_step(DEFAULT_RELEASE_VELOCITY);
         self.damper_current = if crate::pedal::has_damper(self.key) { 1.0 } else { 0.0 };
         self.damper_target = self.damper_current;
@@ -1744,6 +1758,187 @@ mod tests {
         assert!(
             tail_moved > 0,
             "{tail_blocks} tail blocks and none reached the board"
+        );
+    }
+
+    /// Regression for the continuous-pedal bass-rattle / strike-choke bug:
+    /// an undamped bass string (C#1) rings sympathetically under sustain pedal,
+    /// then a shallow continuous CC64 dip (`99` or `125`, so `damper_current <=
+    /// damper_step`) engages the felt limiter and freezes `felt_reference` at
+    /// the tiny sympathetic level (~1e-5). Striking the key on the next block
+    /// must bypass the stale felt limiter and refresh `felt_reference` rather
+    /// than brick-wall clipping the attack block by ~75 dB and snapping to full
+    /// scale at the next block boundary.
+    #[test]
+    fn a_bass_strike_after_sympathetic_ringing_and_shallow_cc64_dip_is_not_choked() {
+        let preset = Preset::default();
+        for cc64 in [99u8, 125u8] {
+            let mut pedals = PedalState::new();
+            pedals.set_sustain(1.0);
+            let mut excited_bus = ResonanceBus::from_preset(&preset);
+            let mut driver = voice_from(32, &preset); // G#1
+            let mut target = voice_from(25, &preset); // C#1 (sympathetic)
+            driver.update_dampers(&pedals);
+            target.update_dampers(&pedals);
+            driver.note_on(96, &pedals, 0);
+
+            let mut board = board();
+            let mut drv_out = [0.0f32; BLOCK];
+            let mut tgt_out = [0.0f32; BLOCK];
+            for _ in 0..80 {
+                excited_bus.begin_block();
+                if driver.process(&mut drv_out, &excited_bus, &mut board) {
+                    excited_bus.contribute(&drv_out);
+                }
+                if target.process(&mut tgt_out, &excited_bus, &mut board) {
+                    excited_bus.contribute(&tgt_out);
+                }
+            }
+            assert!(
+                target.felt_reference > 0.0 && target.felt_reference < 1.0e-3,
+                "cc64={cc64}: expected small sympathetic felt_reference, got {:e}",
+                target.felt_reference
+            );
+
+            // Shallow continuous pedal lift engages felt and freezes tiny `felt_reference`.
+            pedals.set_sustain(f32::from(cc64) / 127.0);
+            target.update_dampers(&pedals);
+            excited_bus.begin_block();
+            assert!(target.process(&mut tgt_out, &excited_bus, &mut board));
+            assert!(
+                target.felt_engage > 0.0,
+                "cc64={cc64}: shallow pedal dip should engage felt"
+            );
+            let stale_ref = target.felt_reference;
+
+            // Matched clean control: identical key and pre-strike damper position,
+            // without stale felt engagement or frozen sympathetic `felt_reference`.
+            let mut control = voice_from(25, &preset);
+            let mut ctrl_pedals = PedalState::new();
+            ctrl_pedals.set_sustain(f32::from(cc64) / 127.0);
+            control.update_dampers(&ctrl_pedals);
+            control.damper_current = target.damper_current;
+            control.string.snap_damper(control.damper_current);
+            let quiet = ResonanceBus::new(0.0);
+
+            // Strike target on the next block.
+            target.note_on(95, &pedals, 81 * BLOCK as u64);
+            control.note_on(95, &ctrl_pedals, 81 * BLOCK as u64);
+
+            let (mut b0, mut b1) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+            let (mut c0, mut c1) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+            assert!(target.process(&mut b0, &quiet, &mut board));
+            let ref_after_b0 = target.felt_reference;
+            assert!(target.process(&mut b1, &quiet, &mut board));
+            assert!(control.process(&mut c0, &quiet, &mut board));
+            assert!(control.process(&mut c1, &quiet, &mut board));
+
+            let peak = |s: &[f32]| s.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+            let p_tgt0 = peak(&b0);
+            let p_ctrl0 = peak(&c0);
+            assert!(
+                p_tgt0 > 0.85 * p_ctrl0,
+                "cc64={cc64}: attack block choked! target peak={p_tgt0:e} vs control={p_ctrl0:e} (stale_ref={stale_ref:e})"
+            );
+            assert!(
+                ref_after_b0 >= p_tgt0 * 0.99 && ref_after_b0 > stale_ref * 10.0,
+                "cc64={cc64}: felt_reference did not refresh on attack block ({ref_after_b0:e} vs peak {p_tgt0:e}, stale {stale_ref:e})"
+            );
+            assert_eq!(target.felt_engage, 0.0);
+
+            // Verify continuity across the block-0 -> block-1 boundary: no un-clip snap.
+            let edge_jump = (b1[0] - b0[BLOCK - 1]).abs();
+            let ctrl_jump = (c1[0] - c0[BLOCK - 1]).abs();
+            assert!(
+                edge_jump <= ctrl_jump.max(1e-4) * 2.5 + 1e-3 * p_ctrl0,
+                "cc64={cc64}: boundary discontinuity snap {edge_jump:e} vs control {ctrl_jump:e}"
+            );
+        }
+    }
+
+    /// Same-block `note_on` + `note_off` (quantized ultra-short staccato) after
+    /// a shallow pedal dip must still bypass the stale felt on its attack block
+    /// so the strike is not choked against a tiny sympathetic `felt_reference`.
+    #[test]
+    fn a_same_block_note_on_and_note_off_after_shallow_pedal_dip_does_not_choke_attack() {
+        let preset = Preset::default();
+        let mut pedals = PedalState::new();
+        pedals.set_sustain(1.0);
+        let mut v = voice_from(25, &preset);
+        v.update_dampers(&pedals);
+
+        // Seed tiny sympathetic state and engage felt with a shallow CC64 dip.
+        let mut loud = ResonanceBus::from_preset(&preset);
+        loud.contribute(&[0.01; BLOCK]);
+        loud.begin_block();
+        let mut board = board();
+        let mut out = [0.0f32; BLOCK];
+        for _ in 0..8 {
+            assert!(v.process(&mut out, &loud, &mut board));
+        }
+        pedals.set_sustain(99.0 / 127.0);
+        v.update_dampers(&pedals);
+        let quiet = ResonanceBus::new(0.0);
+        assert!(v.process(&mut out, &quiet, &mut board));
+        assert!(v.felt_engage > 0.0);
+        let stale_ref = v.felt_reference;
+
+        // Same-block strike + immediate release (damper_target ends at 1.0 - 99/127 > 0).
+        v.note_on(95, &pedals, 1024);
+        v.note_off(DEFAULT_RELEASE_VELOCITY, &pedals, 1024);
+        assert!(v.process(&mut out, &quiet, &mut board));
+        let attack_peak = out.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        assert!(
+            attack_peak > stale_ref * 10.0 && v.felt_reference >= attack_peak * 0.99,
+            "same-block note_on+note_off choked attack: peak={attack_peak:e}, ref={:e}, stale={stale_ref:e}",
+            v.felt_reference
+        );
+        // Bypass must be consumed on the attack block so felt engagement resumes
+        // on the very next block while `damper_target > 0`.
+        assert!(v.process(&mut out, &quiet, &mut board));
+        assert!(
+            v.felt_engage > 0.0,
+            "felt engagement did not resume after the one-block strike bypass"
+        );
+    }
+
+    /// Small continuous-pedal jitter on a half-pedalled note (e.g. Disklavier
+    /// CC64 69 -> 72, where `damper_current - damper_target <= damper_step`)
+    /// must ramp `felt_engage` smoothly to the new damper position instead of
+    /// snapping `felt_engage` to 0 and clicking.
+    #[test]
+    fn small_continuous_pedal_jitter_does_not_snap_felt_engagement_to_zero() {
+        let mut pedals = PedalState::new();
+        pedals.set_sustain(1.0);
+        let mut v = voice(36);
+        v.update_dampers(&pedals);
+        v.note_on(90, &pedals, 0);
+        let quiet = bus();
+        let mut board = board();
+        let mut out = [0.0f32; BLOCK];
+        for _ in 0..20 {
+            v.process(&mut out, &quiet, &mut board);
+        }
+        v.note_off(DEFAULT_RELEASE_VELOCITY, &pedals, 20 * BLOCK as u64);
+
+        // Settle into a half-pedal at CC64 = 69 (damper ≈ 0.457).
+        pedals.set_sustain(69.0 / 127.0);
+        v.update_dampers(&pedals);
+        for _ in 0..20 {
+            v.process(&mut out, &quiet, &mut board);
+        }
+        assert!(v.felt_engage > 0.40, "expected engaged half-pedal felt, got {}", v.felt_engage);
+
+        // Small +3 LSB pedal jitter (CC64 = 69 -> 72): felt_engage must step smoothly
+        // to the new damper position (~0.433), NOT snap to 0.0.
+        pedals.set_sustain(72.0 / 127.0);
+        v.update_dampers(&pedals);
+        v.process(&mut out, &quiet, &mut board);
+        let expected = 1.0 - 72.0 / 127.0;
+        assert!(
+            (v.felt_engage - expected).abs() < 1e-4,
+            "small pedal jitter snapped felt_engage to {} instead of {expected}",
+            v.felt_engage
         );
     }
 }
