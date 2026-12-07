@@ -1,0 +1,259 @@
+//! Shared preset wire schema types, defaults, and scalar validation bounds.
+//!
+//! Engine-independent: depends only on `serde` so `piano-tuner` (with
+//! `default-features = false`) and `piano-emulator` share one authoritative
+//! definition of migrated preset wire sections without pulling DSP or audio
+//! dependencies into the tuner library.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Validated parameter rails for `[soundboard.open_plate]`.
+pub const OPEN_PLATE_MIX: (f32, f32) = (0.0, 1.5);
+pub const OPEN_PLATE_STEREO_WIDTH: (f32, f32) = (0.0, 1.0);
+pub const OPEN_PLATE_STEREO_CORNER_HZ: (f32, f32) = (80.0, 600.0);
+pub const OPEN_PLATE_T60_LF: (f32, f32) = (0.04, 0.20);
+pub const OPEN_PLATE_T60_MID: (f32, f32) = (0.02, 0.14);
+pub const OPEN_PLATE_T60_HF: (f32, f32) = (0.01, 0.08);
+pub const OPEN_PLATE_LID_MIX: (f32, f32) = (0.0, 0.8);
+pub const OPEN_PLATE_TRIM_DB: (f32, f32) = (-6.0, 6.0);
+pub const OPEN_PLATE_PRESENCE_HZ: (f32, f32) = (400.0, 3_000.0);
+pub const OPEN_PLATE_AIR_HZ: (f32, f32) = (2_500.0, 16_000.0);
+pub const OPEN_PLATE_AIR_DB: (f32, f32) = (-18.0, 6.0);
+
+/// Default mid-presence contour center frequency (Hz).
+pub const DEFAULT_OPEN_PLATE_PRESENCE_HZ: f32 = 1_400.0;
+/// Default air high-shelf corner frequency (Hz).
+pub const DEFAULT_OPEN_PLATE_AIR_HZ: f32 = 5_800.0;
+
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+
+fn default_open_plate_presence_hz() -> f32 {
+    DEFAULT_OPEN_PLATE_PRESENCE_HZ
+}
+
+fn is_default_open_plate_presence_hz(v: &f32) -> bool {
+    *v == DEFAULT_OPEN_PLATE_PRESENCE_HZ
+}
+
+fn default_open_plate_air_hz() -> f32 {
+    DEFAULT_OPEN_PLATE_AIR_HZ
+}
+
+fn is_default_open_plate_air_hz(v: &f32) -> bool {
+    *v == DEFAULT_OPEN_PLATE_AIR_HZ
+}
+
+/// Shortest decimal representation of an `f32` widened through `f64`, matching
+/// `engine/src/preset.rs`'s and `tuner/src/preset.rs`'s TOML wire formatting
+/// byte for byte.
+mod short {
+    use serde::ser::Serializer;
+
+    fn widen(x: f32) -> f64 {
+        x.to_string().parse().unwrap_or(x as f64)
+    }
+
+    pub fn scalar<S: Serializer>(x: &f32, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_f64(widen(*x))
+    }
+}
+
+/// Scalar validation failure on a schema field.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SchemaValidationError {
+    pub field: &'static str,
+    pub value: f32,
+    pub lo: f32,
+    pub hi: f32,
+}
+
+impl fmt::Display for SchemaValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} must be in {}..={}, got {}",
+            self.field, self.lo, self.hi, self.value
+        )
+    }
+}
+
+impl std::error::Error for SchemaValidationError {}
+
+fn within(field: &'static str, value: f32, bounds: (f32, f32)) -> Result<(), SchemaValidationError> {
+    let (lo, hi) = bounds;
+    if !value.is_finite() || value < lo || value > hi {
+        return Err(SchemaValidationError {
+            field,
+            value,
+            lo,
+            hi,
+        });
+    }
+    Ok(())
+}
+
+/// Clean-room 42.7 ms open spruce soundboard + open-lid stereo radiator (`open_plate_v1`).
+///
+/// When present on `SoundboardVoicing`, replaces the legacy FDN + body-mode + sparse
+/// early-reflection chain with a zero-latency uniform-partitioned stereo FIR radiator.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenPlateVoicing {
+    /// Balance of early spruce-plate diffuse radiation relative to prompt direct hit (`0.0..=1.5`).
+    #[serde(serialize_with = "short::scalar")]
+    pub plate_mix: f32,
+    /// Target high-frequency stereo radiation side-to-mid ratio `q_max` (`0.0..=1.0`).
+    /// Zero produces a strictly centered mono-radiating open plate.
+    #[serde(serialize_with = "short::scalar")]
+    pub stereo_width: f32,
+    /// Crossover frequency (Hz) below which plate radiation stays mono-coherent (`80.0..=600.0`).
+    #[serde(serialize_with = "short::scalar")]
+    pub stereo_corner_hz: f32,
+    /// Low-frequency early plate decay time T60, seconds (`0.04..=0.20`).
+    #[serde(serialize_with = "short::scalar")]
+    pub t60_lf_s: f32,
+    /// Mid-frequency early plate decay time T60, seconds (`0.02..=0.14`).
+    #[serde(serialize_with = "short::scalar")]
+    pub t60_mid_s: f32,
+    /// High-frequency early plate decay time T60, seconds (`0.01..=0.08`).
+    #[serde(serialize_with = "short::scalar")]
+    pub t60_hf_s: f32,
+    /// Open-lid aperture reflection weight (`0.0..=0.8`).
+    #[serde(serialize_with = "short::scalar")]
+    pub lid_mix: f32,
+    /// Optional gentle low-body trim (dB at 160 Hz, Q=0.8; `-6.0..=6.0`, 0.0 = bypass).
+    #[serde(
+        default,
+        skip_serializing_if = "is_zero",
+        serialize_with = "short::scalar"
+    )]
+    pub body_trim_db: f32,
+    /// Optional gentle mid-presence contour center (Hz, `400.0..=3000.0`).
+    #[serde(
+        default = "default_open_plate_presence_hz",
+        skip_serializing_if = "is_default_open_plate_presence_hz",
+        serialize_with = "short::scalar"
+    )]
+    pub presence_hz: f32,
+    /// Optional gentle mid-presence contour gain (dB, Q=0.75; `-6.0..=6.0`, 0.0 = bypass).
+    #[serde(
+        default,
+        skip_serializing_if = "is_zero",
+        serialize_with = "short::scalar"
+    )]
+    pub presence_db: f32,
+    /// Optional smooth 2nd-order air high-shelf corner (Hz, `2500.0..=16000.0`).
+    #[serde(
+        default = "default_open_plate_air_hz",
+        skip_serializing_if = "is_default_open_plate_air_hz",
+        serialize_with = "short::scalar"
+    )]
+    pub air_shelf_hz: f32,
+    /// Optional smooth 2nd-order air high-shelf gain (dB, `-18.0..=6.0`, 0.0 = bypass).
+    #[serde(
+        default,
+        skip_serializing_if = "is_zero",
+        serialize_with = "short::scalar"
+    )]
+    pub air_shelf_db: f32,
+}
+
+impl Default for OpenPlateVoicing {
+    fn default() -> Self {
+        OpenPlateVoicing {
+            plate_mix: 0.88,
+            stereo_width: 0.72,
+            stereo_corner_hz: 235.0,
+            t60_lf_s: 0.095,
+            t60_mid_s: 0.060,
+            t60_hf_s: 0.030,
+            lid_mix: 0.35,
+            body_trim_db: 0.0,
+            presence_hz: DEFAULT_OPEN_PLATE_PRESENCE_HZ,
+            presence_db: 0.0,
+            air_shelf_hz: DEFAULT_OPEN_PLATE_AIR_HZ,
+            air_shelf_db: 0.0,
+        }
+    }
+}
+
+impl OpenPlateVoicing {
+    /// Checks every scalar parameter against the shared wire bounds.
+    pub fn validate(&self) -> Result<(), SchemaValidationError> {
+        within("soundboard.open_plate.plate_mix", self.plate_mix, OPEN_PLATE_MIX)?;
+        within(
+            "soundboard.open_plate.stereo_width",
+            self.stereo_width,
+            OPEN_PLATE_STEREO_WIDTH,
+        )?;
+        within(
+            "soundboard.open_plate.stereo_corner_hz",
+            self.stereo_corner_hz,
+            OPEN_PLATE_STEREO_CORNER_HZ,
+        )?;
+        within("soundboard.open_plate.t60_lf_s", self.t60_lf_s, OPEN_PLATE_T60_LF)?;
+        within(
+            "soundboard.open_plate.t60_mid_s",
+            self.t60_mid_s,
+            OPEN_PLATE_T60_MID,
+        )?;
+        within("soundboard.open_plate.t60_hf_s", self.t60_hf_s, OPEN_PLATE_T60_HF)?;
+        within("soundboard.open_plate.lid_mix", self.lid_mix, OPEN_PLATE_LID_MIX)?;
+        within(
+            "soundboard.open_plate.body_trim_db",
+            self.body_trim_db,
+            OPEN_PLATE_TRIM_DB,
+        )?;
+        within(
+            "soundboard.open_plate.presence_hz",
+            self.presence_hz,
+            OPEN_PLATE_PRESENCE_HZ,
+        )?;
+        within(
+            "soundboard.open_plate.presence_db",
+            self.presence_db,
+            OPEN_PLATE_TRIM_DB,
+        )?;
+        within(
+            "soundboard.open_plate.air_shelf_hz",
+            self.air_shelf_hz,
+            OPEN_PLATE_AIR_HZ,
+        )?;
+        within(
+            "soundboard.open_plate.air_shelf_db",
+            self.air_shelf_db,
+            OPEN_PLATE_AIR_DB,
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_open_plate_voicing_is_valid() {
+        assert_eq!(OpenPlateVoicing::default().validate(), Ok(()));
+    }
+
+    #[test]
+    fn out_of_range_and_nan_fields_are_refused() {
+        let mut bad = OpenPlateVoicing::default();
+        bad.plate_mix = 2.0;
+        assert_eq!(
+            bad.validate().unwrap_err().field,
+            "soundboard.open_plate.plate_mix"
+        );
+
+        let mut nan = OpenPlateVoicing::default();
+        nan.air_shelf_db = f32::NAN;
+        assert_eq!(
+            nan.validate().unwrap_err().field,
+            "soundboard.open_plate.air_shelf_db"
+        );
+    }
+}

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["engine", "ffi", "tuner", "forensics"]
+members = ["engine", "ffi", "tuner", "forensics", "schema"]
 # `forensics/` is a member so that it shares the lockfile, the profiles and the
 # path dependencies — but it is not a *default* member, so plain `cargo build`,
 # `cargo test` and `cargo clippy` at the root never compile it. (An explicit
@@ -9,7 +9,7 @@ members = ["engine", "ffi", "tuner", "forensics"]
 # reproducibility record behind `DECISIONS.md`: one-shot instruments that were
 # run once, printed a table into an item, and are kept so the item can be
 # re-derived. Build it on purpose with `cargo build -p forensics`.
-default-members = ["engine", "ffi", "tuner"]
+default-members = ["engine", "ffi", "tuner", "schema"]
 
 [workspace.package]
 version = "0.1.0"

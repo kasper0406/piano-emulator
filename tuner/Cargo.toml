@@ -38,6 +38,7 @@ engine-events = ["dep:piano-emulator"]
 hound = "3.5"
 # Only for `engine-events`; see the dev-dependency note below.
 piano-emulator = { path = "../engine", optional = true }
+piano-emulator-schema = { path = "../schema" }
 claxon = "0.4"
 rubato = "0.15"
 rustfft = "6"

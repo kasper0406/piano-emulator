@@ -64,10 +64,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// the library dynamically should compare it against `pe_abi_version` before
 /// calling anything else.
 ///
-/// 3 added `pe_set_output_level` and `pe_output_level`. Nothing that existed
-/// at 2 changed meaning, but a header that declares a function the library does
-/// not have is exactly the mismatch this number is for (`DECISIONS.md` 533).
-pub const PE_ABI_VERSION: u32 = 3;
+/// 3 added `pe_set_output_level` and `pe_output_level`.
+/// 4 added `PE_EVENT_ALL_NOTES_OFF`, `PE_EVENT_ALL_SOUND_OFF`,
+/// `pe_timed_event_t`, and `pe_render_events` for unified host/engine event
+/// scheduling across 44.1 / 48 / 96 kHz.
+pub const PE_ABI_VERSION: u32 = 4;
 
 /// The engine's own sample rate, in Hz. A host running at exactly this rate
 /// gets the resampler bypassed and is sample-for-sample what the offline
@@ -164,6 +165,18 @@ pub enum pe_event_kind {
     /// Everything up, everything silent, immediately. Not a reset of the
     /// instrument's clock — see `pe_reset`.
     PE_EVENT_ALL_OFF = 6,
+    /// MIDI CC 123 (All Notes Off): release every currently held key while
+    /// preserving active sustain, sostenuto, and una corda pedals.
+    PE_EVENT_ALL_NOTES_OFF = 7,
+    /// MIDI CC 120 (All Sound Off): immediately silence all sounding audio
+    /// while preserving active pedal positions.
+    PE_EVENT_ALL_SOUND_OFF = 8,
+    /// Master output level change in dB (`value`), clamped to
+    /// `PE_OUTPUT_LEVEL_MIN_DB..=PE_OUTPUT_LEVEL_MAX_DB`. Scheduled on the
+    /// engine timeline so mid-block trim automation does not split 48 kHz
+    /// engine blocks. Ignored by `pe_post_event` (use `pe_set_output_level`
+    /// for out-of-band updates).
+    PE_EVENT_OUTPUT_LEVEL = 9,
 }
 
 /// One event, passed by value. 16 bytes, no padding, no pointers: it can be
@@ -182,8 +195,46 @@ pub struct pe_event_t {
     /// MIDI velocity in either of `PE_MAX_VELOCITY`'s two lanes; anything
     /// above it is clamped.
     pub vel: u32,
-    /// Pedal position, 0.0..=1.0. Ignored by the key events.
+    /// Pedal position (`0.0..=1.0`) or output level in dB for
+    /// `PE_EVENT_OUTPUT_LEVEL`. Ignored by key and panic events.
     pub value: f32,
+}
+
+/// One timestamped host event passed to `pe_render_events`. 20 bytes, 4-byte
+/// aligned, no padding, no pointers.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[allow(non_camel_case_types)]
+pub struct pe_timed_event_t {
+    /// Host-frame offset within the current render call (`0..frames`).
+    /// Values `>= frames` are clamped to `frames`.
+    pub frame_offset: u32,
+    /// The event to apply at `frame_offset`.
+    pub event: pe_event_t,
+}
+
+fn clamp_level_db(level_db: f32) -> f32 {
+    let clamped = level_db.clamp(PE_OUTPUT_LEVEL_MIN_DB, PE_OUTPUT_LEVEL_MAX_DB);
+    if clamped == 0.0 {
+        0.0
+    } else {
+        clamped
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ScheduledAction {
+    Event(Event),
+    OutputLevelDb(f32),
+}
+
+impl ScheduledAction {
+    fn is_hard_silence(self) -> bool {
+        matches!(
+            self,
+            ScheduledAction::Event(Event::AllOff | Event::AllSoundOff)
+        )
+    }
 }
 
 impl pe_event_t {
@@ -218,8 +269,204 @@ impl pe_event_t {
                 Event::Pedal(PedalEvent::UnaCorda(value()? != 0.0))
             }
             k if k == pe_event_kind::PE_EVENT_ALL_OFF as u32 => Event::AllOff,
+            k if k == pe_event_kind::PE_EVENT_ALL_NOTES_OFF as u32 => Event::AllNotesOff,
+            k if k == pe_event_kind::PE_EVENT_ALL_SOUND_OFF as u32 => Event::AllSoundOff,
             _ => return None,
         })
+    }
+
+    fn to_action(self) -> Option<ScheduledAction> {
+        if self.kind == pe_event_kind::PE_EVENT_OUTPUT_LEVEL as u32 {
+            return self
+                .value
+                .is_finite()
+                .then(|| ScheduledAction::OutputLevelDb(clamp_level_db(self.value)));
+        }
+        self.to_event().map(ScheduledAction::Event)
+    }
+}
+
+/// Capacity of the audio thread's pre-allocated engine-timeline heap and batch
+/// staging buffer. Allocated once in `pe_create`; never grows or reallocates
+/// on the audio path.
+const SCHEDULED_EVENT_CAPACITY: usize = 4096;
+
+#[derive(Clone, Copy)]
+struct ScheduledItem {
+    engine_frame: u64,
+    seq: u64,
+    action: ScheduledAction,
+}
+
+impl ScheduledItem {
+    #[inline]
+    fn key(self) -> (u64, u64) {
+        (self.engine_frame, self.seq)
+    }
+}
+
+/// Fixed-capacity binary min-heap ordered by `(engine_frame, seq)`.
+///
+/// Guarantees O(log N) worst-case insertion and extraction, zero audio-thread
+/// allocations, and strict FIFO stability for equal timestamps.
+struct EventHeap {
+    buf: Box<[ScheduledItem]>,
+    len: usize,
+}
+
+impl EventHeap {
+    fn new(capacity: usize) -> Self {
+        EventHeap {
+            buf: vec![
+                ScheduledItem {
+                    engine_frame: 0,
+                    seq: 0,
+                    action: ScheduledAction::Event(Event::AllOff),
+                };
+                capacity
+            ]
+            .into_boxed_slice(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn is_full(&self) -> bool {
+        self.len == self.buf.len()
+    }
+
+    #[inline]
+    fn remaining_capacity(&self) -> usize {
+        self.buf.len() - self.len
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<ScheduledItem> {
+        if self.len == 0 {
+            None
+        } else {
+            Some(self.buf[0])
+        }
+    }
+
+    fn push(&mut self, item: ScheduledItem) -> bool {
+        if self.len == self.buf.len() {
+            return false;
+        }
+        let mut idx = self.len;
+        self.buf[idx] = item;
+        self.len += 1;
+        while idx > 0 {
+            let parent = (idx - 1) / 2;
+            if self.buf[parent].key() <= self.buf[idx].key() {
+                break;
+            }
+            self.buf.swap(parent, idx);
+            idx = parent;
+        }
+        true
+    }
+
+    fn pop(&mut self) -> Option<ScheduledItem> {
+        if self.len == 0 {
+            return None;
+        }
+        let root = self.buf[0];
+        self.len -= 1;
+        if self.len > 0 {
+            self.buf[0] = self.buf[self.len];
+            let mut idx = 0;
+            loop {
+                let left = 2 * idx + 1;
+                if left >= self.len {
+                    break;
+                }
+                let right = left + 1;
+                let smallest = if right < self.len && self.buf[right].key() < self.buf[left].key() {
+                    right
+                } else {
+                    left
+                };
+                if self.buf[idx].key() <= self.buf[smallest].key() {
+                    break;
+                }
+                self.buf.swap(idx, smallest);
+                idx = smallest;
+            }
+        }
+        Some(root)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BatchItem {
+    offset: u64,
+    input_idx: usize,
+    action: ScheduledAction,
+}
+
+impl BatchItem {
+    #[inline]
+    fn key(self) -> (u64, usize) {
+        (self.offset, self.input_idx)
+    }
+}
+
+/// In-place allocation-free stable sort by `(offset, input_idx)`.
+///
+/// O(N) fast path when the caller's batch is already ordered (the common AUv3
+/// and MIDI case); O(N log N) worst-case heapsort for arbitrary unsorted input.
+fn sort_batch_stable(items: &mut [BatchItem]) {
+    let n = items.len();
+    if n <= 1 {
+        return;
+    }
+    if items.windows(2).all(|w| w[0].key() <= w[1].key()) {
+        return;
+    }
+    // Build max-heap.
+    let mut start = n / 2;
+    while start > 0 {
+        start -= 1;
+        sift_down_max(items, start, n);
+    }
+    // Extract elements from max-heap into sorted suffix.
+    let mut end = n;
+    while end > 1 {
+        end -= 1;
+        items.swap(0, end);
+        sift_down_max(items, 0, end);
+    }
+}
+
+#[inline]
+fn sift_down_max(items: &mut [BatchItem], mut root: usize, len: usize) {
+    loop {
+        let left = 2 * root + 1;
+        if left >= len {
+            break;
+        }
+        let right = left + 1;
+        let largest = if right < len && items[right].key() > items[left].key() {
+            right
+        } else {
+            left
+        };
+        if items[root].key() >= items[largest].key() {
+            break;
+        }
+        items.swap(root, largest);
+        root = largest;
     }
 }
 
@@ -228,6 +475,24 @@ impl pe_event_t {
 struct Audio {
     engine: Engine,
     boundary: Boundary,
+    /// Host rate this audio context renders at.
+    host_sample_rate: f64,
+    /// Exact host frames emitted since create / load / reset / hard silence.
+    host_frames: u64,
+    /// Exact 48 kHz engine frames pulled from `engine.process` since create /
+    /// load / reset / hard silence.
+    engine_frames: u64,
+    /// High-water mark of scheduled `engine_frame`s so recomputing lead while
+    /// consuming cached sinc output never places a later event before an
+    /// already-pending earlier event.
+    last_scheduled_engine: u64,
+    /// Monotonic sequence counter for FIFO tie-breaking in `EventHeap`.
+    next_seq: u64,
+    /// Pre-allocated timeline min-heap for `pe_render_events`.
+    scheduled: EventHeap,
+    /// Pre-allocated staging buffer for copying and sorting incoming batches
+    /// before output buffers are mutably borrowed.
+    batch: Box<[BatchItem]>,
     /// The output level, in dB, last handed to `engine`. Compared with
     /// `pe_engine::level_db` at the top of every render.
     level_db: f32,
@@ -236,6 +501,563 @@ struct Audio {
     /// than ramped: there is nothing sounding to click, and a host that sets
     /// its level and then plays gets the level from the first sample.
     started: bool,
+}
+
+impl Audio {
+    fn reset_timeline(&mut self, keep_started: bool) {
+        self.boundary.reset();
+        self.scheduled.clear();
+        self.host_frames = 0;
+        self.engine_frames = 0;
+        self.last_scheduled_engine = 0;
+        if !keep_started {
+            self.started = false;
+        }
+    }
+
+    #[inline]
+    fn alloc_seq(&mut self) -> u64 {
+        let s = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        s
+    }
+
+    /// Converts a host-rate frame position to the corresponding 48 kHz engine
+    /// frame using exact rational arithmetic whenever `host_sample_rate` is an
+    /// exact integer (all standard audio rates: 44.1, 48, 88.2, 96, 192 kHz).
+    #[inline]
+    fn host_to_engine_ceil(&self, host_frame: u64) -> u64 {
+        let rate = self.host_sample_rate;
+        if rate.fract() == 0.0 && rate >= 1.0 && rate <= u64::MAX as f64 {
+            let den = rate as u128;
+            let num = (host_frame as u128) * (PE_ENGINE_SAMPLE_RATE as u128);
+            num.div_ceil(den) as u64
+        } else {
+            ((host_frame as f64) * (PE_ENGINE_SAMPLE_RATE as f64 / rate)).ceil() as u64
+        }
+    }
+
+    #[inline]
+    fn floor_engine(&self) -> u64 {
+        self.engine_frames.max(self.last_scheduled_engine)
+    }
+
+    #[inline]
+    fn current_lead(&self, base_host: u64) -> u64 {
+        match self.boundary {
+            Boundary::Bypass => 0,
+            Boundary::Sinc(_) => self
+                .engine_frames
+                .saturating_sub(self.host_to_engine_ceil(base_host)),
+        }
+    }
+
+    #[inline]
+    fn map_host_to_engine_frame(&self, abs_host: u64, lead: u64, floor: u64) -> u64 {
+        match self.boundary {
+            Boundary::Bypass => {
+                // Exact 128-frame engine block containing `abs_host`
+                // (`DECISIONS.md` 55), never backwards.
+                let block_start = abs_host - (abs_host % BLOCK as u64);
+                block_start.max(floor)
+            }
+            Boundary::Sinc(_) => self
+                .host_to_engine_ceil(abs_host)
+                .saturating_add(lead)
+                .max(floor),
+        }
+    }
+
+    fn apply_action(&mut self, action: ScheduledAction, level_db_atomic: &AtomicU32) {
+        match action {
+            ScheduledAction::Event(ev) => {
+                if matches!(ev, Event::AllOff | Event::AllSoundOff | Event::AllNotesOff) {
+                    // Drain any older UI/main-thread SPSC events before a
+                    // synchronous panic so a previously posted note cannot
+                    // fire after the panic executes.
+                    self.engine.drain_queued_events();
+                }
+                self.engine.handle_event(ev);
+            }
+            ScheduledAction::OutputLevelDb(db) => {
+                if db.to_bits() != self.level_db.to_bits() {
+                    if self.started {
+                        self.engine.set_output_level_db(db);
+                    } else {
+                        self.engine.set_output_level_db_now(db);
+                    }
+                    self.level_db = db;
+                }
+                level_db_atomic.store(db.to_bits(), Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Pushes `item` into the min-heap. If the heap is full, evicts and
+    /// applies the earliest item (preserving causal and FIFO order) rather
+    /// than executing a trailing panic or note-off ahead of earlier events.
+    fn push_ordered(&mut self, item: ScheduledItem, level_db_atomic: &AtomicU32) {
+        self.last_scheduled_engine = self.last_scheduled_engine.max(item.engine_frame);
+        if self.scheduled.is_full() {
+            if let Some(front) = self.scheduled.peek() {
+                if front.key() <= item.key() {
+                    let earliest = self.scheduled.pop().unwrap();
+                    self.apply_action(earliest.action, level_db_atomic);
+                    let _ = self.scheduled.push(item);
+                    return;
+                }
+            }
+            self.apply_action(item.action, level_db_atomic);
+        } else {
+            let _ = self.scheduled.push(item);
+        }
+    }
+
+    fn drain_due(&mut self, level_db_atomic: &AtomicU32) {
+        while let Some(front) = self.scheduled.peek() {
+            if front.engine_frame <= self.engine_frames {
+                let item = self.scheduled.pop().unwrap();
+                self.apply_action(item.action, level_db_atomic);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn drain_all_scheduled(&mut self, level_db_atomic: &AtomicU32) {
+        while let Some(item) = self.scheduled.pop() {
+            self.apply_action(item.action, level_db_atomic);
+        }
+    }
+
+    /// Advances host rendering up to `target_offset` (or the absolute 128-frame
+    /// engine block start containing `target_offset` on 48 kHz `Bypass` when
+    /// `!exact`) so already-queued earlier events drain before a large group
+    /// is applied.
+    fn advance_for_offset(
+        &mut self,
+        l: &mut [f32],
+        r: &mut [f32],
+        pos: &mut usize,
+        target_offset: usize,
+        exact: bool,
+        level_db_atomic: &AtomicU32,
+    ) {
+        let clamped = target_offset.min(l.len());
+        let flush_to = if exact || !matches!(self.boundary, Boundary::Bypass) {
+            clamped
+        } else if clamped <= *pos {
+            *pos
+        } else {
+            let abs_target = self.host_frames.saturating_add((clamped - *pos) as u64);
+            let abs_block_start = abs_target - (abs_target % BLOCK as u64);
+            let delta = abs_block_start.saturating_sub(self.host_frames) as usize;
+            (*pos).saturating_add(delta).min(clamped)
+        };
+        if flush_to > *pos {
+            self.render_audio_span(&mut l[*pos..flush_to], &mut r[*pos..flush_to], level_db_atomic);
+            *pos = flush_to;
+        }
+    }
+
+    /// Enqueues a sorted non-silence slice `self.batch[start..end]`, advancing
+    /// `pos` on demand if the heap would otherwise overflow so future events
+    /// are never executed early. Sequence numbers are assigned in sorted order
+    /// so quantization ties preserve host-offset order.
+    fn enqueue_sorted_batch_range(
+        &mut self,
+        l: &mut [f32],
+        r: &mut [f32],
+        pos: &mut usize,
+        start: usize,
+        end: usize,
+        level_db_atomic: &AtomicU32,
+    ) {
+        if start >= end {
+            return;
+        }
+        if (end - start) <= self.scheduled.remaining_capacity() {
+            let base_host = self.host_frames;
+            let floor = self.floor_engine();
+            let lead = self.current_lead(base_host);
+            let seg_pos = *pos as u64;
+            for i in start..end {
+                let b = self.batch[i];
+                let local_off = b.offset.saturating_sub(seg_pos);
+                let abs_host = base_host.saturating_add(local_off);
+                let target_engine = self.map_host_to_engine_frame(abs_host, lead, floor);
+                let seq = self.alloc_seq();
+                self.push_ordered(
+                    ScheduledItem {
+                        engine_frame: target_engine,
+                        seq,
+                        action: b.action,
+                    },
+                    level_db_atomic,
+                );
+            }
+            return;
+        }
+
+        // Heap cannot fit the entire range at once: group by host offset and
+        // render audio up to each overflowing offset first so events never
+        // fire before their timestamp.
+        let mut g = start;
+        while g < end {
+            let off = self.batch[g].offset;
+            let mut g_end = g + 1;
+            while g_end < end && self.batch[g_end].offset == off {
+                g_end += 1;
+            }
+            if (g_end - g) > self.scheduled.remaining_capacity() {
+                self.advance_for_offset(l, r, pos, off as usize, false, level_db_atomic);
+            }
+            let base_host = self.host_frames;
+            let floor = self.floor_engine();
+            let lead = self.current_lead(base_host);
+            let local_off = off.saturating_sub(*pos as u64);
+            let target_engine =
+                self.map_host_to_engine_frame(base_host.saturating_add(local_off), lead, floor);
+            for i in g..g_end {
+                let b = self.batch[i];
+                if target_engine <= self.engine_frames && self.scheduled.is_empty() {
+                    self.last_scheduled_engine = self.last_scheduled_engine.max(target_engine);
+                    self.apply_action(b.action, level_db_atomic);
+                } else if target_engine <= self.engine_frames {
+                    self.drain_due(level_db_atomic);
+                    if self.scheduled.is_empty() {
+                        self.last_scheduled_engine = self.last_scheduled_engine.max(target_engine);
+                        self.apply_action(b.action, level_db_atomic);
+                    } else {
+                        let seq = self.alloc_seq();
+                        self.push_ordered(
+                            ScheduledItem {
+                                engine_frame: target_engine,
+                                seq,
+                                action: b.action,
+                            },
+                            level_db_atomic,
+                        );
+                    }
+                } else {
+                    let seq = self.alloc_seq();
+                    self.push_ordered(
+                        ScheduledItem {
+                            engine_frame: target_engine,
+                            seq,
+                            action: b.action,
+                        },
+                        level_db_atomic,
+                    );
+                }
+            }
+            g = g_end;
+        }
+    }
+
+    fn render_audio_span(&mut self, l: &mut [f32], r: &mut [f32], level_db_atomic: &AtomicU32) {
+        if l.is_empty() {
+            self.drain_due(level_db_atomic);
+            return;
+        }
+        let frames = l.len() as u64;
+        let engine = &mut self.engine;
+        let scheduled = &mut self.scheduled;
+        let engine_frames = &mut self.engine_frames;
+        let level_db = &mut self.level_db;
+        let started = &mut self.started;
+        self.boundary.render(
+            &mut |in_l: &mut [f32], in_r: &mut [f32]| {
+                let needed = in_l.len();
+                let mut done = 0usize;
+                while done < needed {
+                    while let Some(front) = scheduled.peek() {
+                        if front.engine_frame <= *engine_frames {
+                            let item = scheduled.pop().unwrap();
+                            match item.action {
+                                ScheduledAction::Event(ev) => {
+                                    if matches!(
+                                        ev,
+                                        Event::AllOff | Event::AllSoundOff | Event::AllNotesOff
+                                    ) {
+                                        engine.drain_queued_events();
+                                    }
+                                    engine.handle_event(ev);
+                                }
+                                ScheduledAction::OutputLevelDb(db) => {
+                                    if db.to_bits() != level_db.to_bits() {
+                                        if *started {
+                                            engine.set_output_level_db(db);
+                                        } else {
+                                            engine.set_output_level_db_now(db);
+                                        }
+                                        *level_db = db;
+                                    }
+                                    level_db_atomic.store(db.to_bits(), Ordering::Relaxed);
+                                }
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    let until_next = match scheduled.peek() {
+                        Some(next) => {
+                            let delta = next.engine_frame.saturating_sub(*engine_frames);
+                            usize::try_from(delta).unwrap_or(usize::MAX)
+                        }
+                        None => needed - done,
+                    };
+                    let step = until_next.min(needed - done);
+                    engine.process(&mut in_l[done..done + step], &mut in_r[done..done + step]);
+                    *started = true;
+                    *engine_frames = engine_frames.saturating_add(step as u64);
+                    done += step;
+                }
+            },
+            l,
+            r,
+        );
+        self.host_frames = self.host_frames.saturating_add(frames);
+    }
+
+    /// Processes a sorted window `self.batch[..count]` against `l`/`r`
+    /// starting from `*pos`. When `render_to_end` is true, renders through
+    /// `l.len()` after the last event; otherwise advances to `window_end`
+    /// (aligned on `Bypass`) so the heap drains before the next window.
+    fn render_staged_window(
+        &mut self,
+        l: &mut [f32],
+        r: &mut [f32],
+        pos: &mut usize,
+        count: usize,
+        window_end: Option<usize>,
+        level_db_atomic: &AtomicU32,
+    ) {
+        let total_frames = l.len();
+        let mut idx = 0usize;
+
+        while idx < count {
+            let cut = (idx..count).find(|&i| self.batch[i].action.is_hard_silence());
+            match cut {
+                None => {
+                    self.enqueue_sorted_batch_range(l, r, pos, idx, count, level_db_atomic);
+                    idx = count;
+                }
+                Some(cut_idx) => {
+                    let cut_offset = (self.batch[cut_idx].offset as usize).min(total_frames);
+                    self.enqueue_sorted_batch_range(l, r, pos, idx, cut_idx, level_db_atomic);
+                    if cut_offset > *pos {
+                        self.render_audio_span(
+                            &mut l[*pos..cut_offset],
+                            &mut r[*pos..cut_offset],
+                            level_db_atomic,
+                        );
+                        *pos = cut_offset;
+                    }
+                    // Drain prior queued events (preserving e.g. sustain before
+                    // CC120), apply hard silence (which also drains SPSC UI
+                    // events), and flush the sinc boundary.
+                    self.drain_all_scheduled(level_db_atomic);
+                    let silence = self.batch[cut_idx].action;
+                    self.apply_action(silence, level_db_atomic);
+                    self.reset_timeline(false);
+                    idx = cut_idx + 1;
+                }
+            }
+        }
+
+        match window_end {
+            None => {
+                if *pos < total_frames || (total_frames == 0) {
+                    self.render_audio_span(&mut l[*pos..], &mut r[*pos..], level_db_atomic);
+                    *pos = total_frames;
+                }
+            }
+            Some(end_off) => {
+                self.advance_for_offset(l, r, pos, end_off, false, level_db_atomic);
+            }
+        }
+    }
+
+    /// Allocation-free windowed sweep for callers passing
+    /// `> SCHEDULED_EVENT_CAPACITY` events in one call (arbitrary order,
+    /// already verified disjoint from `l`/`r`). Preserves exact host-offset
+    /// order, exact hard-silence boundary flushing, and never fires future
+    /// events early.
+    fn render_large_batch(
+        &mut self,
+        l: &mut [f32],
+        r: &mut [f32],
+        timed: &[pe_timed_event_t],
+        level_db_atomic: &AtomicU32,
+    ) {
+        let total_frames = l.len();
+        let total_u64 = total_frames as u64;
+        let mut pos = 0usize;
+        let mut min_off = 0u64;
+
+        loop {
+            let mut next_off = u64::MAX;
+            let mut remaining = 0usize;
+            for te in timed {
+                if te.event.to_action().is_some() {
+                    let off = (te.frame_offset as u64).min(total_u64);
+                    if off >= min_off {
+                        remaining += 1;
+                        if off < next_off {
+                            next_off = off;
+                        }
+                    }
+                }
+            }
+            if next_off == u64::MAX {
+                break;
+            }
+
+            let mut at_next = 0usize;
+            let mut has_hard_silence_at_next = false;
+            for te in timed {
+                if let Some(action) = te.event.to_action() {
+                    let off = (te.frame_offset as u64).min(total_u64);
+                    if off == next_off {
+                        at_next += 1;
+                        if action.is_hard_silence() {
+                            has_hard_silence_at_next = true;
+                        }
+                    }
+                }
+            }
+
+            if at_next > SCHEDULED_EVENT_CAPACITY {
+                // More than 4096 events share the exact same host offset
+                // `next_off`: advance audio up to `next_off` first, then
+                // stream all events at `next_off` in original input order.
+                self.advance_for_offset(
+                    l,
+                    r,
+                    &mut pos,
+                    next_off as usize,
+                    has_hard_silence_at_next,
+                    level_db_atomic,
+                );
+                for te in timed {
+                    let Some(action) = te.event.to_action() else {
+                        continue;
+                    };
+                    let off = (te.frame_offset as u64).min(total_u64);
+                    if off != next_off {
+                        continue;
+                    }
+                    if action.is_hard_silence() {
+                        if (next_off as usize) > pos {
+                            self.render_audio_span(
+                                &mut l[pos..next_off as usize],
+                                &mut r[pos..next_off as usize],
+                                level_db_atomic,
+                            );
+                            pos = next_off as usize;
+                        }
+                        self.drain_all_scheduled(level_db_atomic);
+                        self.apply_action(action, level_db_atomic);
+                        self.reset_timeline(false);
+                    } else {
+                        let base_host = self.host_frames;
+                        let floor = self.floor_engine();
+                        let lead = self.current_lead(base_host);
+                        let local_off = off.saturating_sub(pos as u64);
+                        let target_engine = self.map_host_to_engine_frame(
+                            base_host.saturating_add(local_off),
+                            lead,
+                            floor,
+                        );
+                        if target_engine <= self.engine_frames {
+                            self.drain_due(level_db_atomic);
+                            if self.scheduled.is_empty() {
+                                self.last_scheduled_engine =
+                                    self.last_scheduled_engine.max(target_engine);
+                                self.apply_action(action, level_db_atomic);
+                                continue;
+                            }
+                        }
+                        let seq = self.alloc_seq();
+                        self.push_ordered(
+                            ScheduledItem {
+                                engine_frame: target_engine,
+                                seq,
+                                action,
+                            },
+                            level_db_atomic,
+                        );
+                    }
+                }
+                if next_off == total_u64 {
+                    break;
+                }
+                min_off = next_off + 1;
+            } else {
+                // Find the largest `upper_off >= next_off` whose events fit in
+                // `self.batch` (`<= SCHEDULED_EVENT_CAPACITY`).
+                let upper_off = if remaining <= SCHEDULED_EVENT_CAPACITY {
+                    total_u64
+                } else {
+                    let mut lo = next_off;
+                    let mut hi = total_u64;
+                    while lo < hi {
+                        let mid = lo + (hi - lo).div_ceil(2);
+                        let mut cnt = 0usize;
+                        for te in timed {
+                            if te.event.to_action().is_some() {
+                                let off = (te.frame_offset as u64).min(total_u64);
+                                if off >= next_off && off <= mid {
+                                    cnt += 1;
+                                }
+                            }
+                        }
+                        if cnt <= SCHEDULED_EVENT_CAPACITY {
+                            lo = mid;
+                        } else {
+                            hi = mid - 1;
+                        }
+                    }
+                    lo
+                };
+
+                let mut staged = 0usize;
+                for (idx, te) in timed.iter().enumerate() {
+                    let Some(action) = te.event.to_action() else {
+                        continue;
+                    };
+                    let off = (te.frame_offset as u64).min(total_u64);
+                    if off >= next_off && off <= upper_off {
+                        self.batch[staged] = BatchItem {
+                            offset: off,
+                            input_idx: idx,
+                            action,
+                        };
+                        staged += 1;
+                    }
+                }
+                sort_batch_stable(&mut self.batch[..staged]);
+                let is_last = upper_off == total_u64;
+                self.render_staged_window(
+                    l,
+                    r,
+                    &mut pos,
+                    staged,
+                    if is_last { None } else { Some(upper_off as usize) },
+                    level_db_atomic,
+                );
+                if is_last {
+                    break;
+                }
+                min_off = upper_off + 1;
+            }
+        }
+
+        if pos < total_frames || total_frames == 0 {
+            self.render_audio_span(&mut l[pos..], &mut r[pos..], level_db_atomic);
+        }
+    }
 }
 
 /// An engine, its boundary resampler and its preset. Opaque to C.
@@ -283,6 +1105,21 @@ impl pe_engine {
             audio: UnsafeCell::new(Audio {
                 engine,
                 boundary,
+                host_sample_rate,
+                host_frames: 0,
+                engine_frames: 0,
+                last_scheduled_engine: 0,
+                next_seq: 0,
+                scheduled: EventHeap::new(SCHEDULED_EVENT_CAPACITY * 2),
+                batch: vec![
+                    BatchItem {
+                        offset: 0,
+                        input_idx: 0,
+                        action: ScheduledAction::Event(Event::AllOff),
+                    };
+                    SCHEDULED_EVENT_CAPACITY
+                ]
+                .into_boxed_slice(),
                 level_db: 0.0,
                 started: false,
             }),
@@ -433,8 +1270,7 @@ pub unsafe extern "C" fn pe_reset(engine: *mut pe_engine) {
         // in the FIFO is silence too.
         let mut discard = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
         audio.engine.process(&mut discard.0, &mut discard.1);
-        audio.boundary.reset();
-        audio.started = false;
+        audio.reset_timeline(false);
     });
 }
 
@@ -496,8 +1332,7 @@ pub unsafe extern "C" fn pe_load_preset_toml(
         let audio = state.audio();
         audio.engine = new_engine;
         audio.level_db = level_db;
-        audio.started = false;
-        audio.boundary.reset();
+        audio.reset_timeline(false);
         *state.sender.get() = new_sender;
         *state.preset_toml.get() = preset.to_toml();
         state.set_error("");
@@ -552,67 +1387,157 @@ pub unsafe extern "C" fn pe_render(
     right: *mut f32,
     frames: u32,
 ) {
+    pe_render_events(engine, left, right, frames, std::ptr::null(), 0);
+}
+
+/// Renders `frames` host-rate frames while scheduling `event_count`
+/// timestamped host events against the engine's 48 kHz timeline before any
+/// resampler output chunk is pulled.
+///
+/// At 48 kHz this applies events on the engine's exact 128-frame block grid
+/// (`DECISIONS.md` 55), bit-identical to `Engine::process`. At non-48 kHz
+/// rates (`44.1`, `96 kHz`, etc.) every event's `frame_offset` is mapped onto
+/// the 48 kHz source timeline using exact rational arithmetic with causal
+/// render-ahead compensation, preserving event separation without
+/// resampler-chunk collapse and starting offset-zero events immediately on a
+/// fresh engine.
+///
+/// `events` may be null when `event_count == 0`. Allocation-free, lock-free,
+/// syscall-free.
+///
+/// **Thread: audio.** Never call concurrently with itself or with any
+/// main-thread entry point.
+///
+/// # Safety
+/// `engine` must be live; when `frames > 0`, `left` and `right` must be
+/// non-overlapping writable buffers of `frames` floats; when `event_count > 0`
+/// and `events` is non-null, `events` must point to `event_count` readable
+/// `pe_timed_event_t` values that do not overlap `left` or `right`.
+#[no_mangle]
+pub unsafe extern "C" fn pe_render_events(
+    engine: *mut pe_engine,
+    left: *mut f32,
+    right: *mut f32,
+    frames: u32,
+    events: *const pe_timed_event_t,
+    event_count: usize,
+) {
     guard((), || {
         let Some(state) = engine.as_ref() else {
             return;
         };
-        if frames == 0 || left.is_null() || right.is_null() {
-            return;
-        }
+        let (has_events, ev_bytes) = if event_count == 0 || events.is_null() {
+            (false, 0usize)
+        } else {
+            let Some(bytes) = event_count.checked_mul(std::mem::size_of::<pe_timed_event_t>())
+            else {
+                return;
+            };
+            if bytes > isize::MAX as usize {
+                return;
+            }
+            (true, bytes)
+        };
+
+        let ranges_overlap = |a: usize, a_len: usize, b: usize, b_len: usize| -> bool {
+            if a_len == 0 || b_len == 0 {
+                return false;
+            }
+            match (a.checked_add(a_len), b.checked_add(b_len)) {
+                (Some(a_end), Some(b_end)) => a < b_end && b < a_end,
+                _ => true,
+            }
+        };
+
         let n = frames as usize;
-        let Some(byte_len) = n.checked_mul(std::mem::size_of::<f32>()) else {
-            return;
-        };
-        if byte_len > isize::MAX as usize {
-            return;
-        }
-        // Overlapping `left` and `right` buffers would create aliasing
-        // `&mut [f32]` references.
-        let l_addr = left as usize;
-        let r_addr = right as usize;
-        let overlaps = match (l_addr.checked_add(byte_len), r_addr.checked_add(byte_len)) {
-            (Some(l_end), Some(r_end)) => l_addr < r_end && r_addr < l_end,
-            _ => true,
-        };
-        if overlaps {
-            // A contract violation, but leaving the host's buffer as it was
-            // would play whatever it last held (often the previous block, on
-            // a loop). Silence it instead; raw writes, so no aliasing `&mut`.
-            std::ptr::write_bytes(left, 0, n);
-            std::ptr::write_bytes(right, 0, n);
-            return;
-        }
-        let _ = FLUSH_TO_ZERO.try_with(|set| {
-            if !set.get() {
-                enable_flush_to_zero();
-                set.set(true);
+        if n > 0 {
+            if left.is_null() || right.is_null() {
+                return;
             }
-        });
-        let l = std::slice::from_raw_parts_mut(left, n);
-        let r = std::slice::from_raw_parts_mut(right, n);
-        let Audio {
-            engine,
-            boundary,
-            level_db,
-            started,
-        } = state.audio();
-        // One relaxed load per render: the level is a single value with no
-        // other memory hanging off it, so there is nothing to order.
+            let Some(byte_len) = n.checked_mul(std::mem::size_of::<f32>()) else {
+                return;
+            };
+            if byte_len > isize::MAX as usize {
+                return;
+            }
+            let l_addr = left as usize;
+            let r_addr = right as usize;
+            let ev_addr = events as usize;
+            let lr_overlap = ranges_overlap(l_addr, byte_len, r_addr, byte_len);
+            let ev_overlaps_out = has_events
+                && event_count > SCHEDULED_EVENT_CAPACITY
+                && (ranges_overlap(ev_addr, ev_bytes, l_addr, byte_len)
+                    || ranges_overlap(ev_addr, ev_bytes, r_addr, byte_len));
+            if lr_overlap || ev_overlaps_out {
+                // A contract violation, but leaving the host's buffer as it was
+                // would play whatever it last held (often the previous block, on
+                // a loop). Silence it instead; raw writes, so no aliasing `&mut`.
+                std::ptr::write_bytes(left, 0, n);
+                std::ptr::write_bytes(right, 0, n);
+                return;
+            }
+            let _ = FLUSH_TO_ZERO.try_with(|set| {
+                if !set.get() {
+                    enable_flush_to_zero();
+                    set.set(true);
+                }
+            });
+        }
+
+        let audio = state.audio();
+        // Sync out-of-band output level set by `pe_set_output_level`.
         let wanted = state.level_db();
-        if wanted.to_bits() != level_db.to_bits() {
-            if *started {
-                engine.set_output_level_db(wanted);
+        if wanted.to_bits() != audio.level_db.to_bits() {
+            if audio.started {
+                audio.engine.set_output_level_db(wanted);
             } else {
-                engine.set_output_level_db_now(wanted);
+                audio.engine.set_output_level_db_now(wanted);
             }
-            *level_db = wanted;
+            audio.level_db = wanted;
         }
-        *started = true;
-        boundary.render(
-            &mut |l: &mut [f32], r: &mut [f32]| engine.process(l, r),
-            l,
-            r,
-        );
+
+        let frames_u64 = n as u64;
+        if !has_events || event_count <= SCHEDULED_EVENT_CAPACITY {
+            // Stage and sort incoming events BEFORE mutably borrowing `left` /
+            // `right`, so even an overlapping event array cannot alias `&mut`.
+            let mut staged = 0usize;
+            if has_events {
+                let timed = std::slice::from_raw_parts(events, event_count);
+                for (input_idx, te) in timed.iter().enumerate() {
+                    let Some(action) = te.event.to_action() else {
+                        continue;
+                    };
+                    let offset = (te.frame_offset as u64).min(frames_u64);
+                    audio.batch[staged] = BatchItem {
+                        offset,
+                        input_idx,
+                        action,
+                    };
+                    staged += 1;
+                }
+                // `timed` borrow ends here.
+            }
+            sort_batch_stable(&mut audio.batch[..staged]);
+            let mut pos = 0usize;
+            if n == 0 {
+                audio.render_staged_window(&mut [], &mut [], &mut pos, staged, None, &state.level_db);
+            } else {
+                let l = std::slice::from_raw_parts_mut(left, n);
+                let r = std::slice::from_raw_parts_mut(right, n);
+                audio.render_staged_window(l, r, &mut pos, staged, None, &state.level_db);
+            }
+        } else {
+            // Large batch (> 4096 events): already verified disjoint from
+            // `left` / `right` above.
+            let timed = std::slice::from_raw_parts(events, event_count);
+            if n == 0 {
+                audio.render_large_batch(&mut [], &mut [], timed, &state.level_db);
+            } else {
+                let l = std::slice::from_raw_parts_mut(left, n);
+                let r = std::slice::from_raw_parts_mut(right, n);
+                audio.render_large_batch(l, r, timed, &state.level_db);
+            }
+        }
     });
 }
 
@@ -638,19 +1563,70 @@ pub unsafe extern "C" fn pe_event(engine: *mut pe_engine, event: pe_event_t) {
         let Some(state) = engine.as_ref() else {
             return;
         };
-        let Some(event) = event.to_event() else {
+        let Some(action) = event.to_action() else {
             return;
         };
         let audio = state.audio();
-        audio.engine.handle_event(event);
-        if matches!(event, Event::AllOff) {
-            audio.boundary.reset();
-            // Nothing is sounding, so a level change pending for the next
-            // render applies from its first sample, as after `pe_reset` —
-            // and as it does when the same `AllOff` arrives through the
-            // queue, where the render picks the level up before draining it.
-            audio.started = false;
+        // Preserve FIFO order against any scheduled event already due at the
+        // current engine frame before applying this immediate event.
+        if action.is_hard_silence() {
+            audio.drain_all_scheduled(&state.level_db);
+            audio.apply_action(action, &state.level_db);
+            audio.reset_timeline(false);
+        } else if !audio.scheduled.is_empty() {
+            let floor = audio.floor_engine();
+            let seq = audio.alloc_seq();
+            audio.push_ordered(
+                ScheduledItem {
+                    engine_frame: floor,
+                    seq,
+                    action,
+                },
+                &state.level_db,
+            );
+            audio.drain_due(&state.level_db);
+        } else {
+            audio.apply_action(action, &state.level_db);
         }
+    });
+}
+
+/// Silently restores physical pedal positions without triggering pedal-tray
+/// noise, snapping every voice's damper immediately to the restored state.
+///
+/// Intended for AUv3 / host `reset()` and live preset replacement where held
+/// pedals must be re-synchronized onto a freshly reset or swapped engine
+/// without synthesizing a spurious pedal-down thump.
+///
+/// `sustain` is clamped to `0.0..=1.0`; `sostenuto` and `una_corda` treat
+/// `>= 0.5` as down. Non-finite values are treated as `0.0` (up).
+/// Allocation-free, lock-free, syscall-free.
+///
+/// **Thread: audio.**
+///
+/// # Safety
+/// `engine` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn pe_set_pedals_silent(
+    engine: *mut pe_engine,
+    sustain: f32,
+    sostenuto: f32,
+    una_corda: f32,
+) {
+    guard((), || {
+        let Some(state) = engine.as_ref() else {
+            return;
+        };
+        let sus = if sustain.is_finite() {
+            sustain.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let sos = sostenuto.is_finite() && sostenuto >= 0.5;
+        let uc = una_corda.is_finite() && una_corda >= 0.5;
+        let audio = state.audio();
+        audio.drain_due(&state.level_db);
+        audio.engine.set_pedals_silent(sus, sos, uc);
     });
 }
 

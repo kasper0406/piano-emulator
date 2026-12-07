@@ -461,6 +461,18 @@ impl Voice {
         self.damper_target = pedals.damper_amount(self.index, self.held);
     }
 
+    /// Snaps the damper immediately to the current pedal state without felt
+    /// engagement transient (used when silently restoring held pedals onto a
+    /// freshly reset or replaced engine).
+    pub fn snap_dampers(&mut self, pedals: &PedalState) {
+        self.damper_target = pedals.damper_amount(self.index, self.held);
+        self.damper_current = self.damper_target;
+        self.felt_reference = 0.0;
+        self.felt_engage = 0.0;
+        self.felt_seated = false;
+        self.string.snap_damper(self.damper_current);
+    }
+
     /// Renders one block into `out` (overwritten) and accumulates it into
     /// `board` at this voice's stereo position, reading the sympathetic
     /// resonance bus and leaving `out` ready to be fed back into it.

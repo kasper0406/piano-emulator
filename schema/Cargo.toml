@@ -1,0 +1,9 @@
+[package]
+name = "piano-emulator-schema"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Shared preset wire schema types, defaults, and scalar bounds for piano-emulator and piano-tuner"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }

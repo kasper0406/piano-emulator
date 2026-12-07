@@ -40,14 +40,12 @@ pub const F_CUTOFF: f32 = 0.95;
 /// rather than over it.
 pub const OVERSAMPLING: usize = 256;
 
-/// Output frames the resampler is asked for in one call, when the host does not
-/// state a block size worth using instead.
-const FALLBACK_CHUNK: usize = 128;
-
-/// Largest output chunk we will size buffers for. A host asking for more than
-/// this per render still works — [`Boundary::render`] loops — it just does not
-/// get a one-call render.
-const MAX_CHUNK: usize = 8192;
+/// Minimum and maximum host-rate output chunk cached by the sinc resampler.
+/// Keeping the chunk bounded at `<= 64` host frames avoids caching hundreds of
+/// stale output samples across interleaved `pe_render` / `pe_event` calls while
+/// preserving < 1 % CPU load and full -104 dB alias rejection.
+const MIN_SINC_CHUNK: usize = 64;
+const MAX_SINC_CHUNK: usize = 64;
 
 /// A source of engine audio: `Engine::process`, or a test signal.
 pub trait Source {
@@ -112,9 +110,7 @@ impl Boundary {
             return None;
         }
         let ratio = host_sample_rate / SAMPLE_RATE as f64;
-        let chunk = (max_frames as usize)
-            .clamp(1, MAX_CHUNK)
-            .max(FALLBACK_CHUNK);
+        let chunk = (max_frames as usize).clamp(MIN_SINC_CHUNK, MAX_SINC_CHUNK);
         let parameters = SincInterpolationParameters {
             sinc_len: SINC_LEN,
             f_cutoff: F_CUTOFF,

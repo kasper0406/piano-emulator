@@ -248,6 +248,22 @@ impl Engine {
         }
     }
 
+    /// Sets the physical pedal positions directly without triggering pedal-tray
+    /// noise and snaps every voice's damper to the restored position.
+    ///
+    /// Used after [`Engine::reset`] or live preset replacement so a host whose
+    /// sustain pedal is already held down does not synthesize a spurious
+    /// pedal-down thump or damper-lift delay on the first render.
+    pub fn set_pedals_silent(&mut self, sustain: f32, sostenuto: bool, una_corda: bool) {
+        self.pedals.set_sustain(sustain);
+        let held = self.held;
+        self.pedals.set_sostenuto(sostenuto, &held);
+        self.pedals.set_una_corda(una_corda);
+        for v in &mut self.voices {
+            v.snap_dampers(&self.pedals);
+        }
+    }
+
     /// Fires the pedal tray's noise when the sustain pedal crosses the middle,
     /// scaled by how much of the damper rail actually moves.
     ///
@@ -321,6 +337,14 @@ impl Engine {
     /// when the remainder FIFO is flushed.
     pub fn discard_queued_events(&mut self) {
         while self.events.pop().is_ok() {}
+    }
+
+    /// Drains and applies all events currently waiting in the SPSC queue.
+    /// Used before synchronous audio-thread panic events (`AllOff`,
+    /// `AllSoundOff`, `AllNotesOff`) so an older UI-posted note cannot fire
+    /// after the panic has already executed.
+    pub fn drain_queued_events(&mut self) {
+        self.drain_events();
     }
 
     fn drain_events(&mut self) {

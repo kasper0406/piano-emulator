@@ -691,6 +691,7 @@ dependencies = [
  "cpal",
  "hound",
  "midly",
+ "piano-emulator-schema",
  "rtrb",
  "rustfft",
  "serde",
@@ -708,12 +709,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "piano-emulator-schema"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "piano-tuner"
 version = "0.1.0"
 dependencies = [
  "claxon",
  "hound",
  "piano-emulator",
+ "piano-emulator-schema",
  "png",
  "rayon",
  "rubato",
