@@ -2303,10 +2303,18 @@ fn search(
     // point a whole third of a semitone away — 205-245 Hz x3.80 — scores
     // **20.37** and takes the notes' gate from one red to none. A fit that
     // leaves a better point that close to the one it reports has not finished.
+    // `diffuse_coherence` only drives the legacy FDN taps; omit it when the
+    // preset renders through the open-plate radiator so the search never
+    // spends evaluations on an inactive axis.
+    let active_free: Vec<Knob> = free
+        .iter()
+        .copied()
+        .filter(|&k| !(preset.soundboard.open_plate.is_some() && k == Knob::Coherence))
+        .collect();
     for round in 0..SEARCH_ROUNDS {
         let before = score;
-        compass(&objective, &mut best, &mut score, free);
-        polish(&objective, &mut best, &mut score, free);
+        compass(&objective, &mut best, &mut score, &active_free);
+        polish(&objective, &mut best, &mut score, &active_free);
         println!("  round {}: {score:.3} bars out", round + 1);
         if before - score <= SEARCH_EPSILON {
             break;

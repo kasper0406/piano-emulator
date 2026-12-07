@@ -662,30 +662,32 @@ fn c6_still_has_an_aftersound_under_its_fundamental() {
 /// (`DECISIONS.md` 228).
 #[test]
 fn the_strike_lands_at_the_level_it_always_did() {
-    // Pinned v2 strike peak levels (dBFS) across the compass and velocity range
-    // (`Preset::default()`), held within ±0.5 dB.
-    const PINNED_V2: [(u8, u16, f64); 18] = [
-        (21, 40, -48.89),
-        (21, 90, -36.57),
-        (21, 120, -30.88),
-        (45, 40, -43.81),
-        (45, 90, -31.05),
-        (45, 120, -25.21),
-        (60, 40, -44.01),
-        (60, 90, -30.26),
-        (60, 120, -24.31),
-        (84, 40, -42.14),
-        (84, 90, -29.99),
-        (84, 120, -24.24),
-        (96, 40, -42.79),
-        (96, 90, -29.67),
-        (96, 120, -22.20),
-        (108, 40, -45.49),
-        (108, 90, -30.89),
-        (108, 120, -25.86),
+    // Pinned v3 strike peak levels (dBFS) across the compass and velocity range
+    // (`Preset::default()` with `open_plate_v1`, which restores the ~5 dB gain
+    // previously lost to legacy EarlyReflections L1 tap normalization), held
+    // within ±0.5 dB.
+    const PINNED_V3: [(u8, u16, f64); 18] = [
+        (21, 40, -45.05),
+        (21, 90, -32.04),
+        (21, 120, -25.66),
+        (45, 40, -39.20),
+        (45, 90, -24.98),
+        (45, 120, -18.84),
+        (60, 40, -38.28),
+        (60, 90, -25.20),
+        (60, 120, -19.23),
+        (84, 40, -36.13),
+        (84, 90, -24.03),
+        (84, 120, -18.53),
+        (96, 40, -36.54),
+        (96, 90, -22.87),
+        (96, 120, -15.61),
+        (108, 40, -37.45),
+        (108, 90, -25.34),
+        (108, 120, -17.46),
     ];
     let preset = Preset::default();
-    for &(key, vel, want) in &PINNED_V2 {
+    for &(key, vel, want) in &PINNED_V3 {
         let events = [RenderEvent::new(0.0, Event::NoteOn { key, vel })];
         let (l, r) = render_to_buffer(&preset, &events, 1.0);
         let peak = l

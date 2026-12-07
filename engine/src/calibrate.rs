@@ -88,9 +88,13 @@ pub struct MechanismCalibration {
 impl MechanismCalibration {
     /// Measures `preset` through the same voice and board the audio path uses.
     pub fn new(preset: &Preset, shapes: &NoiseShapes) -> MechanismCalibration {
+        // Build one board and reset it between probes rather than rebuilding
+        // ~89 identical soundboards (which dominates preset-load latency on
+        // partitioned-FIR boards).
+        let mut board = Soundboard::new(&preset.soundboard);
         let mut strike_peak = [0.0f32; ANCHOR_KEYS.len()];
         for (slot, &key) in strike_peak.iter_mut().zip(&ANCHOR_KEYS) {
-            *slot = strike_output_peak(preset, shapes, key);
+            *slot = strike_output_peak(preset, shapes, key, &mut board);
         }
         let shape_list = [
             shapes.key_off,
@@ -102,8 +106,8 @@ impl MechanismCalibration {
         let mut board_gain_center = [1.0f32; 5];
         let mut board_gain_edge = [1.0f32; 5];
         for (i, shape) in shape_list.into_iter().enumerate() {
-            board_gain_center[i] = board_peak_gain(preset, shape, 0.0);
-            board_gain_edge[i] = board_peak_gain(preset, shape, 1.0);
+            board_gain_center[i] = board_peak_gain(shape, 0.0, &mut board);
+            board_gain_edge[i] = board_peak_gain(shape, 1.0, &mut board);
         }
         MechanismCalibration {
             strike_peak,
@@ -174,9 +178,14 @@ impl MechanismCalibration {
 /// Peak of the mic-invariant mono fold-down `|0.5 * (l + r)|` of a velocity-90
 /// strike of `key`, rendered through one voice and one board (without virtual
 /// mics, whose difference signal cancels identically in `l + r`).
-fn strike_output_peak(preset: &Preset, shapes: &NoiseShapes, key: u8) -> f32 {
+fn strike_output_peak(
+    preset: &Preset,
+    shapes: &NoiseShapes,
+    key: u8,
+    board: &mut Soundboard,
+) -> f32 {
     let mut voice = Voice::new(key, preset, shapes, &MechanismCalibration::silent());
-    let mut board = Soundboard::new(&preset.soundboard);
+    board.reset();
     // No sympathetic bus: one voice cannot answer itself (`resonance.rs`
     // subtracts a string's own contribution), so an uncoupled bus renders
     // exactly what the instrument does to a single note.
@@ -187,7 +196,7 @@ fn strike_output_peak(preset: &Preset, shapes: &NoiseShapes, key: u8) -> f32 {
     let mut peak = 0.0f32;
     for _ in 0..blocks(STRIKE_WINDOW_S) {
         board.begin_block();
-        voice.process(&mut out, &bus, &mut board);
+        voice.process(&mut out, &bus, board);
         board.process(&mut left, &mut right);
         peak = peak.max(mono_peak(&left, &right));
     }
@@ -196,14 +205,14 @@ fn strike_output_peak(preset: &Preset, shapes: &NoiseShapes, key: u8) -> f32 {
 
 /// Mean mono output peak, over [`BURST_DRAWS`] realizations, of a burst of this
 /// shape triggered at unit amplitude and placed at `pan`.
-fn board_peak_gain(preset: &Preset, shape: EventShape, pan: f32) -> f32 {
+fn board_peak_gain(shape: EventShape, pan: f32, board: &mut Soundboard) -> f32 {
     const DRIVE: f32 = 1.0e-4;
     let model = EventModel::unit(shape);
     let mut after_total = 0.0f32;
     for draw in 0..BURST_DRAWS {
         let mut burst = Burst::new();
         burst.trigger(&model, 0.0, crate::noise::seed_of(0, draw));
-        let mut board = Soundboard::new(&preset.soundboard);
+        board.reset();
         let mut out = [0.0f32; BLOCK];
         let (mut left, mut right) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
         let mut after = 0.0f32;
@@ -258,8 +267,9 @@ mod tests {
         let preset = Preset::default();
         let shapes = NoiseShapes::new(&preset.noise);
         let calibration = MechanismCalibration::new(&preset, &shapes);
+        let mut board = Soundboard::new(&preset.soundboard);
         for &key in &ANCHOR_KEYS {
-            let db = amp_to_db(strike_output_peak(&preset, &shapes, key));
+            let db = amp_to_db(strike_output_peak(&preset, &shapes, key, &mut board));
             // Physical LF dipole radiation rolloff (`lf_radiation_hz ~ 82 Hz`)
             // attenuates A0 (27.5 Hz) by ~9 dB relative to midrange strikes.
             assert!(

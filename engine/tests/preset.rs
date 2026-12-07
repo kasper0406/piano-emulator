@@ -139,6 +139,11 @@ fn the_checked_in_default_is_character_for_character_what_the_engine_writes() {
 /// (`voicing.longitudinal_gain`). Every one of those is an intentional change
 /// to the default sounding path; physical invariants remain pinned in
 /// `tests/acceptance.rs`, `tests/partials.rs`, and `tests/smoke.rs`.
+/// It moved to `e936844f6a51f011` when `Preset::default()` adopted the
+/// clean-room 42.7 ms zero-latency partitioned-FFT open-plate soundboard and
+/// open-lid radiator (`[soundboard.open_plate]`, replacing the boxy 8-line FDN
+/// and sparse 6-tap EarlyReflections comb) with mid-register damper T60 tuned
+/// to `0.56 s`.
 #[test]
 fn the_sounding_path_is_what_it_was_before_the_mechanism() {
     let mut events = Vec::new();
@@ -158,8 +163,54 @@ fn the_sounding_path_is_what_it_was_before_the_mechanism() {
     assert!(l.iter().any(|v| v.abs() > 0.02), "the probe made no sound");
     assert_eq!(
         fingerprint(&l, &r),
+        "e936844f6a51f011",
+        "the sounding path has moved since the open-plate soundboard upgrade"
+    );
+}
+
+/// Clearing `[soundboard.open_plate]` selects the legacy FDN + body-mode +
+/// early-reflection chain and must reproduce `0f86fc5` bit for bit (also
+/// guarding `MechanismCalibration::new`'s board-reset reuse).
+#[test]
+fn the_legacy_soundboard_path_is_bit_exact_with_main() {
+    let mut events = Vec::new();
+    for (i, key) in [21u8, 33, 45, 57, 60, 64, 67, 72, 84, 96]
+        .into_iter()
+        .enumerate()
+    {
+        events.push(RenderEvent::new(
+            0.35 * i as f32,
+            Event::NoteOn {
+                key,
+                vel: 40 + 8 * i as u16,
+            },
+        ));
+    }
+    let mut legacy = Preset::default();
+    legacy.soundboard.open_plate = None;
+    legacy.soundboard.board_mix = 0.35;
+    let anchors = [
+        (0.0f32, 0.82f32),
+        ((60.0 - 21.0) / 87.0, 0.52),
+        ((84.0 - 21.0) / 87.0, 0.36),
+        (1.0, 0.26),
+    ];
+    for (idx, slot) in legacy.notes.damper_sigma.iter_mut().enumerate() {
+        let p = idx as f32 / 87.0;
+        let t60 = anchors
+            .windows(2)
+            .find_map(|w| {
+                let ((x0, y0), (x1, y1)) = (w[0], w[1]);
+                (p >= x0 && p <= x1).then(|| y0 + (p - x0) / (x1 - x0) * (y1 - y0))
+            })
+            .unwrap_or(0.26);
+        *slot = 6.91 / t60;
+    }
+    let (l, r) = render_to_buffer(&legacy, &events, 8.0);
+    assert_eq!(
+        fingerprint(&l, &r),
         "45740db4769c629a",
-        "the sounding path has moved since the v2 acoustic realism upgrade"
+        "the legacy soundboard path drifted from 0f86fc5"
     );
 }
 
