@@ -90,6 +90,8 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::Path;
 
+pub use crate::variation::{Variation, VariationError, VARIATION_VERSION};
+
 /// A complete description of one instrument.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
