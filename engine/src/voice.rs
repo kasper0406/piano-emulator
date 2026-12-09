@@ -127,6 +127,138 @@ const FELT_FOLLOWER_S: f32 = 0.05;
 /// between neighbouring keys.
 const STRIKE_SEED_SALT: u64 = 0x9e37_79b9_7f4a_7c15;
 
+/// Highest MIDI key (C3 inclusive) where the opt-in sub-fundamental bridge
+/// radiation high-pass filter is strictly bypassed so bass keys (`A0..=C3`)
+/// are bit-for-bit untouched even on stretched or varied presets.
+const RADIATION_HPF_BYPASS_KEY: u8 = 48;
+
+/// Semitone span above [`RADIATION_HPF_BYPASS_KEY`] over which the filter
+/// corner ramps smoothly via cubic Hermite (`3t^2 - 2t^3`) from 0 to full.
+const RADIATION_HPF_RAMP_SEMITONES: f64 = 12.0;
+
+/// Fraction of the key's actual fundamental `f0` targeted by the bridge
+/// radiation high-pass corner (worst-case steady-state loss at `f0` is
+/// `1 / sqrt(1 + 0.45^4)` ≈ `-0.175 dB`).
+const RADIATION_HPF_F0_FRACTION: f64 = 0.45;
+
+/// Ceiling (Hz) on the key-dependent bridge radiation high-pass corner.
+const RADIATION_HPF_MAX_HZ: f64 = 260.0;
+
+/// Residual state/output floor below which a draining radiation filter flushes
+/// to exact zero so idle voices retire cleanly without subnormal drift.
+const RADIATION_DRAIN_FLOOR: f64 = 1.0e-10;
+
+/// Key-dependent corner frequency (Hz) for the opt-in sub-fundamental bridge
+/// radiation high-pass filter (`0.0` means exact hard bypass).
+pub(crate) fn sub_fundamental_hpf_hz(key: u8, f0_hz: f32) -> f64 {
+    if key <= RADIATION_HPF_BYPASS_KEY || !f0_hz.is_finite() || f0_hz <= 0.0 {
+        return 0.0;
+    }
+    let t = (f64::from(key - RADIATION_HPF_BYPASS_KEY) / RADIATION_HPF_RAMP_SEMITONES)
+        .clamp(0.0, 1.0);
+    let smooth = t * t * (3.0 - 2.0 * t);
+    smooth * (RADIATION_HPF_F0_FRACTION * f64::from(f0_hz)).min(RADIATION_HPF_MAX_HZ)
+}
+
+/// Precomputed `f64` coefficients of a causal 2nd-order Butterworth high-pass
+/// biquad (`Q = 1 / sqrt(2)`, bilinear-prewarped at `fc_hz`), shared across a
+/// voice's active radiated speaking-string streams.
+#[derive(Clone, Copy, Debug)]
+struct BridgeLfCoeffs {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+}
+
+impl BridgeLfCoeffs {
+    fn from_key(key: u8, f0_hz: f32) -> Option<Self> {
+        let fc = sub_fundamental_hpf_hz(key, f0_hz);
+        if fc <= 0.0 {
+            return None;
+        }
+        let k = (std::f64::consts::PI * fc / f64::from(SAMPLE_RATE)).tan();
+        let k2 = k * k;
+        let sqrt2_k = std::f64::consts::SQRT_2 * k;
+        let norm = 1.0 / (1.0 + sqrt2_k + k2);
+        Some(Self {
+            b0: norm,
+            b1: -2.0 * norm,
+            b2: norm,
+            a1: 2.0 * (k2 - 1.0) * norm,
+            a2: (1.0 - sqrt2_k + k2) * norm,
+        })
+    }
+
+    #[inline]
+    fn process_block(&self, state: &mut BridgeLfState, input: &[f32], out: &mut [f32]) {
+        debug_assert_eq!(input.len(), out.len());
+        let mut s1 = state.s1;
+        let mut s2 = state.s2;
+        for (&x_f32, y_out) in input.iter().zip(out.iter_mut()) {
+            let x = f64::from(x_f32);
+            let y = self.b0 * x + s1;
+            s1 = self.b1 * x - self.a1 * y + s2;
+            s2 = self.b2 * x - self.a2 * y;
+            *y_out = y as f32;
+        }
+        if s1.abs() < 1.0e-25 && s2.abs() < 1.0e-25 {
+            s1 = 0.0;
+            s2 = 0.0;
+        }
+        state.s1 = s1;
+        state.s2 = s2;
+    }
+
+    /// Drains one block of zero-input filter tail into `out`. Returns `true`
+    /// if the filter wrote a non-zero block; retires state to exact zero once
+    /// both the block peak and state drop under [`RADIATION_DRAIN_FLOOR`].
+    #[inline]
+    fn drain_block(&self, state: &mut BridgeLfState, out: &mut [f32]) -> bool {
+        if !state.is_active() {
+            return false;
+        }
+        let mut s1 = state.s1;
+        let mut s2 = state.s2;
+        let mut peak = 0.0f64;
+        for y_out in out.iter_mut() {
+            let y = s1;
+            s1 = -self.a1 * y + s2;
+            s2 = -self.a2 * y;
+            peak = peak.max(y.abs());
+            *y_out = y as f32;
+        }
+        if peak < RADIATION_DRAIN_FLOOR && s1.abs().max(s2.abs()) < RADIATION_DRAIN_FLOOR {
+            state.reset();
+        } else {
+            state.s1 = s1;
+            state.s2 = s2;
+        }
+        peak > 0.0
+    }
+}
+
+/// Transposed direct-form II state for one radiated speaking-string stream.
+#[derive(Clone, Copy, Debug, Default)]
+struct BridgeLfState {
+    s1: f64,
+    s2: f64,
+}
+
+impl BridgeLfState {
+    #[inline]
+    fn is_active(&self) -> bool {
+        self.s1 != 0.0 || self.s2 != 0.0
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.s1 = 0.0;
+        self.s2 = 0.0;
+    }
+}
+
 pub struct Voice {
     key: u8,
     index: usize,
@@ -209,6 +341,17 @@ pub struct Voice {
     /// This voice's output during the block the resonance bus was summed from.
     previous_out: [f32; BLOCK],
     previous_silent: bool,
+    /// Opt-in key-dependent sub-fundamental bridge-radiation high-pass filter
+    /// applied only to the speaking-string copies sent to [`Soundboard`],
+    /// keeping mechanical bridge force (felt, longitudinal, duplex, resonance)
+    /// untouched. `None` on legacy presets, presets without the flag, and all
+    /// bass keys (`A0..=C3`).
+    rad_coeffs: Option<BridgeLfCoeffs>,
+    rad_vertical: BridgeLfState,
+    rad_horizontal: BridgeLfState,
+    rad_side_v: BridgeLfState,
+    rad_side_h: BridgeLfState,
+    rad_buf: [f32; BLOCK],
 }
 
 impl Voice {
@@ -232,6 +375,15 @@ impl Voice {
         // whole instrument: every voice would put its aftersound on the same
         // side of itself and the sum of 88 of them is a lateral bias.
         let spread = preset.pan_spread(key) * if key % 2 == 0 { 1.0 } else { -1.0 };
+        let rad_hpf = preset
+            .soundboard
+            .open_plate
+            .is_some_and(|op| op.sub_fundamental_hpf);
+        let rad_coeffs = if rad_hpf {
+            BridgeLfCoeffs::from_key(key, preset.string_params(key).f0)
+        } else {
+            None
+        };
         let mut voice = Voice {
             key,
             index: key_index(key).expect("voice key must be within A0..C8"),
@@ -295,6 +447,12 @@ impl Voice {
             string_side: false,
             previous_out: [0.0; BLOCK],
             previous_silent: true,
+            rad_coeffs,
+            rad_vertical: BridgeLfState::default(),
+            rad_horizontal: BridgeLfState::default(),
+            rad_side_v: BridgeLfState::default(),
+            rad_side_h: BridgeLfState::default(),
+            rad_buf: [0.0; BLOCK],
         };
         voice.string_side = voice.string.has_side();
         // Idle keys below G6 rest with their dampers down, already settled.
@@ -328,12 +486,23 @@ impl Voice {
 
     /// A voice makes no sound when nothing is ringing, no hammer pulse is in
     /// flight, and its undamped segments have gone quiet too — nor the
-    /// strings' own side, which can outlast their sum (`DECISIONS.md` 590).
+    /// strings' own side, which can outlast their sum (`DECISIONS.md` 590),
+    /// nor any residual radiation-filter tail.
     pub fn is_idle(&self) -> bool {
         self.strings_idle()
             && self.duplex.is_idle()
             && self.longitudinal.is_idle()
             && !self.side_tail()
+            && !self.rad_tail_active()
+    }
+
+    /// True if any opt-in bridge-radiation filter stream still holds state to drain.
+    fn rad_tail_active(&self) -> bool {
+        self.rad_coeffs.is_some()
+            && (self.rad_vertical.is_active()
+                || self.rad_horizontal.is_active()
+                || self.rad_side_v.is_active()
+                || self.rad_side_h.is_active())
     }
 
     /// The strings' own side is still sounding after their sum has gone
@@ -516,8 +685,12 @@ impl Voice {
         let duplex_live = !self.duplex.is_empty()
             && (strings_live || bus.is_active() || !self.duplex.is_idle());
         let long_live = !self.longitudinal.is_empty() && !self.longitudinal.is_idle();
-        if !strings_live && self.side_tail() {
+        let side_tail_live = !strings_live && self.side_tail();
+        if side_tail_live {
             self.render_side_tail(board);
+        }
+        if !strings_live && self.rad_coeffs.is_some() {
+            self.drain_rad_tails(board, !side_tail_live);
         }
         if !strings_live && !duplex_live && !long_live {
             // A key released long after its note died still thumps, and a
@@ -603,11 +776,36 @@ impl Voice {
                 // whole of it, both planes at once, so the limiter is computed
                 // from the sum and applied to the two halves as a common gain.
                 self.felt_limit_split(out, felt);
-                board.add_voice(out, self.pan_vertical);
-                board.add_voice(&self.horizontal_out, self.pan_horizontal);
-                if self.string_side {
-                    board.add_side(&self.side_out, self.pan_vertical);
-                    board.add_side(&self.side_h_out, self.pan_horizontal);
+                if let Some(coeffs) = self.rad_coeffs {
+                    coeffs.process_block(&mut self.rad_vertical, out, &mut self.rad_buf);
+                    board.add_voice(&self.rad_buf, self.pan_vertical);
+                    coeffs.process_block(
+                        &mut self.rad_horizontal,
+                        &self.horizontal_out,
+                        &mut self.rad_buf,
+                    );
+                    board.add_voice(&self.rad_buf, self.pan_horizontal);
+                    if self.string_side {
+                        coeffs.process_block(
+                            &mut self.rad_side_v,
+                            &self.side_out,
+                            &mut self.rad_buf,
+                        );
+                        board.add_side(&self.rad_buf, self.pan_vertical);
+                        coeffs.process_block(
+                            &mut self.rad_side_h,
+                            &self.side_h_out,
+                            &mut self.rad_buf,
+                        );
+                        board.add_side(&self.rad_buf, self.pan_horizontal);
+                    }
+                } else {
+                    board.add_voice(out, self.pan_vertical);
+                    board.add_voice(&self.horizontal_out, self.pan_horizontal);
+                    if self.string_side {
+                        board.add_side(&self.side_out, self.pan_vertical);
+                        board.add_side(&self.side_h_out, self.pan_horizontal);
+                    }
                 }
                 // ... and the mono sum, for the resonance bus and the next
                 // block's coupling, is the two of them back together.
@@ -617,12 +815,24 @@ impl Voice {
             } else if self.string_side {
                 self.string.process_side(out, &mut self.side_out);
                 self.felt_limit_side(out, felt);
-                board.add_voice(out, self.pan);
-                board.add_side(&self.side_out, self.pan);
+                if let Some(coeffs) = self.rad_coeffs {
+                    coeffs.process_block(&mut self.rad_vertical, out, &mut self.rad_buf);
+                    board.add_voice(&self.rad_buf, self.pan);
+                    coeffs.process_block(&mut self.rad_side_v, &self.side_out, &mut self.rad_buf);
+                    board.add_side(&self.rad_buf, self.pan);
+                } else {
+                    board.add_voice(out, self.pan);
+                    board.add_side(&self.side_out, self.pan);
+                }
             } else {
                 self.string.process(out);
                 self.felt_limit(out, felt);
-                board.add_voice(out, self.pan);
+                if let Some(coeffs) = self.rad_coeffs {
+                    coeffs.process_block(&mut self.rad_vertical, out, &mut self.rad_buf);
+                    board.add_voice(&self.rad_buf, self.pan);
+                } else {
+                    board.add_voice(out, self.pan);
+                }
             }
             // Before the segments are added: what the felt limits against is
             // the speaking length's own swing, and the felt never touches them.
@@ -681,11 +891,46 @@ impl Voice {
             self.side_h_out.fill(0.0);
             self.string
                 .process_side_tail(&mut self.side_out, Some(&mut self.side_h_out));
-            board.add_side(&self.side_out, self.pan_vertical);
-            board.add_side(&self.side_h_out, self.pan_horizontal);
+            if let Some(coeffs) = self.rad_coeffs {
+                coeffs.process_block(&mut self.rad_side_v, &self.side_out, &mut self.rad_buf);
+                board.add_side(&self.rad_buf, self.pan_vertical);
+                coeffs.process_block(&mut self.rad_side_h, &self.side_h_out, &mut self.rad_buf);
+                board.add_side(&self.rad_buf, self.pan_horizontal);
+            } else {
+                board.add_side(&self.side_out, self.pan_vertical);
+                board.add_side(&self.side_h_out, self.pan_horizontal);
+            }
         } else {
             self.string.process_side_tail(&mut self.side_out, None);
-            board.add_side(&self.side_out, self.pan);
+            if let Some(coeffs) = self.rad_coeffs {
+                coeffs.process_block(&mut self.rad_side_v, &self.side_out, &mut self.rad_buf);
+                board.add_side(&self.rad_buf, self.pan);
+            } else {
+                board.add_side(&self.side_out, self.pan);
+            }
+        }
+    }
+
+    /// Drains any remaining state in the opt-in bridge-radiation filters after
+    /// the strings go idle so the voice retires smoothly to exact zero.
+    fn drain_rad_tails(&mut self, board: &mut Soundboard, drain_side: bool) {
+        let Some(coeffs) = self.rad_coeffs else {
+            return;
+        };
+        let pan_v = if self.spread { self.pan_vertical } else { self.pan };
+        if coeffs.drain_block(&mut self.rad_vertical, &mut self.rad_buf) {
+            board.add_voice(&self.rad_buf, pan_v);
+        }
+        if self.spread && coeffs.drain_block(&mut self.rad_horizontal, &mut self.rad_buf) {
+            board.add_voice(&self.rad_buf, self.pan_horizontal);
+        }
+        if drain_side && self.string_side {
+            if coeffs.drain_block(&mut self.rad_side_v, &mut self.rad_buf) {
+                board.add_side(&self.rad_buf, pan_v);
+            }
+            if self.spread && coeffs.drain_block(&mut self.rad_side_h, &mut self.rad_buf) {
+                board.add_side(&self.rad_buf, self.pan_horizontal);
+            }
         }
     }
 
@@ -1014,6 +1259,11 @@ impl Voice {
         self.horizontal_out.fill(0.0);
         self.previous_out.fill(0.0);
         self.previous_silent = true;
+        self.rad_vertical.reset();
+        self.rad_horizontal.reset();
+        self.rad_side_v.reset();
+        self.rad_side_h.reset();
+        self.rad_buf.fill(0.0);
         self.felt_reference = 0.0;
         self.felt_engage = 0.0;
         self.felt_seated = false;
@@ -2099,5 +2349,212 @@ mod tests {
             max_sample_diff < peak102 * 0.05,
             "CC64 69 -> 102 vs 103 waveform cliff: max_diff={max_sample_diff:e} vs peak={peak102:e}"
         );
+    }
+
+    #[test]
+    fn sub_fundamental_hpf_corner_and_magnitude_match_specification() {
+        // Hard bypass through C3 (MIDI 48) inclusive, even with stretched f0.
+        for key in 21u8..=48 {
+            assert_eq!(sub_fundamental_hpf_hz(key, 500.0), 0.0);
+            assert!(BridgeLfCoeffs::from_key(key, 500.0).is_none());
+        }
+        // C4 (~261.63 Hz) and G4 (~392.0 Hz) sit on the full ramp (`t = 1`).
+        let fc_c4 = sub_fundamental_hpf_hz(60, 261.63);
+        let fc_g4 = sub_fundamental_hpf_hz(67, 392.0);
+        let fc_c6 = sub_fundamental_hpf_hz(84, 1046.5);
+        assert!((fc_c4 - 0.45 * f64::from(261.63f32)).abs() < 1e-6);
+        assert!((fc_g4 - 0.45 * f64::from(392.0f32)).abs() < 1e-6);
+        assert!((fc_c6 - 260.0).abs() < 1e-6);
+
+        // Verify steady-state magnitude via DTFT at DC, 63 Hz, fc, f0, and Nyquist.
+        let mag_db = |c: BridgeLfCoeffs, hz: f64| -> f64 {
+            let w = std::f64::consts::TAU * hz / f64::from(SAMPLE_RATE);
+            let (s1, c1) = (-w).sin_cos();
+            let (s2, c2) = (-2.0 * w).sin_cos();
+            let nr = c.b0 + c.b1 * c1 + c.b2 * c2;
+            let ni = c.b1 * s1 + c.b2 * s2;
+            let dr = 1.0 + c.a1 * c1 + c.a2 * c2;
+            let di = c.a1 * s1 + c.a2 * s2;
+            10.0 * ((nr * nr + ni * ni) / (dr * dr + di * di)).max(1e-30).log10()
+        };
+
+        let c_c4 = BridgeLfCoeffs::from_key(60, 261.63).unwrap();
+        let c_g4 = BridgeLfCoeffs::from_key(67, 392.0).unwrap();
+        assert!(mag_db(c_c4, 0.0) < -120.0, "DC gain must be zero");
+        assert!((mag_db(c_c4, fc_c4) - (-3.0103)).abs() < 0.02);
+        assert!(mag_db(c_c4, 261.63) > -0.18, "loss at f0 must be <= 0.18 dB");
+        assert!(mag_db(c_c4, 63.0) < -10.5, "C4 must cut 63 Hz by >= 10.5 dB");
+        assert!(mag_db(c_g4, 63.0) < -17.5, "G4 must cut 63 Hz by >= 17.5 dB");
+        assert!(mag_db(c_c4, 23_999.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn sub_fundamental_hpf_bypasses_bass_and_preserves_mechanical_force() {
+        let base = Preset::default();
+        let mut hpf_preset = base.clone();
+        hpf_preset
+            .soundboard
+            .open_plate
+            .as_mut()
+            .unwrap()
+            .sub_fundamental_hpf = true;
+
+        // A0..=C3 (keys 21, 36, 48): bit-for-bit identical radiated bass voice
+        // output when enabled (checked with `resonance_coupling = 0` so undamped
+        // treble sympathetic strings do not add their own filtered contribution).
+        for key in [21u8, 36, 48] {
+            let mut b0 = base.clone();
+            let mut b1 = hpf_preset.clone();
+            b0.voicing.resonance_coupling = 0.0;
+            b1.voicing.resonance_coupling = 0.0;
+            let evs = [crate::render::RenderEvent::new(
+                0.0,
+                crate::types::Event::NoteOn { key, vel: 90 },
+            )];
+            let (l0, r0) = crate::render::render_to_buffer(&b0, &evs, 0.15);
+            let (l1, r1) = crate::render::render_to_buffer(&b1, &evs, 0.15);
+            assert_eq!(l0, l1, "bass key {key} left must be bit-exact");
+            assert_eq!(r0, r1, "bass key {key} right must be bit-exact");
+        }
+
+        // Mechanical bridge force returned in `Voice::process`'s `out` buffer
+        // (for felt reference, longitudinal, duplex, resonance bus) is bit-exact
+        // even on mid/treble keys where the radiated path is filtered.
+        for spread in [0.0f32, 0.25] {
+            let mut p0 = base.clone();
+            p0.voicing.polarization_pan_spread = spread;
+            let mut p1 = hpf_preset.clone();
+            p1.voicing.polarization_pan_spread = spread;
+            let mut v0 = voice_from(72, &p0);
+            let mut v1 = voice_from(72, &p1);
+            let pedals = PedalState::new();
+            v0.note_on(100, &pedals, 0);
+            v1.note_on(100, &pedals, 0);
+            let q = bus();
+            let mut b0 = Soundboard::new(&p0.soundboard);
+            let mut b1 = Soundboard::new(&p1.soundboard);
+            let mut out0 = [0.0f32; BLOCK];
+            let mut out1 = [0.0f32; BLOCK];
+            let mut l0 = [0.0f32; BLOCK];
+            let mut r0 = [0.0f32; BLOCK];
+            let mut l1 = [0.0f32; BLOCK];
+            let mut r1 = [0.0f32; BLOCK];
+            let mut board_diff = 0.0f32;
+            for _ in 0..16 {
+                b0.begin_block();
+                b1.begin_block();
+                assert_eq!(v0.process(&mut out0, &q, &mut b0), v1.process(&mut out1, &q, &mut b1));
+                assert_eq!(out0, out1, "spread={spread}: mechanical out must stay bit-exact");
+                b0.process(&mut l0, &mut r0);
+                b1.process(&mut l1, &mut r1);
+                for (&a, &b) in l0.iter().zip(&l1) {
+                    board_diff = board_diff.max((a - b).abs());
+                }
+            }
+            assert!(
+                board_diff > 1e-4,
+                "spread={spread}: radiated board signal must actually be filtered"
+            );
+        }
+    }
+
+    #[test]
+    fn sub_fundamental_hpf_preserves_onset_side_tail_reset_and_restrike() {
+        let mut preset = Preset::default();
+        preset.voicing.polarization_pan_spread = 0.25;
+        preset.voicing.mics.as_mut().unwrap().unison_field = Some(crate::preset::UnisonField {
+            depth: 0.5,
+            tilt: -0.2,
+            lo_hz: 140.0,
+        });
+        preset
+            .soundboard
+            .open_plate
+            .as_mut()
+            .unwrap()
+            .sub_fundamental_hpf = true;
+
+        // 1. Dry and wet onset: first non-zero sample index matches unfiltered.
+        for board_mix in [0.0f32, 1.0] {
+            let mut p_off = preset.clone();
+            p_off.soundboard.board_mix = board_mix;
+            p_off.soundboard.open_plate.as_mut().unwrap().sub_fundamental_hpf = false;
+            let mut p_on = p_off.clone();
+            p_on.soundboard.open_plate.as_mut().unwrap().sub_fundamental_hpf = true;
+            let evs = [crate::render::RenderEvent::new(
+                0.0,
+                crate::types::Event::NoteOn { key: 72, vel: 100 },
+            )];
+            let (l0, r0) = crate::render::render_to_buffer(&p_off, &evs, 0.01);
+            let (l1, r1) = crate::render::render_to_buffer(&p_on, &evs, 0.01);
+            let first = |l: &[f32], r: &[f32]| {
+                l.iter()
+                    .zip(r)
+                    .position(|(&a, &b)| a.abs().max(b.abs()) > 0.0)
+                    .unwrap()
+            };
+            assert_eq!(
+                first(&l0, &r0),
+                first(&l1, &r1),
+                "board_mix={board_mix}: HPF must introduce 0-sample onset shift"
+            );
+        }
+
+        // 2. Side-only tail, drain-to-idle, reset, idle wake-up, and restrike.
+        let mut v = voice_from(72, &preset);
+        let pedals = PedalState::new();
+        let q = bus();
+        let mut sb = Soundboard::new(&preset.soundboard);
+        let mut out = [0.0f32; BLOCK];
+        let mut l = [0.0f32; BLOCK];
+        let mut r = [0.0f32; BLOCK];
+
+        v.note_on(100, &pedals, 0);
+        for _ in 0..8 {
+            sb.begin_block();
+            v.process(&mut out, &q, &mut sb);
+            sb.process(&mut l, &mut r);
+        }
+        assert!(v.rad_tail_active());
+
+        // Reset clears all filter state immediately and voice becomes idle + silent.
+        v.reset();
+        assert!(!v.rad_tail_active());
+        assert!(v.is_idle());
+        sb.reset();
+        sb.begin_block();
+        assert!(!v.process(&mut out, &q, &mut sb));
+        sb.process(&mut l, &mut r);
+        assert!(l.iter().chain(&r).all(|&x| x == 0.0));
+
+        // Wake from idle, release, and let drain retire cleanly to idle without NaN.
+        v.note_on(90, &pedals, 1000);
+        for _ in 0..4 {
+            sb.begin_block();
+            v.process(&mut out, &q, &mut sb);
+            sb.process(&mut l, &mut r);
+        }
+        // Restrike while active.
+        v.note_on(110, &pedals, 2000);
+        for _ in 0..4 {
+            sb.begin_block();
+            v.process(&mut out, &q, &mut sb);
+            sb.process(&mut l, &mut r);
+        }
+        assert!(l.iter().chain(&r).all(|x| x.is_finite()));
+
+        // Damper drop -> eventually both strings and rad filters retire cleanly.
+        v.note_off(127, &pedals, 3000);
+        for _ in 0..2500 {
+            sb.begin_block();
+            v.process(&mut out, &q, &mut sb);
+            sb.process(&mut l, &mut r);
+            assert!(l.iter().chain(&r).all(|x| x.is_finite()));
+            if v.is_idle() {
+                break;
+            }
+        }
+        assert!(v.is_idle(), "voice and radiation filters must retire cleanly to idle");
+        assert!(!v.rad_tail_active());
     }
 }

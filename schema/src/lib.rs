@@ -31,6 +31,10 @@ fn is_zero(v: &f32) -> bool {
     *v == 0.0
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 fn default_open_plate_presence_hz() -> f32 {
     DEFAULT_OPEN_PLATE_PRESENCE_HZ
 }
@@ -167,6 +171,10 @@ pub struct OpenPlateVoicing {
         serialize_with = "short::scalar"
     )]
     pub upright_cabinet: f32,
+    /// Optional key-dependent sub-fundamental bridge-radiation high-pass filter
+    /// on each voice's radiated speaking-string signal (`false` = exact bypass).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sub_fundamental_hpf: bool,
 }
 
 impl Default for OpenPlateVoicing {
@@ -185,6 +193,7 @@ impl Default for OpenPlateVoicing {
             air_shelf_hz: DEFAULT_OPEN_PLATE_AIR_HZ,
             air_shelf_db: 0.0,
             upright_cabinet: 0.0,
+            sub_fundamental_hpf: false,
         }
     }
 }
