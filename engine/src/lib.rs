@@ -55,6 +55,7 @@ pub mod resonance;
 pub mod soundboard;
 pub mod string;
 pub mod types;
+pub mod variation;
 pub mod voice;
 
 pub use engine::{Engine, EventSender};
@@ -73,4 +74,5 @@ pub use types::{
     BLOCK, DEFAULT_RELEASE_VELOCITY, ESCAPEMENT_VELOCITY, HIGHEST_KEY, LEGACY_VELOCITY_MAX,
     LOWEST_KEY, MIDI1_MAX_VELOCITY, NUM_KEYS, SAMPLE_RATE, VELOCITY_STEPS,
 };
+pub use variation::{Variation, VariationError, VARIATION_VERSION};
 pub use voice::Voice;
