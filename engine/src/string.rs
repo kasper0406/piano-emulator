@@ -3759,6 +3759,7 @@ mod tests {
             width: 0.3,
             diffuse_coherence: 1.0,
             source_extent_m: 0.0,
+            position_coloration: 0.0,
             modal: None,
             unison_field: Some(crate::preset::UnisonField { depth, tilt, lo_hz: 140.0 }),
         });

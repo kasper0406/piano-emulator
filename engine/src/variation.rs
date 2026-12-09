@@ -11,6 +11,7 @@
 //! amp/cab FX, no microphone EQ/AGC/codecs, no ML dataset sampling policy).
 
 use crate::hammer::{MAX_HAMMER_SPEED, MIN_HAMMER_SPEED};
+use crate::open_plate::{ColorationTransfer, COLORATION_PROBE_HZ, COLORATION_PROBE_W};
 use crate::preset::{
     EventNoise, Preset, PresetError, StrikeNoise, MAX_DAMPER_SIGMA, MAX_DAMPER_WEIGHT,
     MAX_DETUNE_CENTS, MAX_STRIKE_DECAY_S, MIN_STRIKE_DECAY_S,
@@ -18,7 +19,8 @@ use crate::preset::{
 use crate::resonance::MAX_COUPLING;
 use crate::soundboard::{
     EARLY_HF_HZ, EARLY_LID_SCALE, EARLY_MIX, LF_RADIATION_HZ, MAX_MIC_SPACING_M,
-    MIC_DIFFUSE_COHERENCE, MIC_HEIGHT_M, MIC_UNISON_FIELD_DEPTH, MIC_WIDTH,
+    MIC_DIFFUSE_COHERENCE, MIC_HEIGHT_M, MIC_POSITION_COLORATION, MIC_UNISON_FIELD_DEPTH,
+    MIC_WIDTH,
 };
 use crate::string::{
     StringParams, MAX_CONTACT_WIDTH, MAX_PARTIAL_SIGMA_SCALE, MIN_MODE_SIGMA,
@@ -31,6 +33,7 @@ use piano_emulator_schema::{
     OPEN_PLATE_AIR_DB, OPEN_PLATE_AIR_HZ, OPEN_PLATE_LID_MIX, OPEN_PLATE_MIX,
     OPEN_PLATE_PRESENCE_HZ, OPEN_PLATE_STEREO_CORNER_HZ, OPEN_PLATE_STEREO_WIDTH,
     OPEN_PLATE_T60_HF, OPEN_PLATE_T60_LF, OPEN_PLATE_T60_MID, OPEN_PLATE_TRIM_DB,
+    OPEN_PLATE_UPRIGHT_CABINET,
 };
 use std::fmt;
 
@@ -717,6 +720,19 @@ impl Preset {
                 op.stereo_corner_hz =
                     (base_sc * (a * sc_delta).exp()).clamp(BASS_COHERENT_CORNER_HZ, sc_hi) as f32;
             }
+
+            // Opt-in upright cabinet coloration (domain-separated stream; exact 0 stays locked).
+            let mut s_cabinet = Stream::new(ver, seed, "cabinet");
+            let z_cab = s_cabinet.signed();
+            let base_cab = f64::from(op.upright_cabinet);
+            if base_cab > 0.0 {
+                op.upright_cabinet = (base_cab
+                    * (a * (0.08 * z_cab + 0.05 * z_plate_decay - 0.05 * z_lid)).exp())
+                .clamp(
+                    f64::from(OPEN_PLATE_UPRIGHT_CABINET.0),
+                    f64::from(OPEN_PLATE_UPRIGHT_CABINET.1),
+                ) as f32;
+            }
         } else {
             // Legacy soundboard fallback when `open_plate` is absent, with all
             // rails bounded relative to the validated base for continuity as `a -> 0+`.
@@ -822,6 +838,20 @@ impl Preset {
                     ) as f32;
                 }
             }
+
+            // Opt-in mic-position spectral coloration (domain-separated stream; exact 0 stays locked).
+            let mut s_mic_color = Stream::new(ver, seed, "mic_coloration");
+            let z_pc = s_mic_color.signed();
+            let base_pc = f64::from(m.position_coloration);
+            if base_pc > 0.0 {
+                m.position_coloration = (base_pc
+                    * (a * (0.08 * z_pc - 0.05 * z_mic_h + 0.03 * z_mic_sp + 0.03 * z_bright_eff))
+                        .exp())
+                .clamp(
+                    f64::from(MIC_POSITION_COLORATION.0),
+                    f64::from(MIC_POSITION_COLORATION.1),
+                ) as f32;
+            }
         }
 
         // -----------------------------------------------------------------
@@ -859,8 +889,32 @@ impl Preset {
                         } else {
                             0.0
                         };
-                        let rms = 0.45 * d_body + 0.50 * d_pres + 0.15 * d_air;
-                        let crest = 0.50 * d_sw.max(0.0) + 0.60 * d_lid.max(0.0);
+                        let mut rms = 0.45 * d_body + 0.50 * d_pres + 0.15 * d_air;
+                        let mut crest = 0.50 * d_sw.max(0.0) + 0.60 * d_lid.max(0.0);
+
+                        // Account for realized opt-in upright cabinet + mic coloration
+                        // transfer `g * C(f)` scaled by the wet radiator mix (zero when
+                        // `board_mix == 0`, and bypassed completely on neutral bases so
+                        // `VARIATION_VERSION = 1` replay remains bit-identical).
+                        let wet_mix = f64::from(out.soundboard.board_mix.clamp(0.0, 1.0));
+                        let c_base = ColorationTransfer::from_voicing(b, self.voicing.mics.as_ref());
+                        let c_var = ColorationTransfer::from_voicing(v, out.voicing.mics.as_ref());
+                        if wet_mix > 0.0 && (c_base.is_some() || c_var.is_some()) {
+                            let mut num = 0.0_f64;
+                            let mut den = 0.0_f64;
+                            let mut max_local_db = f64::NEG_INFINITY;
+                            for (&hz, &w) in COLORATION_PROBE_HZ.iter().zip(&COLORATION_PROBE_W) {
+                                let pb = c_base.as_ref().map_or(1.0, |t| t.mag_sq_at(hz));
+                                let pv = c_var.as_ref().map_or(1.0, |t| t.mag_sq_at(hz));
+                                num += w * pv;
+                                den += w * pb;
+                                let local_db = 10.0 * (pv / pb.max(1.0e-30)).log10();
+                                max_local_db = max_local_db.max(local_db);
+                            }
+                            let delta_level = 10.0 * (num / den.max(1.0e-30)).log10();
+                            rms += wet_mix * delta_level;
+                            crest += wet_mix * 0.25 * (max_local_db - delta_level).max(0.0);
+                        }
                         (rms, crest)
                     }
                     _ => {

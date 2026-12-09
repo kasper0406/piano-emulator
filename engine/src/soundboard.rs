@@ -114,6 +114,10 @@ pub const MIC_DIFFUSE_COHERENCE: (f32, f32) = (0.25, 8.0);
 /// a source this model has a meaning for.
 pub const MIC_SOURCE_EXTENT_M: (f32, f32) = (0.0, 3.0);
 
+/// Bound on [`MicVoicing::position_coloration`]: opt-in mic-position-dependent
+/// spectral coloration weight (`0.0..=1.0`, 0.0 = strict mono fold-down invariance).
+pub const MIC_POSITION_COLORATION: (f32, f32) = (0.0, 1.0);
+
 /// Pan positions the line source's quadrature is evaluated at, once, at preset
 /// load. Odd, so that `pan = 0` — where the two capsules must be exactly
 /// equidistant — is a node of the table rather than an interpolation between
@@ -1278,10 +1282,11 @@ impl Soundboard {
     /// The board presented through a virtual microphone pair, or through the
     /// pan-pot when `mics` is `None`.
     pub fn with_mics(voicing: &SoundboardVoicing, mics: Option<&MicVoicing>) -> Self {
+        let mics_voicing = mics;
         let mics = mics.map(Mics::new);
         let stage = if let Some(open_plate) = &voicing.open_plate {
             BoardStage::OpenPlate {
-                radiator: Box::new(OpenPlateRadiator::new(open_plate)),
+                radiator: Box::new(OpenPlateRadiator::with_mics(open_plate, mics_voicing)),
                 board_mix: voicing.board_mix.clamp(0.0, 1.0),
             }
         } else {
@@ -2397,6 +2402,7 @@ mod tests {
             width: 1.0,
             diffuse_coherence: 1.0,
             source_extent_m: 0.0,
+            position_coloration: 0.0,
             modal: None,
             unison_field: None,
         }
@@ -2523,6 +2529,7 @@ mod tests {
                 width,
                 diffuse_coherence: coherence,
                 source_extent_m: extent,
+                position_coloration: 0.0,
                 modal,
                 unison_field: None,
             };
@@ -3786,45 +3793,98 @@ mod tests {
 
     #[test]
     fn open_plate_preserves_mono_fold_down_invariance_with_mics() {
+        for upright_cabinet in [0.0_f32, 1.0] {
+            let mut v = voicing();
+            v.board_mix = 1.0;
+            v.open_plate = Some(crate::preset::OpenPlateVoicing {
+                body_trim_db: -0.8,
+                presence_db: 0.8,
+                air_shelf_db: -6.0,
+                upright_cabinet,
+                ..crate::preset::OpenPlateVoicing::default()
+            });
+            let mv = mic_voicing();
+            for pan in [-0.6f32, 0.0, 0.6] {
+                let mut sb_pan = Soundboard::new(&v);
+                let mut sb_mics = Soundboard::with_mics(&v, Some(&mv));
+                let mut state = 0x1234_5678u32;
+                let noise: Vec<f32> = (0..120 * BLOCK)
+                    .map(|_| {
+                        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        0.02 * ((state >> 8) as f32 / (1 << 23) as f32 - 1.0)
+                    })
+                    .collect();
+                let (pl, pr) = render_pair(&mut sb_pan, pan, 120, |t| noise[t]);
+                let (ml, mr) = render_pair(&mut sb_mics, pan, 120, |t| noise[t]);
+                let (mut worst, mut level) = (0.0f32, 0.0f32);
+                let (mut diff_sq, mut ref_sq) = (0.0f64, 0.0f64);
+                for i in 0..pl.len() {
+                    let mp = 0.5 * (pl[i] + pr[i]);
+                    let mm = 0.5 * (ml[i] + mr[i]);
+                    worst = worst.max((mp - mm).abs());
+                    level = level.max(mp.abs());
+                    diff_sq += f64::from(mp - mm).powi(2);
+                    ref_sq += f64::from(mp).powi(2);
+                }
+                assert!(level > 0.01);
+                let peak_db = 20.0 * (worst / level).log10();
+                let rms_db = 10.0 * (diff_sq / ref_sq.max(1e-30)).log10();
+                assert!(
+                    peak_db < -100.0 && rms_db < -110.0,
+                    "upright={upright_cabinet} pan {pan}: open_plate broke mono invariance (peak {peak_db:.1} dB, rms {rms_db:.1} dB)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn open_plate_position_coloration_shifts_spectral_balance_with_mic_height() {
         let mut v = voicing();
         v.board_mix = 1.0;
-        v.open_plate = Some(crate::preset::OpenPlateVoicing {
-            body_trim_db: -0.8,
-            presence_db: 0.8,
-            air_shelf_db: -6.0,
-            ..crate::preset::OpenPlateVoicing::default()
-        });
-        let mv = mic_voicing();
-        for pan in [-0.6f32, 0.0, 0.6] {
-            let mut sb_pan = Soundboard::new(&v);
-            let mut sb_mics = Soundboard::with_mics(&v, Some(&mv));
-            let mut state = 0x1234_5678u32;
-            let noise: Vec<f32> = (0..120 * BLOCK)
-                .map(|_| {
-                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    0.02 * ((state >> 8) as f32 / (1 << 23) as f32 - 1.0)
-                })
-                .collect();
-            let (pl, pr) = render_pair(&mut sb_pan, pan, 120, |t| noise[t]);
-            let (ml, mr) = render_pair(&mut sb_mics, pan, 120, |t| noise[t]);
-            let (mut worst, mut level) = (0.0f32, 0.0f32);
-            let (mut diff_sq, mut ref_sq) = (0.0f64, 0.0f64);
-            for i in 0..pl.len() {
-                let mp = 0.5 * (pl[i] + pr[i]);
-                let mm = 0.5 * (ml[i] + mr[i]);
-                worst = worst.max((mp - mm).abs());
-                level = level.max(mp.abs());
-                diff_sq += f64::from(mp - mm).powi(2);
-                ref_sq += f64::from(mp).powi(2);
+        v.shelf_gain_db = 0.0;
+        v.open_plate = Some(crate::preset::OpenPlateVoicing::default());
+
+        let mut close_mv = mic_voicing();
+        close_mv.height_m = 0.08;
+        close_mv.spacing_m = 0.36;
+        close_mv.span_m = 1.45;
+        close_mv.position_coloration = 1.0;
+
+        let mut far_mv = close_mv;
+        far_mv.height_m = 0.80;
+
+        let mut sb_close = Soundboard::with_mics(&v, Some(&close_mv));
+        let mut sb_far = Soundboard::with_mics(&v, Some(&far_mv));
+        let mut state = 0x9E37_79B9u32;
+        let noise: Vec<f32> = (0..120 * BLOCK)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                0.015 * ((state >> 8) as f32 / (1 << 23) as f32 - 1.0)
+            })
+            .collect();
+        let (cl, cr) = render_pair(&mut sb_close, 0.0, 120, |t| noise[t]);
+        let (fl, fr) = render_pair(&mut sb_far, 0.0, 120, |t| noise[t]);
+
+        // First-difference energy (high-frequency proxy) relative to total energy
+        // must be clearly higher for close-miked (8 cm) than overhead (80 cm).
+        let hf_ratio = |l: &[f32], r: &[f32]| -> f64 {
+            let mut tot = 0.0f64;
+            let mut diff = 0.0f64;
+            let mut prev = 0.0f64;
+            for (&a, &b) in l.iter().zip(r) {
+                let m = 0.5 * (f64::from(a) + f64::from(b));
+                tot += m * m;
+                diff += (m - prev).powi(2);
+                prev = m;
             }
-            assert!(level > 0.01);
-            let peak_db = 20.0 * (worst / level).log10();
-            let rms_db = 10.0 * (diff_sq / ref_sq.max(1e-30)).log10();
-            assert!(
-                peak_db < -100.0 && rms_db < -110.0,
-                "pan {pan}: open_plate broke mono invariance (peak {peak_db:.1} dB, rms {rms_db:.1} dB)"
-            );
-        }
+            diff / tot.max(1.0e-30)
+        };
+        let r_close = hf_ratio(&cl, &cr);
+        let r_far = hf_ratio(&fl, &fr);
+        assert!(
+            r_close > r_far * 1.15,
+            "close mic HF proxy ({r_close:.4}) should exceed overhead ({r_far:.4}) by >15%"
+        );
     }
 
     #[test]

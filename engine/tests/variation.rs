@@ -294,27 +294,42 @@ fn version_1_mapping_golden_fixture() {
     let op = v.soundboard.open_plate.as_ref().unwrap();
     let mics = v.voicing.mics.as_ref().unwrap();
 
-    let approx = |actual: f32, expected: f32, tol: f32, name: &str| {
-        assert!(
-            (actual - expected).abs() <= tol,
-            "v1 golden mismatch on {name}: got {actual}, expected {expected} (tol {tol})"
-        );
-    };
-    approx(v.notes.f0_hz[c4], 261.30338, 1e-4, "f0_hz[C4]");
-    approx(v.notes.damper_sigma[c4], 11.8178425, 1e-5, "damper_sigma[C4]");
-    approx(v.notes.sigma0[c4], 0.56293666, 1e-6, "sigma0[C4]");
-    approx(
-        v.notes.hammer_stiffness[c4],
-        16_835_084_000.0,
-        1.0e5,
-        "hammer_stiffness[C4]",
+    assert_eq!(v.notes.f0_hz[c4].to_bits(), 261.30338_f32.to_bits(), "f0_hz[C4] bits");
+    assert_eq!(
+        v.notes.damper_sigma[c4].to_bits(),
+        11.8178425_f32.to_bits(),
+        "damper_sigma[C4] bits"
     );
-    approx(v.notes.detune_cents[c4], 3.2136064, 1e-5, "detune_cents[C4]");
-    approx(v.voicing.excitation_scale, 0.3951732, 1e-6, "excitation_scale");
-    approx(op.t60_lf_s, 0.09824201, 1e-6, "open_plate.t60_lf_s");
-    approx(op.lid_mix, 0.3337057, 1e-6, "open_plate.lid_mix");
-    approx(op.stereo_width, 0.63770646, 1e-6, "open_plate.stereo_width");
-    approx(mics.spacing_m, 0.31989762, 1e-6, "mics.spacing_m");
+    assert_eq!(
+        v.notes.sigma0[c4].to_bits(),
+        0.56293666_f32.to_bits(),
+        "sigma0[C4] bits"
+    );
+    assert_eq!(
+        v.notes.hammer_stiffness[c4].to_bits(),
+        16_835_084_000.0_f32.to_bits(),
+        "hammer_stiffness[C4] bits"
+    );
+    assert_eq!(
+        v.notes.detune_cents[c4].to_bits(),
+        3.2136064_f32.to_bits(),
+        "detune_cents[C4] bits"
+    );
+    assert_eq!(
+        v.voicing.excitation_scale.to_bits(),
+        0.3951732_f32.to_bits(),
+        "excitation_scale bits"
+    );
+    assert_eq!(op.t60_lf_s.to_bits(), 0.09824201_f32.to_bits(), "open_plate.t60_lf_s bits");
+    assert_eq!(op.lid_mix.to_bits(), 0.3337057_f32.to_bits(), "open_plate.lid_mix bits");
+    assert_eq!(
+        op.stereo_width.to_bits(),
+        0.63770646_f32.to_bits(),
+        "open_plate.stereo_width bits"
+    );
+    assert_eq!(op.upright_cabinet, 0.0, "default upright_cabinet stays 0.0");
+    assert_eq!(mics.spacing_m.to_bits(), 0.31989762_f32.to_bits(), "mics.spacing_m bits");
+    assert_eq!(mics.position_coloration, 0.0, "default position_coloration stays 0.0");
 }
 
 #[test]
@@ -833,9 +848,11 @@ fn all_seven_presets_acoustic_invariants_and_diversity_at_full_amount() {
                     for (seed_idx, &seed) in seeds.iter().enumerate() {
                         let varied = base.varied(Variation::new(1.0, seed)).unwrap();
 
-                        // 1a. Open-plate radiator sample-0 zero-latency onset + 2048-sample horizon.
+                        // 1a. Open-plate radiator sample-0 zero-latency onset + 2048-sample horizon
+                        //     exercising the varied preset's actual virtual mic configuration.
                         if let Some(op) = &varied.soundboard.open_plate {
-                            let mut rad = OpenPlateRadiator::new(op);
+                            let mut rad =
+                                OpenPlateRadiator::with_mics(op, varied.voicing.mics.as_ref());
                             let mut ir_l = Vec::with_capacity(total_ir_blocks * BLOCK);
                             let mut ir_r = Vec::with_capacity(total_ir_blocks * BLOCK);
                             let (mut ol, mut or_) = ([0.0_f32; BLOCK], [0.0_f32; BLOCK]);
@@ -1184,5 +1201,111 @@ fn acoustic_regressions_headroom_rms_and_low_corner_coherence() {
                 "{corner} Hz base seed={seed}: bass r0 dropped to {r0:.4} (base={base_r0:.4})"
             );
         }
+    }
+
+    // 4. Upright cabinet + mic coloration presets stay strictly below LIMIT_THRESHOLD
+    //    on FF10 across 100 seeds at full amount and intermediate amount=0.25, and
+    //    converge continuously (both controls and synthesized FIR kernels) as amount -> 0+.
+    for name in ["upright-parlour.toml", "vintage-honkytonk.toml"] {
+        let base = load_builtin(name);
+        let (bl, br) = render_to_buffer(&base, &ff_chord, 0.5);
+        let base_ff = bl.iter().chain(&br).fold(0.0_f32, |m, &v| m.max(v.abs()));
+        assert!(
+            base_ff < LIMIT_THRESHOLD,
+            "{name} unvaried base FF10 peak {base_ff:.5} >= {LIMIT_THRESHOLD:.5}"
+        );
+        let mut worst_full = 0.0_f32;
+        for seed in 1_u64..=100 {
+            let varied = base.varied(Variation::new(1.0, seed)).unwrap();
+            let (l, r) = render_to_buffer(&varied, &ff_chord, 0.5);
+            let peak = l.iter().chain(&r).fold(0.0_f32, |m, &v| m.max(v.abs()));
+            worst_full = worst_full.max(peak);
+            assert!(
+                peak < LIMIT_THRESHOLD,
+                "{name} amount=1.0 seed={seed}: FF10 peak {peak:.5} >= {LIMIT_THRESHOLD:.5}"
+            );
+        }
+        for &seed in &[1_u64, 6, 12, 25, 31, 42, 48, 59, 76, 100] {
+            let varied = base.varied(Variation::new(0.25, seed)).unwrap();
+            let (l, r) = render_to_buffer(&varied, &ff_chord, 0.5);
+            let peak = l.iter().chain(&r).fold(0.0_f32, |m, &v| m.max(v.abs()));
+            assert!(
+                peak < LIMIT_THRESHOLD,
+                "{name} amount=0.25 seed={seed}: FF10 peak {peak:.5} >= {LIMIT_THRESHOLD:.5}"
+            );
+        }
+        println!(
+            "{name} FF10 peak: base {base_ff:.5}, amount=1.0 (100 seeds) max {worst_full:.5} (< {LIMIT_THRESHOLD:.5})"
+        );
+    }
+
+    // Kernel & control continuity across amounts `[0, 1e-6, 1e-4, 0.25, 1.0]` on
+    // both neutral (`default.toml`) and active upright (`upright-parlour.toml`,
+    // `vintage-honkytonk.toml` with `upright_cabinet == 1.0`) bases.
+    for name in ["default.toml", "upright-parlour.toml", "vintage-honkytonk.toml"] {
+        let base = load_builtin(name);
+        let base_op = base.soundboard.open_plate.as_ref().unwrap();
+        let (bh, bd) = piano_emulator::open_plate::synthesize_kernels_with_mics(
+            base_op,
+            base.voicing.mics.as_ref(),
+        );
+        let mut prev_dist = 0.0_f64;
+        for &amount in &[0.0_f32, 1.0e-6, 1.0e-4, 0.25, 1.0] {
+            let v = base.varied(Variation::new(amount, 42)).unwrap();
+            let v_op = v.soundboard.open_plate.as_ref().unwrap();
+            let v_m = v.voicing.mics.as_ref().unwrap();
+            let b_m = base.voicing.mics.as_ref().unwrap();
+            let (vh, vd) = piano_emulator::open_plate::synthesize_kernels_with_mics(
+                v_op,
+                v.voicing.mics.as_ref(),
+            );
+            let k_dist = bh
+                .iter()
+                .zip(&vh)
+                .chain(bd.iter().zip(&vd))
+                .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            if amount == 0.0 {
+                assert_eq!(k_dist, 0.0);
+            } else if amount <= 1.0e-6 {
+                assert!(
+                    (v_op.upright_cabinet - base_op.upright_cabinet).abs() < 1.0e-5
+                        && (v_m.position_coloration - b_m.position_coloration).abs() < 1.0e-5
+                        && k_dist < 1.0e-4,
+                    "{name} amount={amount}: discontinuity detected (k_dist={k_dist:e})"
+                );
+            } else if amount <= 1.0e-4 {
+                assert!(
+                    k_dist < 5.0e-3 && k_dist >= prev_dist,
+                    "{name} amount={amount}: unexpected kernel jump (k_dist={k_dist:e}, prev={prev_dist:e})"
+                );
+            }
+            prev_dist = k_dist;
+        }
+    }
+
+    // Dry board (`board_mix = 0.0`) receives identical Section 7 excitation_scale
+    // and velocity_curve calibration regardless of inaudible cabinet/mic coloration.
+    let mut dry_plain = Preset::default();
+    dry_plain.soundboard.board_mix = 0.0;
+    let mut dry_colored = dry_plain.clone();
+    dry_colored.soundboard.open_plate.as_mut().unwrap().upright_cabinet = 0.9;
+    dry_colored.voicing.mics.as_mut().unwrap().height_m = 0.12;
+    dry_colored.voicing.mics.as_mut().unwrap().position_coloration = 0.8;
+    dry_plain.validate().unwrap();
+    dry_colored.validate().unwrap();
+    for seed in [1_u64, 7, 42, 99] {
+        let vp = dry_plain.varied(Variation::new(1.0, seed)).unwrap();
+        let vc = dry_colored.varied(Variation::new(1.0, seed)).unwrap();
+        assert_eq!(
+            vp.voicing.excitation_scale.to_bits(),
+            vc.voicing.excitation_scale.to_bits(),
+            "dry board_mix=0 seed={seed}: coloration altered excitation_scale"
+        );
+        assert_eq!(
+            vp.hammer.velocity_curve, vc.hammer.velocity_curve,
+            "dry board_mix=0 seed={seed}: coloration altered velocity_curve"
+        );
     }
 }

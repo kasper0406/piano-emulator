@@ -224,6 +224,20 @@ pub fn engine_fingerprint() -> Fingerprint {
             let (left, right) = render_to_buffer(&preset, &events, duration_s);
             print.samples(&left).samples(&right);
         }
+        // Exercise upright cabinet radiation and opt-in mic-position spectral
+        // coloration so any change to either DSP path invalidates cached renders.
+        {
+            let mut preset = Preset::default();
+            if let Some(op) = preset.soundboard.open_plate.as_mut() {
+                op.upright_cabinet = 0.85;
+            }
+            let mut m = probe_mics();
+            m.position_coloration = 0.75;
+            preset.voicing.mics = Some(m);
+            let events = [RenderEvent::new(0.0, Event::NoteOn { key, vel })];
+            let (left, right) = render_to_buffer(&preset, &events, duration_s);
+            print.samples(&left).samples(&right);
+        }
         print
     })
 }
@@ -249,6 +263,7 @@ fn probe_mics() -> MicVoicing {
         // none to cover yet. Adding the probe now would re-render the whole
         // cache to prove that nothing sounds different.
         source_extent_m: 0.0,
+        position_coloration: 0.0,
         // The lift is **0.99 and not 2.0** since item 418 railed it at one: a
         // fingerprint probe is a preset, and a preset the schema refuses is not
         // a description of what this engine renders. Changing it misses every

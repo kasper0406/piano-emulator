@@ -121,6 +121,7 @@ span_m = 1.32
 width = 0.26
 diffuse_coherence = 0.4
 source_extent_m = 0.14
+position_coloration = 0.75
 
 [hammer]
 felt_hysteresis = 0.17
@@ -195,6 +196,7 @@ body_trim_db = -0.5
 presence_hz = 1250.0
 presence_db = 1.6
 air_shelf_db = -2.0
+upright_cabinet = 1.0
 
 [[soundboard.body_modes]]
 hz = 78.0

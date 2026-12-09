@@ -20,6 +20,7 @@ pub const OPEN_PLATE_TRIM_DB: (f32, f32) = (-6.0, 6.0);
 pub const OPEN_PLATE_PRESENCE_HZ: (f32, f32) = (400.0, 3_000.0);
 pub const OPEN_PLATE_AIR_HZ: (f32, f32) = (2_500.0, 16_000.0);
 pub const OPEN_PLATE_AIR_DB: (f32, f32) = (-18.0, 6.0);
+pub const OPEN_PLATE_UPRIGHT_CABINET: (f32, f32) = (0.0, 1.0);
 
 /// Default mid-presence contour center frequency (Hz).
 pub const DEFAULT_OPEN_PLATE_PRESENCE_HZ: f32 = 1_400.0;
@@ -159,6 +160,13 @@ pub struct OpenPlateVoicing {
         serialize_with = "short::scalar"
     )]
     pub air_shelf_db: f32,
+    /// Optional upright cabinet geometry & enclosure coloration (`0.0..=1.0`, 0.0 = grand open plate).
+    #[serde(
+        default,
+        skip_serializing_if = "is_zero",
+        serialize_with = "short::scalar"
+    )]
+    pub upright_cabinet: f32,
 }
 
 impl Default for OpenPlateVoicing {
@@ -176,6 +184,7 @@ impl Default for OpenPlateVoicing {
             presence_db: 0.0,
             air_shelf_hz: DEFAULT_OPEN_PLATE_AIR_HZ,
             air_shelf_db: 0.0,
+            upright_cabinet: 0.0,
         }
     }
 }
@@ -227,6 +236,11 @@ impl OpenPlateVoicing {
             self.air_shelf_db,
             OPEN_PLATE_AIR_DB,
         )?;
+        within(
+            "soundboard.open_plate.upright_cabinet",
+            self.upright_cabinet,
+            OPEN_PLATE_UPRIGHT_CABINET,
+        )?;
         Ok(())
     }
 }
@@ -255,5 +269,14 @@ mod tests {
             nan.validate().unwrap_err().field,
             "soundboard.open_plate.air_shelf_db"
         );
+
+        for bad_cab in [-0.01_f32, 1.01, f32::NAN, f32::INFINITY] {
+            let mut cab = OpenPlateVoicing::default();
+            cab.upright_cabinet = bad_cab;
+            assert_eq!(
+                cab.validate().unwrap_err().field,
+                "soundboard.open_plate.upright_cabinet"
+            );
+        }
     }
 }

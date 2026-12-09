@@ -429,6 +429,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                     width: n[3],
                     diffuse_coherence: n[4],
                     source_extent_m: extent,
+                    position_coloration: 0.0,
                     modal: (n.len() > head).then(|| ModalBand {
                         lo_hz: n[head],
                         hi_hz: n[head + 1],
@@ -740,10 +741,17 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         width: base.voicing.mics.map_or(1.0, |m| m.width),
         diffuse_coherence: base.voicing.mics.map_or(1.0, |m| m.diffuse_coherence),
         source_extent_m: base.voicing.mics.map_or(0.0, |m| m.source_extent_m),
+        position_coloration: base.voicing.mics.map_or(0.0, |m| m.position_coloration),
         modal: base.voicing.mics.and_then(|m| m.modal),
         unison_field: base.voicing.mics.and_then(|m| m.unison_field),
     };
-    let mut voicing = set.unwrap_or(measured);
+    let mut voicing = match set {
+        Some(mut s) => {
+            s.position_coloration = base.voicing.mics.map_or(0.0, |m| m.position_coloration);
+            s
+        }
+        None => measured,
+    };
     let mut trimmed = None;
     if wants("coherence") {
         println!("\ncoherence: width and diffuse_coherence, geometry held at the measured delays");

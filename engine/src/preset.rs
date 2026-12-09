@@ -75,7 +75,8 @@ use crate::resonance::{BridgeFilter, MAX_BRIDGE_LOOP_GAIN, MAX_COUPLING};
 use crate::soundboard::{
     EARLY_DISPERSION, EARLY_HF_HZ, EARLY_LID_SCALE, EARLY_MIX, LF_RADIATION_HZ, MAX_MIC_SPACING_M,
     MAX_PAN_SPREAD, MIC_DIFFUSE_COHERENCE, MIC_HEIGHT_M, MIC_MODAL_HZ, MIC_MODAL_LIFT,
-    MIC_SOURCE_EXTENT_M, MIC_SPAN_M, MIC_UNISON_FIELD_DEPTH, MIC_UNISON_FIELD_HZ, MIC_UNISON_FIELD_TILT, MIC_WIDTH,
+    MIC_POSITION_COLORATION, MIC_SOURCE_EXTENT_M, MIC_SPAN_M, MIC_UNISON_FIELD_DEPTH,
+    MIC_UNISON_FIELD_HZ, MIC_UNISON_FIELD_TILT, MIC_WIDTH,
 };
 use crate::string::{
     PartialShaping, StringParams, MAX_COMB_FLOOR, MAX_CONTACT_WIDTH, MAX_PARTIAL_GAIN,
@@ -349,6 +350,19 @@ pub struct MicVoicing {
         serialize_with = "short::scalar"
     )]
     pub source_extent_m: f32,
+    /// Opt-in mic-position-dependent spectral coloration weight (`0.0..=1.0`).
+    ///
+    /// Zero — the default — leaves the mono fold-down strictly invariant to
+    /// `[voicing.mics]` across the linear operating range. Positive values bake
+    /// smooth, bounded proximity/presence/air coloration derived from capsule
+    /// height, normalized spacing, lid mix, and cabinet profile into the
+    /// `[soundboard.open_plate]` kernels (no effect on legacy FDN boards).
+    #[serde(
+        default,
+        skip_serializing_if = "is_zero",
+        serialize_with = "short::scalar"
+    )]
+    pub position_coloration: f32,
     /// The band over which the board is **mode-controlled** and the pair sees
     /// its two capsules in opposition.
     ///
@@ -1902,6 +1916,12 @@ impl Preset {
                 MIC_SOURCE_EXTENT_M.0,
                 MIC_SOURCE_EXTENT_M.1,
             )?;
+            within(
+                "voicing.mics.position_coloration",
+                m.position_coloration,
+                MIC_POSITION_COLORATION.0,
+                MIC_POSITION_COLORATION.1,
+            )?;
             if let Some(b) = &m.modal {
                 within(
                     "voicing.mics.modal.lo_hz",
@@ -3321,6 +3341,7 @@ impl Default for Preset {
                     width: 0.28,
                     diffuse_coherence: 2.0,
                     source_extent_m: 0.20,
+                    position_coloration: 0.0,
                     modal: None,
                     unison_field: None,
                 }),
@@ -3849,6 +3870,7 @@ mod tests {
             width: 0.25,
             diffuse_coherence: 5.0,
             source_extent_m: 0.0,
+            position_coloration: 0.0,
             modal: Some(ModalBand {
                 lo_hz: 190.0,
                 hi_hz: 330.0,
@@ -4696,6 +4718,7 @@ mod tests {
             width: 0.25,
             diffuse_coherence: 5.0,
             source_extent_m: 0.0,
+            position_coloration: 0.0,
             modal: Some(ModalBand {
                 lo_hz: 190.0,
                 hi_hz: 330.0,
@@ -4723,6 +4746,7 @@ mod tests {
                 width: MIC_WIDTH.1,
                 diffuse_coherence: MIC_DIFFUSE_COHERENCE.1,
                 source_extent_m: MIC_SOURCE_EXTENT_M.1,
+                position_coloration: MIC_POSITION_COLORATION.1,
                 modal: Some(ModalBand {
                     lo_hz: MIC_MODAL_HZ.0,
                     hi_hz: MIC_MODAL_HZ.1,
@@ -4737,6 +4761,7 @@ mod tests {
                 width: MIC_WIDTH.0,
                 diffuse_coherence: MIC_DIFFUSE_COHERENCE.0,
                 source_extent_m: MIC_SOURCE_EXTENT_M.0,
+                position_coloration: MIC_POSITION_COLORATION.0,
                 modal: None,
                 unison_field: None,
             },
@@ -5108,7 +5133,7 @@ mod tests {
         let base = Preset::default();
         assert!(base.validate().is_ok());
 
-        let bad_cases: [(&str, fn(&mut OpenPlateVoicing)); 13] = [
+        let bad_cases: [(&str, fn(&mut OpenPlateVoicing)); 17] = [
             ("plate_mix", |op| op.plate_mix = -0.1),
             ("plate_mix", |op| op.plate_mix = 2.0),
             ("stereo_width", |op| op.stereo_width = 1.5),
@@ -5122,6 +5147,10 @@ mod tests {
             ("presence_db", |op| op.presence_db = -9.0),
             ("air_shelf_hz", |op| op.air_shelf_hz = 20_000.0),
             ("air_shelf_db", |op| op.air_shelf_db = f32::NAN),
+            ("upright_cabinet", |op| op.upright_cabinet = -0.01),
+            ("upright_cabinet", |op| op.upright_cabinet = 1.01),
+            ("upright_cabinet", |op| op.upright_cabinet = f32::NAN),
+            ("upright_cabinet", |op| op.upright_cabinet = f32::INFINITY),
         ];
 
         for (field, mutate) in bad_cases {
@@ -5136,5 +5165,61 @@ mod tests {
                 "error `{err}` did not mention field `{field}`"
             );
         }
+
+        // Also validate voicing.mics.position_coloration rails and non-finite rejection.
+        for bad_pc in [-0.01_f32, 1.01, f32::NAN, f32::INFINITY] {
+            let mut p = base.clone();
+            p.voicing.mics.as_mut().unwrap().position_coloration = bad_pc;
+            let err = p
+                .validate()
+                .expect_err(&format!("expected position_coloration={bad_pc} to fail"))
+                .to_string();
+            assert!(
+                err.contains("position_coloration"),
+                "error `{err}` did not mention position_coloration"
+            );
+        }
+    }
+
+    #[test]
+    fn upright_cabinet_and_position_coloration_roundtrip_and_omit_zero() {
+        let base = Preset::default();
+        let canonical = base.to_toml();
+        assert!(!canonical.contains("upright_cabinet"));
+        assert!(!canonical.contains("position_coloration"));
+
+        // Explicit zeros in TOML parse cleanly and serialize back without the keys.
+        let with_zeros = canonical
+            .replace(
+                "air_shelf_db = -3.5",
+                "air_shelf_db = -3.5\nupright_cabinet = 0.0",
+            )
+            .replace(
+                "source_extent_m = 0.2",
+                "source_extent_m = 0.2\nposition_coloration = 0.0",
+            );
+        assert!(with_zeros.contains("upright_cabinet = 0.0"));
+        assert!(with_zeros.contains("position_coloration = 0.0"));
+        let parsed = Preset::from_toml(&with_zeros).expect("explicit zeros parse");
+        assert_eq!(parsed.to_toml(), canonical);
+
+        // Nonzero values alongside [voicing.mics.unison_field] serialize cleanly
+        // (scalar precedes sub-table in TOML) and round-trip byte-for-byte.
+        let mut active = base.clone();
+        active.soundboard.open_plate.as_mut().unwrap().upright_cabinet = 0.85;
+        let m = active.voicing.mics.as_mut().unwrap();
+        m.position_coloration = 0.65;
+        m.unison_field = Some(UnisonField {
+            depth: 0.45,
+            tilt: -0.2,
+            lo_hz: 140.0,
+        });
+        active.validate().expect("active upright + mic coloration valid");
+        let toml1 = active.to_toml();
+        assert!(toml1.contains("upright_cabinet = 0.85"));
+        assert!(toml1.contains("position_coloration = 0.65"));
+        let reparsed = Preset::from_toml(&toml1).expect("active reparses");
+        assert_eq!(reparsed, active);
+        assert_eq!(reparsed.to_toml(), toml1);
     }
 }
