@@ -27,7 +27,7 @@
 //!    `stereo_corner_hz` while staying mono-coherent in the bass.
 //! 4. Exact unity broadband RMS normalization: `||h||_2^2 + ||d||_2^2 == 1.0`.
 
-use crate::preset::OpenPlateVoicing;
+use crate::preset::{MicVoicing, OpenPlateVoicing};
 use crate::types::{BLOCK, SAMPLE_RATE};
 use std::f64::consts::{PI, TAU};
 
@@ -56,13 +56,17 @@ pub use piano_emulator_schema::{
     OPEN_PLATE_AIR_DB, OPEN_PLATE_AIR_HZ, OPEN_PLATE_LID_MIX, OPEN_PLATE_MIX,
     OPEN_PLATE_PRESENCE_HZ, OPEN_PLATE_STEREO_CORNER_HZ, OPEN_PLATE_STEREO_WIDTH,
     OPEN_PLATE_T60_HF, OPEN_PLATE_T60_LF, OPEN_PLATE_T60_MID, OPEN_PLATE_TRIM_DB,
+    OPEN_PLATE_UPRIGHT_CABINET,
 };
 
 /// Peak floor below which a block is considered silent for the idle fast-path.
 const QUIET_THRESHOLD: f32 = 1.0e-20;
 
-/// Fixed deterministic seed for clean-room plate modal phases and rib-bay tail.
+/// Fixed deterministic seed for clean-room grand plate modal phases and rib-bay tail.
 const PLATE_SEED: u64 = 0x5049_414E_4F50_4C54;
+
+/// Fixed deterministic seed for clean-room upright plate modal phases and diffuse body.
+const UPRIGHT_PLATE_SEED: u64 = 0x5550_5249_4748_5432;
 
 /// Zero-allocation radix-2 256-point real FFT implemented via a packed 128-point complex FFT.
 #[derive(Clone)]
@@ -278,7 +282,13 @@ pub struct OpenPlateRadiator {
 
 impl OpenPlateRadiator {
     pub fn new(voicing: &OpenPlateVoicing) -> Self {
-        let (h, d) = synthesize_kernels(voicing);
+        Self::with_mics(voicing, None)
+    }
+
+    /// Builds a radiator with optional virtual mic geometry for opt-in
+    /// mic-position-dependent spectral coloration (`MicVoicing::position_coloration`).
+    pub fn with_mics(voicing: &OpenPlateVoicing, mics: Option<&MicVoicing>) -> Self {
+        let (h, d) = synthesize_kernels_with_mics(voicing, mics);
         Self::from_kernels(&h, &d)
     }
 
@@ -559,7 +569,7 @@ fn fft_f64_in_place(re: &mut [f64], im: &mut [f64], inverse: bool) {
 }
 
 /// Construction-time `f64` biquad filter (direct form II transposed).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct DesignBiquad {
     b0: f64,
     b1: f64,
@@ -605,6 +615,23 @@ impl DesignBiquad {
         }
     }
 
+    /// 2nd-order RBJ low shelf (slope `1.0` = maximally flat Butterworth transition).
+    fn low_shelf(hz: f64, gain_db: f64) -> Self {
+        let a = 10.0f64.powf(gain_db / 40.0);
+        let w = (TAU * hz / f64::from(SAMPLE_RATE)).clamp(1.0e-6, 3.0);
+        let (sin, cos) = w.sin_cos();
+        let alpha = 0.5 * sin * std::f64::consts::SQRT_2;
+        let sq_a = 2.0 * a.sqrt() * alpha;
+        let a0 = (a + 1.0) + (a - 1.0) * cos + sq_a;
+        DesignBiquad {
+            b0: a * ((a + 1.0) - (a - 1.0) * cos + sq_a) / a0,
+            b1: 2.0 * a * ((a - 1.0) - (a + 1.0) * cos) / a0,
+            b2: a * ((a + 1.0) - (a - 1.0) * cos - sq_a) / a0,
+            a1: -2.0 * ((a - 1.0) + (a + 1.0) * cos) / a0,
+            a2: ((a + 1.0) + (a - 1.0) * cos - sq_a) / a0,
+        }
+    }
+
     /// 2nd-order RBJ high shelf (slope `1.0` = maximally flat Butterworth transition).
     fn high_shelf(hz: f64, gain_db: f64) -> Self {
         let a = 10.0f64.powf(gain_db / 40.0);
@@ -620,6 +647,18 @@ impl DesignBiquad {
             a1: 2.0 * ((a - 1.0) - (a + 1.0) * cos) / a0,
             a2: ((a + 1.0) - (a - 1.0) * cos - sq_a) / a0,
         }
+    }
+
+    /// Squared magnitude response `|H(e^{j 2pi hz / fs})|^2`.
+    fn mag_sq_at(&self, hz: f64) -> f64 {
+        let w = TAU * hz / f64::from(SAMPLE_RATE);
+        let (s1, c1) = w.sin_cos();
+        let (s2, c2) = (2.0 * w).sin_cos();
+        let num_re = self.b0 + self.b1 * c1 + self.b2 * c2;
+        let num_im = -(self.b1 * s1 + self.b2 * s2);
+        let den_re = 1.0 + self.a1 * c1 + self.a2 * c2;
+        let den_im = -(self.a1 * s1 + self.a2 * s2);
+        (num_re * num_re + num_im * num_im) / (den_re * den_re + den_im * den_im).max(1.0e-30)
     }
 
     fn filter_vec(&self, x: &[f64]) -> Vec<f64> {
@@ -646,16 +685,177 @@ impl DesignBiquad {
     }
 }
 
-/// Bakes optional smooth L/R-identical contour voicing into `(h, d)` in `f64`
-/// followed by a smooth 4 ms cosine tail taper inside [`OPEN_PLATE_LEN`], so the
-/// radiator keeps a strict 2048-sample hard tail horizon with zero runtime IIR state.
-fn apply_baked_contours(h: &mut [f64], d: &mut [f64], voicing: &OpenPlateVoicing) {
-    let mut active = false;
+/// Piano-band probe frequencies (Hz) and power weights shared between
+/// `ColorationTransfer` level matching and `variation.rs` Section 7 headroom calibration.
+pub(crate) const COLORATION_PROBE_HZ: [f64; 8] = [
+    80.0, 160.0, 315.0, 630.0, 1_250.0, 2_500.0, 5_000.0, 10_000.0,
+];
+pub(crate) const COLORATION_PROBE_W: [f64; 8] =
+    [0.06, 0.14, 0.22, 0.21, 0.17, 0.12, 0.06, 0.02];
+
+/// Analytic transfer `g * C(f)` of the opt-in upright cabinet and mic-position
+/// coloration biquads (shared between kernel synthesis, `variation.rs` Section 7
+/// headroom calibration, and smoothness/transfer unit tests).
+#[derive(Clone, Debug)]
+pub(crate) struct ColorationTransfer {
+    sections: Vec<DesignBiquad>,
+    /// Broadband normalization gain `g` (bounded to `+-1 dB` around unity).
+    pub(crate) norm_gain: f64,
+}
+
+impl ColorationTransfer {
+    /// Builds the opt-in cabinet + mic coloration transfer, returning `None`
+    /// when both are inactive/neutral so legacy presets stay bit-identical.
+    pub(crate) fn from_voicing(
+        voicing: &OpenPlateVoicing,
+        mics: Option<&MicVoicing>,
+    ) -> Option<Self> {
+        let mut sections = Vec::with_capacity(7);
+
+        // 1. Upright cabinet enclosure coloration (scaled by `min(1, plate_mix)`
+        //    so `plate_mix == 0` stays strictly dry).
+        let c = f64::from(voicing.upright_cabinet);
+        let b = c * f64::from(voicing.plate_mix).min(1.0);
+        if b > 1.0e-6 {
+            sections.push(DesignBiquad::low_shelf(85.0, -2.0 * b));
+            sections.push(DesignBiquad::peaking(300.0, 0.72, 2.6 * b));
+            sections.push(DesignBiquad::peaking(960.0, 0.80, 1.6 * b));
+            sections.push(DesignBiquad::high_shelf(5_200.0, -2.0 * b));
+        }
+
+        // 2. Opt-in mic-position-dependent spectral coloration.
+        if let Some(m) = mics {
+            let p = f64::from(m.position_coloration);
+            if p > 1.0e-6 {
+                // Promote reference literals from `f32` so the nominal pose
+                // (`height_m = 0.24`, `spacing_m = 0.36`, `span_m = 1.45`)
+                // evaluates to exact zero.
+                let ref_h = f64::from(0.24_f32);
+                let ref_ratio = f64::from(0.36_f32) / (2.0 * f64::from(1.45_f32));
+                let x = ((ref_h / f64::from(m.height_m)).ln() / 3.0_f64.ln()).clamp(-1.0, 1.0);
+                let norm_sp = f64::from(m.spacing_m) / (2.0 * f64::from(m.span_m));
+                let y = (norm_sp / ref_ratio - 1.0).clamp(-1.0, 1.0);
+                let l = f64::from(voicing.lid_mix) / 0.8;
+
+                let g_prox = p * (1.25 * x + 0.35 * y);
+                let g_pres = p * ((1.05 + 0.30 * l + 0.15 * c) * x - 0.20 * y);
+                let g_air = p * ((2.15 + 0.45 * l - 0.30 * c) * x - 0.75 * y);
+
+                if g_prox.abs() >= 1.0e-6 {
+                    sections.push(DesignBiquad::peaking(240.0, 0.70, g_prox));
+                }
+                if g_pres.abs() >= 1.0e-6 {
+                    sections.push(DesignBiquad::peaking(1_900.0, 0.75, g_pres));
+                }
+                if g_air.abs() >= 1.0e-6 {
+                    sections.push(DesignBiquad::high_shelf(6_200.0, g_air));
+                }
+            }
+        }
+
+        if sections.is_empty() {
+            return None;
+        }
+
+        // Piano-band-weighted power mean of |C(f)|^2 across 80 Hz..10 kHz so
+        // cabinet shading and close/overhead mic tilt stay loudness-matched
+        // within ±1 dB of the base preset without HF shelf cuts over-boosting
+        // the midrange.
+        let eval_c_sq = |hz: f64| -> f64 {
+            let mut p = 1.0_f64;
+            for sec in &sections {
+                p *= sec.mag_sq_at(hz);
+            }
+            p
+        };
+        let mut mean_p = 0.0_f64;
+        for (&hz, &w) in COLORATION_PROBE_HZ.iter().zip(&COLORATION_PROBE_W) {
+            mean_p += w * eval_c_sq(hz);
+        }
+        let mean_db = 10.0 * mean_p.max(1.0e-30).log10();
+        let norm_gain = 10.0_f64.powf(-mean_db.clamp(-2.0, 2.0) / 20.0);
+
+        Some(ColorationTransfer {
+            sections,
+            norm_gain,
+        })
+    }
+
+    /// Squared magnitude `|g * C(hz)|^2`.
+    pub(crate) fn mag_sq_at(&self, hz: f64) -> f64 {
+        let mut p = self.norm_gain * self.norm_gain;
+        for sec in &self.sections {
+            p *= sec.mag_sq_at(hz);
+        }
+        p
+    }
+
+    fn apply_in_place(&self, h: &mut [f64], d: &mut [f64]) {
+        for sec in &self.sections {
+            sec.filter_in_place(h);
+            sec.filter_in_place(d);
+        }
+        let g = self.norm_gain;
+        for v in h.iter_mut() {
+            *v *= g;
+        }
+        for v in d.iter_mut() {
+            *v *= g;
+        }
+    }
+}
+
+/// Evaluates the full intended post-polish contour magnitude squared (legacy
+/// contours times new `g * C(f)`) at `hz`, used by spectral-smoothness tests.
+#[cfg(test)]
+pub(crate) fn intended_contour_mag_sq_at(
+    voicing: &OpenPlateVoicing,
+    mics: Option<&MicVoicing>,
+    hz: f64,
+) -> f64 {
+    let mut p = 1.0_f64;
+    if voicing.body_trim_db.abs() >= 1.0e-4 {
+        p *= DesignBiquad::peaking(160.0, 0.8, f64::from(voicing.body_trim_db)).mag_sq_at(hz);
+    }
+    if voicing.presence_db.abs() >= 1.0e-4 {
+        p *= DesignBiquad::peaking(
+            f64::from(voicing.presence_hz),
+            0.75,
+            f64::from(voicing.presence_db),
+        )
+        .mag_sq_at(hz);
+    }
+    if voicing.air_shelf_db.abs() >= 1.0e-4 {
+        p *= DesignBiquad::high_shelf(
+            f64::from(voicing.air_shelf_hz),
+            f64::from(voicing.air_shelf_db),
+        )
+        .mag_sq_at(hz);
+    }
+    if let Some(color) = ColorationTransfer::from_voicing(voicing, mics) {
+        p *= color.mag_sq_at(hz);
+    }
+    p
+}
+
+/// Bakes optional smooth L/R-identical contour voicing (legacy contours plus
+/// opt-in upright cabinet and mic-position coloration) into `(h, d)` in `f64`,
+/// followed by a single smooth 4 ms cosine tail taper inside [`OPEN_PLATE_LEN`],
+/// so the radiator keeps a strict 2048-sample hard tail horizon with zero
+/// runtime IIR state.
+fn apply_baked_contours(
+    h: &mut [f64],
+    d: &mut [f64],
+    voicing: &OpenPlateVoicing,
+    mics: Option<&MicVoicing>,
+    apply_new_coloration: bool,
+) {
+    let mut legacy_active = false;
     if voicing.body_trim_db.abs() >= 1.0e-4 {
         let f = DesignBiquad::peaking(160.0, 0.8, f64::from(voicing.body_trim_db));
         f.filter_in_place(h);
         f.filter_in_place(d);
-        active = true;
+        legacy_active = true;
     }
     if voicing.presence_db.abs() >= 1.0e-4 {
         let f = DesignBiquad::peaking(
@@ -665,7 +865,7 @@ fn apply_baked_contours(h: &mut [f64], d: &mut [f64], voicing: &OpenPlateVoicing
         );
         f.filter_in_place(h);
         f.filter_in_place(d);
-        active = true;
+        legacy_active = true;
     }
     if voicing.air_shelf_db.abs() >= 1.0e-4 {
         let f = DesignBiquad::high_shelf(
@@ -674,9 +874,22 @@ fn apply_baked_contours(h: &mut [f64], d: &mut [f64], voicing: &OpenPlateVoicing
         );
         f.filter_in_place(h);
         f.filter_in_place(d);
-        active = true;
+        legacy_active = true;
     }
-    if active {
+
+    let new_transfer = if apply_new_coloration {
+        ColorationTransfer::from_voicing(voicing, mics)
+    } else {
+        None
+    };
+    let new_active = if let Some(ref color) = new_transfer {
+        color.apply_in_place(h, d);
+        true
+    } else {
+        false
+    };
+
+    if legacy_active || new_active {
         // Smooth 4 ms (192-sample) half-cosine fade to exact zero at OPEN_PLATE_LEN.
         let fade_len = 192usize;
         let fade_start = OPEN_PLATE_LEN - fade_len;
@@ -687,6 +900,10 @@ fn apply_baked_contours(h: &mut [f64], d: &mut [f64], voicing: &OpenPlateVoicing
             d[i] *= w;
         }
         d[0] = 0.0;
+        if new_active {
+            h[OPEN_PLATE_LEN - 1] = 0.0;
+            d[OPEN_PLATE_LEN - 1] = 0.0;
+        }
     }
 }
 
@@ -732,8 +949,35 @@ fn l2_norm(v: &[f64]) -> f64 {
     v.iter().map(|&x| x * x).sum::<f64>().sqrt()
 }
 
-/// Deterministically synthesizes the clean-room 2048-sample `(h, d)` stereo open-plate kernels.
+/// Deterministically synthesizes the clean-room 2048-sample `(h, d)` stereo open-plate kernels
+/// with no virtual microphone coloration.
 pub fn synthesize_kernels(voicing: &OpenPlateVoicing) -> ([f32; OPEN_PLATE_LEN], [f32; OPEN_PLATE_LEN]) {
+    synthesize_kernels_with_mics(voicing, None)
+}
+
+/// Deterministically synthesizes the clean-room 2048-sample `(h, d)` stereo open-plate kernels
+/// with optional upright cabinet radiation (`voicing.upright_cabinet`) and opt-in
+/// mic-position-dependent spectral coloration (`mics.position_coloration`).
+pub fn synthesize_kernels_with_mics(
+    voicing: &OpenPlateVoicing,
+    mics: Option<&MicVoicing>,
+) -> ([f32; OPEN_PLATE_LEN], [f32; OPEN_PLATE_LEN]) {
+    synthesize_kernels_inner(voicing, mics, true)
+}
+
+#[cfg(test)]
+pub(crate) fn synthesize_kernels_without_new_eq(
+    voicing: &OpenPlateVoicing,
+    mics: Option<&MicVoicing>,
+) -> ([f32; OPEN_PLATE_LEN], [f32; OPEN_PLATE_LEN]) {
+    synthesize_kernels_inner(voicing, mics, false)
+}
+
+fn synthesize_kernels_inner(
+    voicing: &OpenPlateVoicing,
+    mics: Option<&MicVoicing>,
+    apply_new_coloration: bool,
+) -> ([f32; OPEN_PLATE_LEN], [f32; OPEN_PLATE_LEN]) {
     let sr = f64::from(SAMPLE_RATE);
     let mut rng = SplitMix64(PLATE_SEED);
 
@@ -744,13 +988,14 @@ pub fn synthesize_kernels(voicing: &OpenPlateVoicing) -> ([f32; OPEN_PLATE_LEN],
     let t60_mid = f64::from(voicing.t60_mid_s);
     let t60_hf = f64::from(voicing.t60_hf_s);
     let lid_mix = f64::from(voicing.lid_mix);
+    let upright_c = f64::from(voicing.upright_cabinet);
 
-    // Pure dry shortcut if both plate body and stereo width are zero (still honors contours).
+    // Pure dry shortcut if both plate body and stereo width are zero (still honors contours + mics).
     if plate_mix <= 1.0e-6 && q_max <= 1.0e-6 {
         let mut h = vec![0.0f64; OPEN_PLATE_LEN];
         let mut d = vec![0.0f64; OPEN_PLATE_LEN];
         h[0] = 1.0;
-        apply_baked_contours(&mut h, &mut d, voicing);
+        apply_baked_contours(&mut h, &mut d, voicing, mics, apply_new_coloration);
         let mut h_out = [0.0f32; OPEN_PLATE_LEN];
         for i in 0..OPEN_PLATE_LEN {
             h_out[i] = h[i] as f32;
@@ -780,7 +1025,7 @@ pub fn synthesize_kernels(voicing: &OpenPlateVoicing) -> ([f32; OPEN_PLATE_LEN],
         win_causal[i] = tap * late;
     }
 
-    // 1. Orthotropic spruce soundboard modal prior + open-lid mirror aperture.
+    // 1. Orthotropic spruce soundboard modal prior + open-lid mirror aperture (grand).
     const LX: f64 = 1.42;
     const LY: f64 = 1.12;
     const F_SCALE: f64 = 34.0;
@@ -932,31 +1177,32 @@ pub fn synthesize_kernels(voicing: &OpenPlateVoicing) -> ([f32; OPEN_PLATE_LEN],
     let hp2400 = DesignBiquad::butter_2nd(2400.0, true);
     let lp1100 = DesignBiquad::butter_2nd(1100.0, false);
 
-    let make_diffuse_tail = |rng: &mut SplitMix64| -> Vec<f64> {
-        let w_raw: Vec<f64> = (0..OPEN_PLATE_LEN).map(|_| rng.normal()).collect();
-        let b_lo = lp450.filter_vec(&w_raw);
-        let b_md = lp2400.filter_vec(&hp450.filter_vec(&w_raw));
-        let b_hi = hp2400.filter_vec(&w_raw);
-        let mut y = vec![0.0f64; OPEN_PLATE_LEN];
-        for i in 1..OPEN_PLATE_LEN {
-            let ti = t[i];
-            let attack = 1.0 - (-ti / 0.004).exp();
-            let e_lo = (-6.907_755_278_982_137 * ti / t60_lf).exp();
-            let e_md = (-6.907_755_278_982_137 * ti / t60_mid).exp();
-            let e_hi = (-6.907_755_278_982_137 * ti / t60_hf).exp();
-            y[i] = (0.85 * b_lo[i] * e_lo + b_md[i] * e_md + 0.85 * b_hi[i] * e_hi)
-                * attack
-                * taper[i];
-        }
-        let yn = l2_norm(&y).max(1.0e-12);
-        for v in &mut y {
-            *v /= yn;
-        }
-        y
-    };
+    let make_diffuse_tail =
+        |rng: &mut SplitMix64, tl: f64, tm: f64, th: f64, attack_tau: f64| -> Vec<f64> {
+            let w_raw: Vec<f64> = (0..OPEN_PLATE_LEN).map(|_| rng.normal()).collect();
+            let b_lo = lp450.filter_vec(&w_raw);
+            let b_md = lp2400.filter_vec(&hp450.filter_vec(&w_raw));
+            let b_hi = hp2400.filter_vec(&w_raw);
+            let mut y = vec![0.0f64; OPEN_PLATE_LEN];
+            for i in 1..OPEN_PLATE_LEN {
+                let ti = t[i];
+                let attack = 1.0 - (-ti / attack_tau).exp();
+                let e_lo = (-6.907_755_278_982_137 * ti / tl).exp();
+                let e_md = (-6.907_755_278_982_137 * ti / tm).exp();
+                let e_hi = (-6.907_755_278_982_137 * ti / th).exp();
+                y[i] = (0.85 * b_lo[i] * e_lo + b_md[i] * e_md + 0.85 * b_hi[i] * e_hi)
+                    * attack
+                    * taper[i];
+            }
+            let yn = l2_norm(&y).max(1.0e-12);
+            for v in &mut y {
+                *v /= yn;
+            }
+            y
+        };
 
-    let tail_mid = make_diffuse_tail(&mut rng);
-    let tail_side = make_diffuse_tail(&mut rng);
+    let tail_mid = make_diffuse_tail(&mut rng, t60_lf, t60_mid, t60_hf, 0.004);
+    let tail_side = make_diffuse_tail(&mut rng, t60_lf, t60_mid, t60_hf, 0.004);
 
     let p_mid_lp = lp1100.filter_vec(&p_mid_modal);
     let p_side_lp = lp1100.filter_vec(&p_side_modal);
@@ -971,6 +1217,192 @@ pub fn synthesize_kernels(voicing: &OpenPlateVoicing) -> ([f32; OPEN_PLATE_LEN],
     for i in 0..OPEN_PLATE_LEN {
         body_mid[i] /= bm_n;
         body_side[i] /= bs_n;
+    }
+
+    // 2b. Upright cabinet early-body prior (smaller/stiffer vertical spruce plate
+    //     with front/rear dipole radiation + top-opening image), mixed continuously
+    //     with the grand body vector when `upright_cabinet > 0`.
+    if upright_c > 0.0 && plate_mix > 0.0 {
+        const LX_U: f64 = 1.18;
+        const LY_U: f64 = 0.86;
+        const SX: f64 = LX_U / LX;
+        const SY: f64 = LY_U / LY;
+        const F_SCALE_U: f64 = 43.0;
+        const ALPHA_ORTH_U: f64 = 0.44;
+        const BETA_ORTH_U: f64 = 0.12;
+        const MIC_LU: [f64; 3] = [MIC_L[0] * SX, MIC_L[1] * SY, 0.22];
+        const MIC_RU: [f64; 3] = [MIC_R[0] * SX, MIC_R[1] * SY, 0.22];
+
+        let t60_lf_u = 0.96 * t60_lf;
+        let t60_mid_u = 0.86 * t60_mid;
+        let t60_hf_u = 0.75 * t60_hf;
+        let top_gain_scale = 0.08 + 0.20 * lid_mix;
+
+        let mut d_min_u = f64::INFINITY;
+        for &[gx, gy] in &PATCH_XY {
+            let px = gx * SX;
+            let py = gy * SY;
+            let p_front = [px, py, 0.0];
+            let p_rear = [px, py, -0.16];
+            let p_top = [px, 0.80 * LY_U + 0.20 * py, -0.08];
+            for p3 in [p_front, p_rear, p_top] {
+                d_min_u = d_min_u.min(dist3(p3, MIC_LU)).min(dist3(p3, MIC_RU));
+            }
+        }
+
+        let mut patch_geom_u = Vec::with_capacity(PATCH_XY.len());
+        for &[gx, gy] in &PATCH_XY {
+            let px = gx * SX;
+            let py = gy * SY;
+            let p_front = [px, py, 0.0];
+            let p_rear = [px, py, -0.16];
+            let p_top = [px, 0.80 * LY_U + 0.20 * py, -0.08];
+
+            let dl_f = dist3(p_front, MIC_LU);
+            let dr_f = dist3(p_front, MIC_RU);
+            let dl_r = dist3(p_rear, MIC_LU);
+            let dr_r = dist3(p_rear, MIC_RU);
+            let dl_t = dist3(p_top, MIC_LU);
+            let dr_t = dist3(p_top, MIC_RU);
+
+            patch_geom_u.push((
+                px,
+                py,
+                (dl_f - d_min_u) / C_AIR * sr,
+                1.0 / (dl_f + 0.15),
+                (dr_f - d_min_u) / C_AIR * sr,
+                1.0 / (dr_f + 0.15),
+                (dl_r - d_min_u) / C_AIR * sr,
+                -0.18 / (dl_r + 0.20),
+                (dr_r - d_min_u) / C_AIR * sr,
+                -0.18 / (dr_r + 0.20),
+                (dl_t - d_min_u) / C_AIR * sr,
+                top_gain_scale / (dl_t + 0.25),
+                (dr_t - d_min_u) / C_AIR * sr,
+                top_gain_scale / (dr_t + 0.25),
+            ));
+        }
+
+        let mut rng_u = SplitMix64(UPRIGHT_PLATE_SEED);
+        let mut pu_l = vec![0.0f64; OPEN_PLATE_LEN];
+        let mut pu_r = vec![0.0f64; OPEN_PLATE_LEN];
+
+        for m in 1..14 {
+            let mf = m as f64;
+            let m2 = mf * mf;
+            let m4 = m2 * m2;
+            for n in 1..18 {
+                let nf = n as f64;
+                let n2 = nf * nf;
+                let n4 = n2 * n2;
+                let f_mn =
+                    F_SCALE_U * (m4 + 2.0 * ALPHA_ORTH_U * m2 * n2 + BETA_ORTH_U * n4).sqrt();
+                if !(90.0..=1650.0).contains(&f_mn) {
+                    continue;
+                }
+                let mut b_amp = 0.0;
+                for &[gbx, gby] in &BRIDGE_XY {
+                    let bx = gbx * SX;
+                    let by = gby * SY;
+                    b_amp += (mf * PI * bx / LX_U).sin() * (nf * PI * by / LY_U).sin();
+                }
+                b_amp /= BRIDGE_XY.len() as f64;
+                if b_amp.abs() < 0.05 {
+                    continue;
+                }
+                let t60 = if f_mn < 350.0 {
+                    t60_lf_u
+                } else if f_mn >= 1000.0 {
+                    t60_mid_u
+                } else {
+                    let frac = (f_mn / 350.0).ln() / (1000.0f64 / 350.0).ln();
+                    t60_lf_u + (t60_mid_u - t60_lf_u) * frac
+                };
+                let w_mode = b_amp / (f_mn / 200.0).sqrt();
+                let phase = (rng_u.uniform01() * 0.6) - 0.3;
+                let decay_step = (-6.907_755_278_982_137 / (t60 * sr)).exp();
+                let omega = TAU * f_mn / sr;
+                let (d_sin, d_cos) = omega.sin_cos();
+                let (mut s_val, mut c_val) = phase.sin_cos();
+                let mut env = w_mode;
+                for slot in sig.iter_mut() {
+                    *slot = env * s_val;
+                    env *= decay_step;
+                    let next_s = s_val * d_cos + c_val * d_sin;
+                    c_val = c_val * d_cos - s_val * d_sin;
+                    s_val = next_s;
+                }
+
+                for &(
+                    px,
+                    py,
+                    tau_fl,
+                    g_fl,
+                    tau_fr,
+                    g_fr,
+                    tau_rl,
+                    g_rl,
+                    tau_rr,
+                    g_rr,
+                    tau_tl,
+                    g_tl,
+                    tau_tr,
+                    g_tr,
+                ) in &patch_geom_u
+                {
+                    let pm = (mf * PI * px / LX_U).sin() * (nf * PI * py / LY_U).sin();
+                    add_delayed(&mut pu_l, &sig, tau_fl, pm * g_fl);
+                    add_delayed(&mut pu_r, &sig, tau_fr, pm * g_fr);
+                    add_delayed(&mut pu_l, &sig, tau_rl, pm * g_rl);
+                    add_delayed(&mut pu_r, &sig, tau_rr, pm * g_rr);
+                    add_delayed(&mut pu_l, &sig, tau_tl, pm * g_tl);
+                    add_delayed(&mut pu_r, &sig, tau_tr, pm * g_tr);
+                }
+            }
+        }
+
+        let mut pu_mid_modal = vec![0.0f64; OPEN_PLATE_LEN];
+        let mut pu_side_modal = vec![0.0f64; OPEN_PLATE_LEN];
+        for i in 0..OPEN_PLATE_LEN {
+            pu_mid_modal[i] = 0.5 * (pu_l[i] + pu_r[i]);
+            pu_side_modal[i] = 0.5 * (pu_l[i] - pu_r[i]);
+        }
+        let pm_un = l2_norm(&pu_mid_modal).max(1.0e-12);
+        let ps_un = l2_norm(&pu_side_modal).max(1.0e-12);
+        for i in 0..OPEN_PLATE_LEN {
+            pu_mid_modal[i] /= pm_un;
+            pu_side_modal[i] /= ps_un;
+        }
+
+        let tail_mid_u = make_diffuse_tail(&mut rng_u, t60_lf_u, t60_mid_u, t60_hf_u, 0.003);
+        let tail_side_u = make_diffuse_tail(&mut rng_u, t60_lf_u, t60_mid_u, t60_hf_u, 0.003);
+
+        let pu_mid_lp = lp1100.filter_vec(&pu_mid_modal);
+        let pu_side_lp = lp1100.filter_vec(&pu_side_modal);
+        let mut body_mid_u = vec![0.0f64; OPEN_PLATE_LEN];
+        let mut body_side_u = vec![0.0f64; OPEN_PLATE_LEN];
+        for i in 1..OPEN_PLATE_LEN {
+            body_mid_u[i] = (0.40 * pu_mid_lp[i] + 0.92 * tail_mid_u[i]) * taper[i];
+            body_side_u[i] = (0.40 * pu_side_lp[i] + 0.92 * tail_side_u[i]) * taper[i];
+        }
+        let bmu_n = l2_norm(&body_mid_u).max(1.0e-12);
+        let bsu_n = l2_norm(&body_side_u).max(1.0e-12);
+        for i in 0..OPEN_PLATE_LEN {
+            body_mid_u[i] /= bmu_n;
+            body_side_u[i] /= bsu_n;
+        }
+
+        let w_g = 1.0 - upright_c;
+        for i in 0..OPEN_PLATE_LEN {
+            body_mid[i] = w_g * body_mid[i] + upright_c * body_mid_u[i];
+            body_side[i] = w_g * body_side[i] + upright_c * body_side_u[i];
+        }
+        let mix_mn = l2_norm(&body_mid).max(1.0e-12);
+        let mix_sn = l2_norm(&body_side).max(1.0e-12);
+        for i in 0..OPEN_PLATE_LEN {
+            body_mid[i] /= mix_mn;
+            body_side[i] /= mix_sn;
+        }
     }
 
     // 3. Causal spectral flattening of common plate response h0 around prompt direct arrival.
@@ -1099,7 +1531,7 @@ pub fn synthesize_kernels(voicing: &OpenPlateVoicing) -> ([f32; OPEN_PLATE_LEN],
         h[i] *= inv_norm;
         d[i] *= inv_norm;
     }
-    apply_baked_contours(&mut h, &mut d, voicing);
+    apply_baked_contours(&mut h, &mut d, voicing, mics, apply_new_coloration);
 
     let mut h_out = [0.0f32; OPEN_PLATE_LEN];
     let mut d_out = [0.0f32; OPEN_PLATE_LEN];
@@ -1461,5 +1893,407 @@ mod tests {
         let (hb, db) = synthesize_kernels(&b);
         assert_eq!(ha, hb, "plate_mix=0 h depended on t60/lid_mix");
         assert_eq!(da, db, "plate_mix=0 d depended on t60/lid_mix");
+    }
+
+    fn test_mic(height_m: f32, spacing_m: f32, position_coloration: f32) -> MicVoicing {
+        MicVoicing {
+            spacing_m,
+            height_m,
+            span_m: 1.45,
+            width: 0.28,
+            diffuse_coherence: 2.0,
+            source_extent_m: 0.20,
+            position_coloration,
+            modal: None,
+            unison_field: None,
+        }
+    }
+
+    fn fft_mag_db_16384(ir: &[f32; OPEN_PLATE_LEN]) -> Vec<f64> {
+        const N: usize = 16_384;
+        let mut re = vec![0.0f64; N];
+        let mut im = vec![0.0f64; N];
+        for i in 0..OPEN_PLATE_LEN {
+            re[i] = f64::from(ir[i]);
+        }
+        fft_f64_in_place(&mut re, &mut im, false);
+        (0..=N / 2)
+            .map(|k| 20.0 * re[k].hypot(im[k]).max(1.0e-12).log10())
+            .collect()
+    }
+
+    #[test]
+    fn upright_cabinet_changes_both_early_body_waveform_and_spectral_tilt() {
+        let grand = OpenPlateVoicing {
+            plate_mix: 0.74,
+            upright_cabinet: 0.0,
+            ..default_cfg()
+        };
+        let upright = OpenPlateVoicing {
+            plate_mix: 0.74,
+            upright_cabinet: 1.0,
+            ..default_cfg()
+        };
+
+        let (hg, dg) = synthesize_kernels(&grand);
+        let (hu, du) = synthesize_kernels(&upright);
+        assert_eq!(hu[OPEN_PLATE_LEN - 1], 0.0, "upright h last tap not exact zero");
+        assert_eq!(du[OPEN_PLATE_LEN - 1], 0.0, "upright d last tap not exact zero");
+        assert_eq!(dg[0], 0.0);
+        assert_eq!(du[0], 0.0);
+
+        // 1. Spectral cabinet tilt: 250-400 Hz over 6-10 kHz ratio must rise by >= 2.0 dB.
+        const N: usize = 16_384;
+        let band_ratio_db = |ir: &[f32; OPEN_PLATE_LEN]| -> f64 {
+            let mut re = vec![0.0f64; N];
+            let mut im = vec![0.0f64; N];
+            for i in 0..OPEN_PLATE_LEN {
+                re[i] = f64::from(ir[i]);
+            }
+            fft_f64_in_place(&mut re, &mut im, false);
+            let (mut lo_e, mut hi_e) = (0.0f64, 0.0f64);
+            for k in 1..N / 2 {
+                let f = k as f64 * f64::from(SAMPLE_RATE) / N as f64;
+                let p = re[k] * re[k] + im[k] * im[k];
+                if (250.0..=400.0).contains(&f) {
+                    lo_e += p;
+                } else if (6_000.0..=10_000.0).contains(&f) {
+                    hi_e += p;
+                }
+            }
+            10.0 * (lo_e / hi_e.max(1.0e-30)).log10()
+        };
+        let delta_ratio = band_ratio_db(&hu) - band_ratio_db(&hg);
+        assert!(
+            delta_ratio >= 2.0,
+            "upright 250-400 Hz / 6-10 kHz ratio only rose {delta_ratio:+.2} dB (< 2.0 dB)"
+        );
+
+        // 2. Time-domain early-body identity with new EQ bypassed: 5-35 ms normalized
+        //    Mid body waveforms must differ by >= 10% relative L2.
+        let (hg_raw, _) = synthesize_kernels_without_new_eq(&grand, None);
+        let (hu_raw, _) = synthesize_kernels_without_new_eq(&upright, None);
+        let slice_g = &hg_raw[240..1680];
+        let slice_u = &hu_raw[240..1680];
+        let norm_g = slice_g.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
+        let norm_u = slice_u.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
+        let diff_l2 = slice_g
+            .iter()
+            .zip(slice_u)
+            .map(|(&a, &b)| (f64::from(a) / norm_g - f64::from(b) / norm_u).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        assert!(
+            diff_l2 >= 0.10,
+            "upright 5-35 ms Mid body waveform relative L2 diff {diff_l2:.4} < 0.10 (EQ-only)"
+        );
+    }
+
+    #[test]
+    fn mic_position_coloration_matches_analytic_transfer_and_bypasses_neutrally() {
+        for c in [0.0_f32, 1.0] {
+            let cfg = OpenPlateVoicing {
+                upright_cabinet: c,
+                ..default_cfg()
+            };
+            let base = synthesize_kernels_with_mics(&cfg, None);
+            for (h, sp) in [(0.08, 0.36), (0.24, 0.36), (0.80, 0.36), (0.24, 0.18), (0.24, 0.72)] {
+                let m = test_mic(h, sp, 0.0);
+                let got = synthesize_kernels_with_mics(&cfg, Some(&m));
+                assert_eq!(
+                    got, base,
+                    "p=0 must produce bit-identical kernels for c={c}, h={h}, sp={sp}"
+                );
+            }
+        }
+
+        // Exact neutral pose bypass at p=1.0 on grand plate.
+        let grand = default_cfg();
+        let neutral_mic = test_mic(0.24, 0.36, 1.0);
+        assert_eq!(
+            synthesize_kernels_with_mics(&grand, Some(&neutral_mic)),
+            synthesize_kernels_with_mics(&grand, None),
+            "neutral mic pose (h=0.24, sp=0.36, span=1.45) must bypass bit-identically"
+        );
+
+        // Verify FFT transfer ratios match analytic `g * C(f)` within 0.25 dB at
+        // 240 Hz, 1900 Hz, and 6200 Hz across height & spacing sweeps.
+        const N: usize = 16_384;
+        let (h_base, _) = synthesize_kernels_with_mics(&grand, None);
+        let mag_base = fft_mag_db_16384(&h_base);
+
+        let air_to_mid_db = |h: &[f32; OPEN_PLATE_LEN]| -> f64 {
+            let mut re = vec![0.0f64; N];
+            let mut im = vec![0.0f64; N];
+            for i in 0..OPEN_PLATE_LEN {
+                re[i] = f64::from(h[i]);
+            }
+            fft_f64_in_place(&mut re, &mut im, false);
+            let (mut mid_e, mut air_e) = (0.0f64, 0.0f64);
+            for k in 1..N / 2 {
+                let f = k as f64 * f64::from(SAMPLE_RATE) / N as f64;
+                let p = re[k] * re[k] + im[k] * im[k];
+                if (400.0..=1_000.0).contains(&f) {
+                    mid_e += p;
+                } else if (5_000.0..=12_000.0).contains(&f) {
+                    air_e += p;
+                }
+            }
+            10.0 * (air_e / mid_e.max(1.0e-30)).log10()
+        };
+
+        let mut height_ratios = Vec::new();
+        for h_m in [0.08_f32, 0.24, 0.80] {
+            let m = test_mic(h_m, 0.36, 1.0);
+            let (h_col, d_col) = synthesize_kernels_with_mics(&grand, Some(&m));
+            let mag_col = fft_mag_db_16384(&h_col);
+            let transfer = ColorationTransfer::from_voicing(&grand, Some(&m));
+            if transfer.is_some() {
+                assert_eq!(h_col[OPEN_PLATE_LEN - 1], 0.0);
+                assert_eq!(d_col[OPEN_PLATE_LEN - 1], 0.0);
+            }
+            for &fc in &[240.0_f64, 1_900.0, 6_200.0] {
+                let bin = (fc * N as f64 / f64::from(SAMPLE_RATE)).round() as usize;
+                let meas_db = mag_col[bin] - mag_base[bin];
+                let exp_db = transfer
+                    .as_ref()
+                    .map_or(0.0, |t| 10.0 * t.mag_sq_at(fc).log10());
+                assert!(
+                    (meas_db - exp_db).abs() <= 0.25,
+                    "h={h_m} at {fc} Hz: measured {meas_db:+.3} dB vs analytic {exp_db:+.3} dB"
+                );
+            }
+            height_ratios.push(air_to_mid_db(&h_col));
+        }
+        assert!(
+            height_ratios[0] > height_ratios[1] + 0.8 && height_ratios[1] > height_ratios[2] + 0.8,
+            "air/mid ratio must decrease monotonically with height: {height_ratios:?}"
+        );
+
+        let mut spacing_ratios = Vec::new();
+        for sp_m in [0.18_f32, 0.36, 0.72] {
+            let m = test_mic(0.24, sp_m, 1.0);
+            let (h_col, _) = synthesize_kernels_with_mics(&grand, Some(&m));
+            let mag_col = fft_mag_db_16384(&h_col);
+            let transfer = ColorationTransfer::from_voicing(&grand, Some(&m));
+            for &fc in &[240.0_f64, 1_900.0, 6_200.0] {
+                let bin = (fc * N as f64 / f64::from(SAMPLE_RATE)).round() as usize;
+                let meas_db = mag_col[bin] - mag_base[bin];
+                let exp_db = transfer
+                    .as_ref()
+                    .map_or(0.0, |t| 10.0 * t.mag_sq_at(fc).log10());
+                assert!(
+                    (meas_db - exp_db).abs() <= 0.25,
+                    "sp={sp_m} at {fc} Hz: measured {meas_db:+.3} dB vs analytic {exp_db:+.3} dB"
+                );
+            }
+            spacing_ratios.push(air_to_mid_db(&h_col));
+        }
+        assert!(
+            spacing_ratios[0] > spacing_ratios[1] + 0.2 && spacing_ratios[1] > spacing_ratios[2] + 0.4,
+            "air/mid ratio must decrease monotonically with spacing: {spacing_ratios:?}"
+        );
+
+        // Pure dry shortcut honors opted-in mic coloration with zero cabinet coloration.
+        let dry_cfg = OpenPlateVoicing {
+            plate_mix: 0.0,
+            stereo_width: 0.0,
+            upright_cabinet: 1.0,
+            ..default_cfg()
+        };
+        let close_m = test_mic(0.08, 0.36, 1.0);
+        let (h_dry_col, d_dry_col) = synthesize_kernels_with_mics(&dry_cfg, Some(&close_m));
+        assert!(d_dry_col.iter().all(|&v| v == 0.0));
+        assert_eq!(h_dry_col[OPEN_PLATE_LEN - 1], 0.0);
+        assert!(air_to_mid_db(&h_dry_col) > 1.0, "dry shortcut must apply mic coloration");
+    }
+
+    #[test]
+    fn colored_upright_and_mic_kernels_preserve_smoothness_and_low_autocorrelation() {
+        const N: usize = 16_384;
+        let cases: [(&str, OpenPlateVoicing, Option<MicVoicing>); 4] = [
+            (
+                "upright_parlour_like",
+                OpenPlateVoicing {
+                    plate_mix: 0.74,
+                    stereo_width: 0.40,
+                    stereo_corner_hz: 310.0,
+                    t60_lf_s: 0.078,
+                    t60_mid_s: 0.046,
+                    t60_hf_s: 0.022,
+                    lid_mix: 0.14,
+                    presence_hz: 680.0,
+                    presence_db: 0.8,
+                    air_shelf_hz: 6_000.0,
+                    air_shelf_db: -2.0,
+                    upright_cabinet: 0.85,
+                    ..default_cfg()
+                },
+                Some(MicVoicing {
+                    spacing_m: 0.44,
+                    height_m: 0.20,
+                    span_m: 1.32,
+                    width: 0.30,
+                    diffuse_coherence: 1.9,
+                    source_extent_m: 0.18,
+                    position_coloration: 0.65,
+                    modal: None,
+                    unison_field: None,
+                }),
+            ),
+            (
+                "vintage_honkytonk_like",
+                OpenPlateVoicing {
+                    plate_mix: 0.70,
+                    stereo_width: 0.49,
+                    stereo_corner_hz: 285.0,
+                    t60_lf_s: 0.072,
+                    t60_mid_s: 0.043,
+                    t60_hf_s: 0.020,
+                    lid_mix: 0.12,
+                    body_trim_db: -0.5,
+                    presence_hz: 1_250.0,
+                    presence_db: 1.6,
+                    air_shelf_db: -2.0,
+                    upright_cabinet: 1.0,
+                    ..default_cfg()
+                },
+                Some(MicVoicing {
+                    spacing_m: 0.40,
+                    height_m: 0.16,
+                    span_m: 1.32,
+                    width: 0.26,
+                    diffuse_coherence: 0.40,
+                    source_extent_m: 0.14,
+                    position_coloration: 0.75,
+                    modal: None,
+                    unison_field: None,
+                }),
+            ),
+            (
+                "grand_close_mic",
+                default_cfg(),
+                Some(test_mic(0.08, 0.36, 1.0)),
+            ),
+            (
+                "grand_overhead_wide_mic",
+                default_cfg(),
+                Some(test_mic(0.80, 0.72, 1.0)),
+            ),
+        ];
+
+        let p95_p5 = |mut vals: Vec<f64>| -> f64 {
+            vals.sort_by(f64::total_cmp);
+            let n = vals.len();
+            vals[(n * 95) / 100] - vals[(n * 5) / 100]
+        };
+
+        let max_ac = |ir: &[f64]| -> f64 {
+            let norm: f64 = ir.iter().map(|&x| x * x).sum();
+            let mut best = 0.0f64;
+            for lag in 144..=720 {
+                let mut acc = 0.0;
+                for i in 0..ir.len() - lag {
+                    acc += ir[i] * ir[i + lag];
+                }
+                best = best.max((acc / norm).abs());
+            }
+            best
+        };
+
+        for (label, cfg, mics) in cases {
+            let (h, d) = synthesize_kernels_with_mics(&cfg, mics.as_ref());
+            assert_eq!(h[OPEN_PLATE_LEN - 1], 0.0, "{label}: h last tap nonzero");
+            assert_eq!(d[OPEN_PLATE_LEN - 1], 0.0, "{label}: d last tap nonzero");
+            assert_eq!(d[0], 0.0, "{label}: d[0] nonzero");
+
+            // 1. Residual spectral ripple after subtracting analytic intended contour.
+            let mut h_re = vec![0.0f64; N];
+            let mut h_im = vec![0.0f64; N];
+            let mut d_re = vec![0.0f64; N];
+            let mut d_im = vec![0.0f64; N];
+            for i in 0..OPEN_PLATE_LEN {
+                h_re[i] = f64::from(h[i]);
+                d_re[i] = f64::from(d[i]);
+            }
+            fft_f64_in_place(&mut h_re, &mut h_im, false);
+            fft_f64_in_place(&mut d_re, &mut d_im, false);
+
+            let mut res_m_all = vec![0.0f64; N / 2];
+            for k in 1..N / 2 {
+                let f = k as f64 * f64::from(SAMPLE_RATE) / N as f64;
+                let intend_db = 10.0 * intended_contour_mag_sq_at(&cfg, mics.as_ref(), f).log10();
+                res_m_all[k] = 20.0 * h_re[k].hypot(h_im[k]).max(1.0e-12).log10() - intend_db;
+            }
+
+            for (lo, hi) in [(125.0, 350.0), (400.0, 1_250.0), (1_250.0, 3_150.0)] {
+                let mut m_db = Vec::new();
+                let mut l_db = Vec::new();
+                let mut r_db = Vec::new();
+                for k in 1..N / 2 {
+                    let f = k as f64 * f64::from(SAMPLE_RATE) / N as f64;
+                    if f >= lo && f < hi {
+                        let intend_db =
+                            10.0 * intended_contour_mag_sq_at(&cfg, mics.as_ref(), f).log10();
+                        m_db.push(res_m_all[k]);
+                        l_db.push(
+                            20.0 * (h_re[k] + d_re[k])
+                                .hypot(h_im[k] + d_im[k])
+                                .max(1.0e-12)
+                                .log10()
+                                - intend_db,
+                        );
+                        r_db.push(
+                            20.0 * (h_re[k] - d_re[k])
+                                .hypot(h_im[k] - d_im[k])
+                                .max(1.0e-12)
+                                .log10()
+                                - intend_db,
+                        );
+                    }
+                }
+                let rm = p95_p5(m_db);
+                let rl = p95_p5(l_db);
+                let rr = p95_p5(r_db);
+                assert!(rm <= 2.0, "{label} {lo}-{hi} Hz residual mid ripple {rm:.2} dB > 2.0");
+                assert!(rl <= 3.0, "{label} {lo}-{hi} Hz residual L ripple {rl:.2} dB > 3.0");
+                assert!(rr <= 3.0, "{label} {lo}-{hi} Hz residual R ripple {rr:.2} dB > 3.0");
+            }
+
+            // 2. Max absolute deviation from 1/3-octave local mean over 125 Hz - 12 kHz <= 3.0 dB.
+            let half_third = 2.0_f64.powf(1.0 / 6.0);
+            let mut max_dev = 0.0_f64;
+            for k in 1..N / 2 {
+                let f = k as f64 * f64::from(SAMPLE_RATE) / N as f64;
+                if !(125.0..=12_000.0).contains(&f) {
+                    continue;
+                }
+                let k_lo = ((f / half_third) * N as f64 / f64::from(SAMPLE_RATE))
+                    .floor()
+                    .max(1.0) as usize;
+                let k_hi = ((f * half_third) * N as f64 / f64::from(SAMPLE_RATE))
+                    .ceil()
+                    .min((N / 2 - 1) as f64) as usize;
+                let count = (k_hi - k_lo + 1) as f64;
+                let mean = res_m_all[k_lo..=k_hi].iter().sum::<f64>() / count;
+                max_dev = max_dev.max((res_m_all[k] - mean).abs());
+            }
+            assert!(
+                max_dev <= 3.0,
+                "{label}: max deviation from 1/3-oct local mean {max_dev:.2} dB > 3.0"
+            );
+
+            // 3. 3-15 ms autocorrelation < 0.03 for Mid, L, and R.
+            let ir_m: Vec<f64> = h.iter().map(|&x| f64::from(x)).collect();
+            let ir_l: Vec<f64> = h.iter().zip(&d).map(|(&a, &b)| f64::from(a + b)).collect();
+            let ir_r: Vec<f64> = h.iter().zip(&d).map(|(&a, &b)| f64::from(a - b)).collect();
+            for (ch, ir) in [("mid", &ir_m), ("L", &ir_l), ("R", &ir_r)] {
+                let peak = max_ac(ir);
+                assert!(
+                    peak < 0.03,
+                    "{label} {ch} IR 3-15 ms autocorr {peak:.4} >= 0.03"
+                );
+            }
+        }
     }
 }

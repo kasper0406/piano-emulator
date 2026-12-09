@@ -48,6 +48,7 @@ fn mic_preset() -> Preset {
         width: 0.28,
         diffuse_coherence: 2.5,
         source_extent_m: 0.0,
+        position_coloration: 0.0,
         modal: Some(ModalBand {
             lo_hz: 220.0,
             hi_hz: 300.0,

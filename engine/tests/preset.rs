@@ -762,7 +762,7 @@ fn all_builtin_presets_enable_open_plate_and_meet_radiator_invariants() {
         let (mut ol, mut or_) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
 
         for offset in [0usize, 17, 127] {
-            let mut rad = OpenPlateRadiator::new(open_plate);
+            let mut rad = OpenPlateRadiator::with_mics(open_plate, preset.voicing.mics.as_ref());
             let mut ir_l = Vec::with_capacity(total_blocks * BLOCK);
             let mut ir_r = Vec::with_capacity(total_blocks * BLOCK);
             for b in 0..total_blocks {
@@ -797,6 +797,20 @@ fn all_builtin_presets_enable_open_plate_and_meet_radiator_invariants() {
             }
 
             let horizon_end = offset + EXPECTED_HORIZON;
+            if open_plate.upright_cabinet > 0.0
+                || preset
+                    .voicing
+                    .mics
+                    .as_ref()
+                    .is_some_and(|m| m.position_coloration > 0.0)
+            {
+                assert!(
+                    ir_l[horizon_end - 1].abs() < 1.0e-6 && ir_r[horizon_end - 1].abs() < 1.0e-6,
+                    "{name} offset {offset}: last tap before horizon not zero ({:e}, {:e})",
+                    ir_l[horizon_end - 1],
+                    ir_r[horizon_end - 1]
+                );
+            }
             let total_e: f64 = ir_l
                 .iter()
                 .zip(&ir_r)
@@ -811,6 +825,41 @@ fn all_builtin_presets_enable_open_plate_and_meet_radiator_invariants() {
                 post_e / total_e < 1.0e-10,
                 "{name} offset {offset}: post-2048 energy fraction {:.3e} exceeded 1e-10",
                 post_e / total_e
+            );
+
+            // Also verify side-only impulse matches direct convolution and stays within horizon.
+            let (exp_h, _) = piano_emulator::open_plate::synthesize_kernels_with_mics(
+                open_plate,
+                preset.voicing.mics.as_ref(),
+            );
+            let mut srad = OpenPlateRadiator::with_mics(open_plate, preset.voicing.mics.as_ref());
+            let mut s_l = Vec::with_capacity(total_blocks * BLOCK);
+            let mut s_r = Vec::with_capacity(total_blocks * BLOCK);
+            for b in 0..total_blocks {
+                let mut side = [0.0f32; BLOCK];
+                let block_start = b * BLOCK;
+                if offset >= block_start && offset < block_start + BLOCK {
+                    side[offset - block_start] = 1.0;
+                }
+                srad.process(&side_zero, &side, &mut ol, &mut or_);
+                s_l.extend_from_slice(&ol);
+                s_r.extend_from_slice(&or_);
+            }
+            let mut max_side_err = 0.0_f32;
+            for n in 0..s_l.len() {
+                let (el, er) = if n >= offset && n - offset < EXPECTED_HORIZON {
+                    let k = n - offset;
+                    (exp_h[k], -exp_h[k])
+                } else {
+                    (0.0, 0.0)
+                };
+                max_side_err = max_side_err
+                    .max((s_l[n] - el).abs())
+                    .max((s_r[n] - er).abs());
+            }
+            assert!(
+                max_side_err < 2.0e-5,
+                "{name} offset {offset}: side-only impulse max_err {max_side_err:e} >= 2e-5"
             );
 
             if offset == 0 {

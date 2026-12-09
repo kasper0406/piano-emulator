@@ -249,6 +249,7 @@ fn probe_mics() -> MicVoicing {
         // none to cover yet. Adding the probe now would re-render the whole
         // cache to prove that nothing sounds different.
         source_extent_m: 0.0,
+        position_coloration: 0.0,
         // The lift is **0.99 and not 2.0** since item 418 railed it at one: a
         // fingerprint probe is a preset, and a preset the schema refuses is not
         // a description of what this engine renders. Changing it misses every

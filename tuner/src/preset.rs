@@ -97,6 +97,7 @@ pub const MAX_MIC_SPAN_M: f32 = 3.0;
 pub const MAX_MIC_WIDTH: f32 = 2.0;
 pub const MIN_MIC_DIFFUSE_COHERENCE: f32 = 0.25;
 pub const MAX_MIC_DIFFUSE_COHERENCE: f32 = 8.0;
+pub const MAX_MIC_POSITION_COLORATION: f32 = 1.0;
 /// Bounds on `[voicing.mics.modal]`, the board's mode-controlled band. The
 /// edges are held inside the range a soundboard is plausibly mode-controlled
 /// over at all, and they must be ordered — an edge pair that crosses is a
@@ -349,6 +350,15 @@ pub struct MicVoicing {
         serialize_with = "short::scalar"
     )]
     pub source_extent_m: f32,
+    /// Opt-in mic-position-dependent spectral coloration weight (`0.0..=1.0`);
+    /// zero — the default — preserves strict mono fold-down invariance. Takes
+    /// effect only with `[soundboard.open_plate]`. See `engine::preset::MicVoicing`.
+    #[serde(
+        default,
+        skip_serializing_if = "is_zero",
+        serialize_with = "short::scalar"
+    )]
+    pub position_coloration: f32,
     /// The board's mode-controlled band; absent is the diffuse coherence alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modal: Option<ModalBand>,
@@ -1341,6 +1351,12 @@ impl Preset {
                 m.diffuse_coherence,
                 MIN_MIC_DIFFUSE_COHERENCE,
                 MAX_MIC_DIFFUSE_COHERENCE,
+            )?;
+            within(
+                "voicing.mics.position_coloration",
+                m.position_coloration,
+                0.0,
+                MAX_MIC_POSITION_COLORATION,
             )?;
             if let Some(b) = &m.modal {
                 within(
@@ -2959,13 +2975,24 @@ mod tests {
             width: 0.25,
             diffuse_coherence: 5.0,
             source_extent_m: 0.0,
+            position_coloration: 0.65,
             modal: Some(piano_emulator::preset::ModalBand {
                 lo_hz: 190.0,
                 hi_hz: 330.0,
                 lift: 0.95,
             }),
-            unison_field: None,
+            unison_field: Some(piano_emulator::preset::UnisonField {
+                depth: 0.45,
+                tilt: -0.2,
+                lo_hz: 140.0,
+            }),
         });
+        preset
+            .soundboard
+            .open_plate
+            .as_mut()
+            .unwrap()
+            .upright_cabinet = 0.85;
         preset.soundboard.radiation = Some(piano_emulator::preset::Radiation {
             hz: vec![100.0, 112.2, 125.99, 141.42],
             gain_db: vec![1.25, -0.5, 8.9, 0.0],
@@ -2997,10 +3024,19 @@ mod tests {
         assert!(text.contains("false_beat"));
         assert!(text.contains("[voicing.strike_direction]"));
         assert!(text.contains("[voicing.mics]"));
+        assert!(text.contains("position_coloration = 0.65"));
+        assert!(text.contains("upright_cabinet = 0.85"));
         assert!(text.contains("[soundboard.radiation]"));
 
         let ours = Preset::from_toml(&text).expect("the tuner reads it");
         assert_eq!(ours.to_toml(), text);
+        // Second round-trip through tuner stays byte-identical.
+        assert_eq!(
+            Preset::from_toml(&ours.to_toml())
+                .expect("second parse")
+                .to_toml(),
+            text
+        );
         assert_eq!(ours.notes.inharmonicity_b4[40], 2.5e-7);
         assert_eq!(ours.voicing.polarization_pan_spread, 0.25);
         assert_eq!(
@@ -3132,6 +3168,7 @@ mod tests {
             width: 0.25,
             diffuse_coherence: 5.0,
             source_extent_m: 0.0,
+            position_coloration: 0.0,
             modal: Some(ModalBand {
                 lo_hz: 190.0,
                 hi_hz: 330.0,
@@ -3162,7 +3199,7 @@ mod tests {
 
     #[test]
     fn both_crates_refuse_the_same_broken_voicing() {
-        let breakages: [fn(&mut Preset); 155] = [
+        let breakages: [fn(&mut Preset); 163] = [
             // The two motion mechanisms, on the same bounds the engine states.
             |p| p.notes.false_beat = vec![Vec::new(); NUM_KEYS - 1],
             // The provenance list: real keys, in order, once each.
@@ -3174,6 +3211,15 @@ mod tests {
             |p| p.notes.synthesized_decay = vec![HIGHEST_KEY + 1],
             |p| p.notes.synthesized_decay = vec![61, 60],
             |p| p.notes.synthesized_decay = vec![60, 60],
+            // Opt-in upright cabinet and mic position coloration bounds.
+            |p| p.soundboard.open_plate.as_mut().unwrap().upright_cabinet = -0.01,
+            |p| p.soundboard.open_plate.as_mut().unwrap().upright_cabinet = 1.01,
+            |p| p.soundboard.open_plate.as_mut().unwrap().upright_cabinet = f32::NAN,
+            |p| p.soundboard.open_plate.as_mut().unwrap().upright_cabinet = f32::INFINITY,
+            |p| p.voicing.mics = Some(mics_with(|m| m.position_coloration = -0.01)),
+            |p| p.voicing.mics = Some(mics_with(|m| m.position_coloration = 1.01)),
+            |p| p.voicing.mics = Some(mics_with(|m| m.position_coloration = f32::NAN)),
+            |p| p.voicing.mics = Some(mics_with(|m| m.position_coloration = f32::INFINITY)),
             // The microphone geometry, on the same bounds the engine states.
             |p| p.voicing.mics = Some(mics_with(|m| m.spacing_m = 0.0)),
             |p| p.voicing.mics = Some(mics_with(|m| m.spacing_m = MAX_MIC_SPACING_M + 0.01)),
