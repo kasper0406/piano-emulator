@@ -893,11 +893,13 @@ impl Preset {
                         let mut crest = 0.50 * d_sw.max(0.0) + 0.60 * d_lid.max(0.0);
 
                         // Account for realized opt-in upright cabinet + mic coloration
-                        // transfer `g * C(f)` (bypassed completely on neutral bases so
+                        // transfer `g * C(f)` scaled by the wet radiator mix (zero when
+                        // `board_mix == 0`, and bypassed completely on neutral bases so
                         // `VARIATION_VERSION = 1` replay remains bit-identical).
+                        let wet_mix = f64::from(out.soundboard.board_mix.clamp(0.0, 1.0));
                         let c_base = ColorationTransfer::from_voicing(b, self.voicing.mics.as_ref());
                         let c_var = ColorationTransfer::from_voicing(v, out.voicing.mics.as_ref());
-                        if c_base.is_some() || c_var.is_some() {
+                        if wet_mix > 0.0 && (c_base.is_some() || c_var.is_some()) {
                             let mut num = 0.0_f64;
                             let mut den = 0.0_f64;
                             let mut max_local_db = f64::NEG_INFINITY;
@@ -910,8 +912,8 @@ impl Preset {
                                 max_local_db = max_local_db.max(local_db);
                             }
                             let delta_level = 10.0 * (num / den.max(1.0e-30)).log10();
-                            rms += delta_level;
-                            crest += 0.25 * (max_local_db - delta_level).max(0.0);
+                            rms += wet_mix * delta_level;
+                            crest += wet_mix * 0.25 * (max_local_db - delta_level).max(0.0);
                         }
                         (rms, crest)
                     }

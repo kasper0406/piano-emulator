@@ -1284,4 +1284,28 @@ fn acoustic_regressions_headroom_rms_and_low_corner_coherence() {
             prev_dist = k_dist;
         }
     }
+
+    // Dry board (`board_mix = 0.0`) receives identical Section 7 excitation_scale
+    // and velocity_curve calibration regardless of inaudible cabinet/mic coloration.
+    let mut dry_plain = Preset::default();
+    dry_plain.soundboard.board_mix = 0.0;
+    let mut dry_colored = dry_plain.clone();
+    dry_colored.soundboard.open_plate.as_mut().unwrap().upright_cabinet = 0.9;
+    dry_colored.voicing.mics.as_mut().unwrap().height_m = 0.12;
+    dry_colored.voicing.mics.as_mut().unwrap().position_coloration = 0.8;
+    dry_plain.validate().unwrap();
+    dry_colored.validate().unwrap();
+    for seed in [1_u64, 7, 42, 99] {
+        let vp = dry_plain.varied(Variation::new(1.0, seed)).unwrap();
+        let vc = dry_colored.varied(Variation::new(1.0, seed)).unwrap();
+        assert_eq!(
+            vp.voicing.excitation_scale.to_bits(),
+            vc.voicing.excitation_scale.to_bits(),
+            "dry board_mix=0 seed={seed}: coloration altered excitation_scale"
+        );
+        assert_eq!(
+            vp.hammer.velocity_curve, vc.hammer.velocity_curve,
+            "dry board_mix=0 seed={seed}: coloration altered velocity_curve"
+        );
+    }
 }

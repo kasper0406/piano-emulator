@@ -66,7 +66,7 @@ const QUIET_THRESHOLD: f32 = 1.0e-20;
 const PLATE_SEED: u64 = 0x5049_414E_4F50_4C54;
 
 /// Fixed deterministic seed for clean-room upright plate modal phases and diffuse body.
-const UPRIGHT_PLATE_SEED: u64 = 0x5550_5249_4748_5432;
+const UPRIGHT_PLATE_SEED: u64 = 0x5550_5249_4748_5433;
 
 /// Zero-allocation radix-2 256-point real FFT implemented via a packed 128-point complex FFT.
 #[derive(Clone)]
@@ -713,10 +713,11 @@ impl ColorationTransfer {
         let mut sections = Vec::with_capacity(7);
 
         // 1. Upright cabinet enclosure coloration (scaled by `min(1, plate_mix)`
-        //    so `plate_mix == 0` stays strictly dry).
+        //    so `plate_mix == 0` stays strictly dry). Uses exact `> 0.0` to match
+        //    Step 2b's upright-body activation with no threshold gap.
         let c = f64::from(voicing.upright_cabinet);
         let b = c * f64::from(voicing.plate_mix).min(1.0);
-        if b > 1.0e-6 {
+        if b > 0.0 {
             sections.push(DesignBiquad::low_shelf(85.0, -2.0 * b));
             sections.push(DesignBiquad::peaking(300.0, 0.72, 2.6 * b));
             sections.push(DesignBiquad::peaking(960.0, 0.80, 1.6 * b));
@@ -726,7 +727,7 @@ impl ColorationTransfer {
         // 2. Opt-in mic-position-dependent spectral coloration.
         if let Some(m) = mics {
             let p = f64::from(m.position_coloration);
-            if p > 1.0e-6 {
+            if p > 0.0 {
                 // Promote reference literals from `f32` so the nominal pose
                 // (`height_m = 0.24`, `spacing_m = 0.36`, `span_m = 1.45`)
                 // evaluates to exact zero.
@@ -741,13 +742,13 @@ impl ColorationTransfer {
                 let g_pres = p * ((1.05 + 0.30 * l + 0.15 * c) * x - 0.20 * y);
                 let g_air = p * ((2.15 + 0.45 * l - 0.30 * c) * x - 0.75 * y);
 
-                if g_prox.abs() >= 1.0e-6 {
+                if g_prox != 0.0 {
                     sections.push(DesignBiquad::peaking(240.0, 0.70, g_prox));
                 }
-                if g_pres.abs() >= 1.0e-6 {
+                if g_pres != 0.0 {
                     sections.push(DesignBiquad::peaking(1_900.0, 0.75, g_pres));
                 }
-                if g_air.abs() >= 1.0e-6 {
+                if g_air != 0.0 {
                     sections.push(DesignBiquad::high_shelf(6_200.0, g_air));
                 }
             }
@@ -2101,19 +2102,76 @@ mod tests {
             upright_cabinet: 1.0,
             ..default_cfg()
         };
+        let (h_dry_base, d_dry_base) = synthesize_kernels_with_mics(&dry_cfg, None);
+        assert_eq!(h_dry_base[0], 1.0, "dry shortcut without mics must be unit impulse");
+        assert!(h_dry_base[1..].iter().all(|&v| v == 0.0));
+        assert!(d_dry_base.iter().all(|&v| v == 0.0));
+
         let close_m = test_mic(0.08, 0.36, 1.0);
         let (h_dry_col, d_dry_col) = synthesize_kernels_with_mics(&dry_cfg, Some(&close_m));
         assert!(d_dry_col.iter().all(|&v| v == 0.0));
         assert_eq!(h_dry_col[OPEN_PLATE_LEN - 1], 0.0);
-        assert!(air_to_mid_db(&h_dry_col) > 1.0, "dry shortcut must apply mic coloration");
+        let mag_dry_base = fft_mag_db_16384(&h_dry_base);
+        let mag_dry_col = fft_mag_db_16384(&h_dry_col);
+        let dry_transfer = ColorationTransfer::from_voicing(&dry_cfg, Some(&close_m))
+            .expect("dry shortcut with close mic must build coloration transfer");
+        for &fc in &[240.0_f64, 1_900.0, 6_200.0] {
+            let bin = (fc * N as f64 / f64::from(SAMPLE_RATE)).round() as usize;
+            let meas_db = mag_dry_col[bin] - mag_dry_base[bin];
+            let exp_db = 10.0 * dry_transfer.mag_sq_at(fc).log10();
+            assert!(
+                (meas_db - exp_db).abs() <= 0.25,
+                "dry shortcut at {fc} Hz: measured {meas_db:+.3} dB vs analytic {exp_db:+.3} dB"
+            );
+        }
+        assert!(
+            air_to_mid_db(&h_dry_col) > air_to_mid_db(&h_dry_base) + 0.8,
+            "dry shortcut close mic air/mid ({:+.2}) must exceed flat dry ({:+.2}) by >0.8 dB",
+            air_to_mid_db(&h_dry_col),
+            air_to_mid_db(&h_dry_base)
+        );
+
+        // Tiny positive upright_cabinet (1e-7) must still finalize tap 2047 to exact zero
+        // without introducing a discontinuity against c=0.
+        let tiny_cab = OpenPlateVoicing {
+            upright_cabinet: 1.0e-7,
+            ..default_cfg()
+        };
+        let (h_zero, d_zero) = synthesize_kernels(&default_cfg());
+        let (h_tiny, d_tiny) = synthesize_kernels(&tiny_cab);
+        assert_eq!(h_tiny[OPEN_PLATE_LEN - 1], 0.0, "c=1e-7 h[2047] not exact zero");
+        assert_eq!(d_tiny[OPEN_PLATE_LEN - 1], 0.0, "c=1e-7 d[2047] not exact zero");
+        let tiny_l2 = h_zero
+            .iter()
+            .zip(&h_tiny)
+            .chain(d_zero.iter().zip(&d_tiny))
+            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        assert!(
+            tiny_l2 < 1.0e-4,
+            "c=1e-7 vs c=0 kernel L2 jump {tiny_l2:e} >= 1e-4"
+        );
     }
 
     #[test]
     fn colored_upright_and_mic_kernels_preserve_smoothness_and_low_autocorrelation() {
         const N: usize = 16_384;
-        let cases: [(&str, OpenPlateVoicing, Option<MicVoicing>); 4] = [
+        let mut cases: Vec<(String, OpenPlateVoicing, Option<MicVoicing>)> = Vec::new();
+        for pct in (10..=100).step_by(10) {
+            let c = pct as f32 / 100.0;
+            cases.push((
+                format!("default_c{pct}"),
+                OpenPlateVoicing {
+                    upright_cabinet: c,
+                    ..default_cfg()
+                },
+                None,
+            ));
+        }
+        cases.extend([
             (
-                "upright_parlour_like",
+                "upright_parlour_like".to_string(),
                 OpenPlateVoicing {
                     plate_mix: 0.74,
                     stereo_width: 0.40,
@@ -2142,7 +2200,7 @@ mod tests {
                 }),
             ),
             (
-                "vintage_honkytonk_like",
+                "vintage_honkytonk_like".to_string(),
                 OpenPlateVoicing {
                     plate_mix: 0.70,
                     stereo_width: 0.49,
@@ -2171,16 +2229,16 @@ mod tests {
                 }),
             ),
             (
-                "grand_close_mic",
+                "grand_close_mic".to_string(),
                 default_cfg(),
                 Some(test_mic(0.08, 0.36, 1.0)),
             ),
             (
-                "grand_overhead_wide_mic",
+                "grand_overhead_wide_mic".to_string(),
                 default_cfg(),
                 Some(test_mic(0.80, 0.72, 1.0)),
             ),
-        ];
+        ]);
 
         let p95_p5 = |mut vals: Vec<f64>| -> f64 {
             vals.sort_by(f64::total_cmp);

@@ -224,6 +224,20 @@ pub fn engine_fingerprint() -> Fingerprint {
             let (left, right) = render_to_buffer(&preset, &events, duration_s);
             print.samples(&left).samples(&right);
         }
+        // Exercise upright cabinet radiation and opt-in mic-position spectral
+        // coloration so any change to either DSP path invalidates cached renders.
+        {
+            let mut preset = Preset::default();
+            if let Some(op) = preset.soundboard.open_plate.as_mut() {
+                op.upright_cabinet = 0.85;
+            }
+            let mut m = probe_mics();
+            m.position_coloration = 0.75;
+            preset.voicing.mics = Some(m);
+            let events = [RenderEvent::new(0.0, Event::NoteOn { key, vel })];
+            let (left, right) = render_to_buffer(&preset, &events, duration_s);
+            print.samples(&left).samples(&right);
+        }
         print
     })
 }

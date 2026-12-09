@@ -745,7 +745,13 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         modal: base.voicing.mics.and_then(|m| m.modal),
         unison_field: base.voicing.mics.and_then(|m| m.unison_field),
     };
-    let mut voicing = set.unwrap_or(measured);
+    let mut voicing = match set {
+        Some(mut s) => {
+            s.position_coloration = base.voicing.mics.map_or(0.0, |m| m.position_coloration);
+            s
+        }
+        None => measured,
+    };
     let mut trimmed = None;
     if wants("coherence") {
         println!("\ncoherence: width and diffuse_coherence, geometry held at the measured delays");
