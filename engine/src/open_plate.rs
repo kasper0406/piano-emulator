@@ -1416,7 +1416,7 @@ fn synthesize_kernels_inner(
 
     let mut re = vec![0.0f64; DESIGN_FFT];
     let mut im = vec![0.0f64; DESIGN_FFT];
-    let reg_w = (upright_c * 4.0).min(1.0);
+    let reg_w = (upright_c * 50.0).min(1.0);
     for _ in 0..12 {
         re[..OPEN_PLATE_LEN].copy_from_slice(&h0);
         re[OPEN_PLATE_LEN..].fill(0.0);
@@ -1424,24 +1424,25 @@ fn synthesize_kernels_inner(
         fft_f64_in_place(&mut re, &mut im, false);
         // When blending grand + upright priors (`upright_c > 0`), smoothly nudge
         // any near-unit-circle zero crossing toward the minimum-phase interior
-        // (`(+Im dZ/dw, -Re dZ/dw)`, conjugate-symmetric) so 180-deg phase jumps
-        // never pin a sharp notch across intermediate `upright_cabinet` blends.
+        // (`(+Im dZ/dw, -Re dZ/dw)`) over positive frequencies and mirror to
+        // negative frequencies so conjugate symmetry is preserved by construction.
         if reg_w > 0.0 {
+            const ZERO_THRESH: f64 = 0.50;
             let orig_re = re.clone();
             let orig_im = im.clone();
-            for k in 1..DESIGN_FFT - 1 {
-                if k == DESIGN_FFT / 2 {
-                    continue;
-                }
+            for k in 1..DESIGN_FFT / 2 {
                 let mag = orig_re[k].hypot(orig_im[k]);
-                if mag < 0.35 {
+                if mag < ZERO_THRESH {
                     let vr = orig_re[k + 1] - orig_re[k - 1];
                     let vi = orig_im[k + 1] - orig_im[k - 1];
                     let vnorm = vr.hypot(vi).max(1.0e-12);
-                    let t = 1.0 - mag / 0.35;
-                    let push = 0.35 * reg_w * t * t;
+                    let t = 1.0 - mag / ZERO_THRESH;
+                    let push = ZERO_THRESH * reg_w * t * t;
                     re[k] += push * (vi / vnorm);
                     im[k] += push * (-vr / vnorm);
+                    let nk = DESIGN_FFT - k;
+                    re[nk] = re[k];
+                    im[nk] = -im[k];
                 }
             }
         }
@@ -2186,6 +2187,16 @@ mod tests {
             let c = pct as f32 / 100.0;
             cases.push((
                 format!("default_c{pct}"),
+                OpenPlateVoicing {
+                    upright_cabinet: c,
+                    ..default_cfg()
+                },
+                None,
+            ));
+        }
+        for c in [0.005_f32, 0.015, 0.146, 0.588] {
+            cases.push((
+                format!("default_c{c:.3}"),
                 OpenPlateVoicing {
                     upright_cabinet: c,
                     ..default_cfg()
