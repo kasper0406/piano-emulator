@@ -5222,4 +5222,33 @@ mod tests {
         assert_eq!(reparsed, active);
         assert_eq!(reparsed.to_toml(), toml1);
     }
+
+    #[test]
+    fn sub_fundamental_hpf_roundtrips_and_omits_false() {
+        let base = Preset::default();
+        let canonical = base.to_toml();
+        assert!(!canonical.contains("sub_fundamental_hpf"));
+
+        let with_false = canonical.replace(
+            "air_shelf_db = -3.5",
+            "air_shelf_db = -3.5\nsub_fundamental_hpf = false",
+        );
+        assert!(with_false.contains("sub_fundamental_hpf = false"));
+        let parsed = Preset::from_toml(&with_false).expect("explicit false parses");
+        assert_eq!(parsed.to_toml(), canonical);
+
+        let mut active = base.clone();
+        active
+            .soundboard
+            .open_plate
+            .as_mut()
+            .unwrap()
+            .sub_fundamental_hpf = true;
+        active.validate().expect("active sub_fundamental_hpf valid");
+        let toml1 = active.to_toml();
+        assert!(toml1.contains("sub_fundamental_hpf = true"));
+        let reparsed = Preset::from_toml(&toml1).expect("active reparses");
+        assert_eq!(reparsed, active);
+        assert_eq!(reparsed.to_toml(), toml1);
+    }
 }

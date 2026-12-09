@@ -1074,3 +1074,105 @@ fn all_builtin_presets_have_coherent_bass_and_distinct_stereo_profiles() {
         "2-4 kHz relative brightness ordering broken: bright={hi_bright:+.2} dB, default={hi_default:+.2} dB, felt={hi_felt:+.2} dB"
     );
 }
+
+#[test]
+fn salamander_sub_fundamental_hpf_cuts_mid_melody_63hz_thump() {
+    use rustfft::{num_complex::Complex, FftPlanner};
+
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../presets/salamander-c5.toml");
+    let shipped = Preset::load(&path).expect("salamander loads");
+    assert!(
+        shipped
+            .soundboard
+            .open_plate
+            .is_some_and(|op| op.sub_fundamental_hpf),
+        "salamander-c5.toml must enable open_plate.sub_fundamental_hpf"
+    );
+    let mut unfiltered = shipped.clone();
+    unfiltered
+        .soundboard
+        .open_plate
+        .as_mut()
+        .unwrap()
+        .sub_fundamental_hpf = false;
+
+    let notes = [60u8, 62, 64, 65, 67];
+    let mut events = Vec::new();
+    for (i, &key) in notes.iter().enumerate() {
+        let t = 0.05 + i as f32 * 0.5;
+        events.push(RenderEvent::new(t, Event::NoteOn { key, vel: 76 }));
+        events.push(RenderEvent::new(t + 0.45, Event::NoteOff { key, vel: 64 }));
+    }
+
+    let share_63_db = |preset: &Preset| -> f64 {
+        let (l, r) = render_to_buffer(preset, &events, 2.8);
+        let n = l.len().next_power_of_two();
+        let mut planner = FftPlanner::<f64>::new();
+        let fft = planner.plan_fft_forward(n);
+        let mut band = 0.0f64;
+        let mut total = 0.0f64;
+        let df = f64::from(SAMPLE_RATE) / n as f64;
+        for ch in [&l, &r] {
+            let mut buf = vec![Complex::new(0.0, 0.0); n];
+            let len = ch.len();
+            for i in 0..len {
+                let w = 0.5 * (1.0 - (std::f64::consts::TAU * i as f64 / len as f64).cos());
+                buf[i].re = f64::from(ch[i]) * w;
+            }
+            fft.process(&mut buf);
+            for k in 1..=n / 2 {
+                let f = k as f64 * df;
+                if !(20.0..=20_000.0).contains(&f) {
+                    continue;
+                }
+                let p = buf[k].norm_sqr();
+                total += p;
+                if (56.1..=70.7).contains(&f) {
+                    band += p;
+                }
+            }
+        }
+        10.0 * (band / total.max(1e-30)).log10()
+    };
+
+    let off_db = share_63_db(&unfiltered);
+    let on_db = share_63_db(&shipped);
+    let cut_db = off_db - on_db;
+    assert!(
+        cut_db > 12.0,
+        "sub_fundamental_hpf cut C4-G4 63 Hz band by only {cut_db:.2} dB (off {off_db:+.2}, on {on_db:+.2})"
+    );
+}
+
+#[test]
+fn salamander_sub_fundamental_hpf_preserves_c3_note_and_silent_press_bit_for_bit() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../presets/salamander-c5.toml");
+    let mut on = Preset::load(&path).expect("salamander loads");
+    on.voicing.resonance_coupling = 0.0;
+    on.soundboard.open_plate.as_mut().unwrap().sub_fundamental_hpf = true;
+
+    let mut off = on.clone();
+    off.soundboard.open_plate.as_mut().unwrap().sub_fundamental_hpf = false;
+
+    // Silent key press isolates damper-lift mechanism noise (calibrated via
+    // anchor interpolation across MIDI 45..57) and must be bit-identical at C3.
+    let silent_press = [RenderEvent::new(0.0, Event::KeyDown { key: 48 })];
+    let (sl0, sr0) = render_to_buffer(&off, &silent_press, 0.20);
+    let (sl1, sr1) = render_to_buffer(&on, &silent_press, 0.20);
+    assert!(
+        sl0.iter().any(|&v| v.abs() > 1e-6),
+        "C3 silent press must produce audible damper-lift noise"
+    );
+    assert_eq!(sl0, sl1, "C3 silent press left differs with sub_fundamental_hpf");
+    assert_eq!(sr0, sr1, "C3 silent press right differs with sub_fundamental_hpf");
+
+    // Full C3 strike + release (speaking strings + strike noise + key-off noise).
+    let note = [
+        RenderEvent::new(0.0, Event::NoteOn { key: 48, vel: 90 }),
+        RenderEvent::new(0.10, Event::NoteOff { key: 48, vel: 64 }),
+    ];
+    let (nl0, nr0) = render_to_buffer(&off, &note, 0.25);
+    let (nl1, nr1) = render_to_buffer(&on, &note, 0.25);
+    assert_eq!(nl0, nl1, "C3 note-on/off left differs with sub_fundamental_hpf");
+    assert_eq!(nr0, nr1, "C3 note-on/off right differs with sub_fundamental_hpf");
+}
