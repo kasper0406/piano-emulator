@@ -11,7 +11,7 @@ use piano_emulator::midi::EventInput;
 use piano_emulator::preset::{Preset, Variation};
 use piano_emulator::render::render_to_wav_at_level;
 use piano_emulator::repl::{self, RenderSource};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "usage:
@@ -50,7 +50,26 @@ const SUBCOMMANDS: [&str; 2] = ["render", "preset"];
 
 fn run(args: &[String]) -> Result<(), String> {
     let mut options = Options::parse(args)?;
+    let subcommand = options.positional.first().cloned();
+
+    // Validate flag combinations before any platform-specific dispatch (such as
+    // `--midi-list`) so usage errors are never masked by hardware errors.
+    let variation = options.variation()?;
+    if options.write_preset.is_some() && subcommand.as_deref() != Some("render") {
+        return Err(format!("--write-preset is only supported with 'render'\n{USAGE}"));
+    }
     if options.midi_list {
+        if !options.positional.is_empty()
+            || options.preset.is_some()
+            || options.vary.is_some()
+            || options.seed.is_some()
+            || options.duration.is_some()
+            || options.midi_in.is_some()
+        {
+            return Err(format!(
+                "--midi-list cannot be combined with playback or rendering options\n{USAGE}"
+            ));
+        }
         return list_midi_sources();
     }
     if options.midi_in.is_some() && !options.positional.is_empty() {
@@ -59,23 +78,32 @@ fn run(args: &[String]) -> Result<(), String> {
             options.positional[0]
         ));
     }
+
+    // Validate render output collision before loading presets or opening files.
+    if subcommand.as_deref() == Some("render") {
+        let out = options.take_positional(1, "render needs an output .wav path")?;
+        if let Some(preset_out) = &options.write_preset {
+            if paths_collide(Path::new(&out), preset_out) {
+                return Err(format!(
+                    "--write-preset path '{}' must differ from render output '{out}'",
+                    preset_out.display()
+                ));
+            }
+        }
+    }
+
     let base_preset = match &options.preset {
         Some(path) => Preset::load(path).map_err(|e| format!("{}: {e}", path.display()))?,
         None => Preset::default(),
     };
-    let preset = match options.variation()? {
+    let preset = match variation {
         Some(variation) => base_preset
             .varied(variation)
             .map_err(|e| format!("could not vary preset: {e}"))?,
         None => base_preset,
     };
 
-    let subcommand = options.positional.first().map(String::as_str);
-    if options.write_preset.is_some() && subcommand != Some("render") {
-        return Err(format!("--write-preset is only supported with 'render'\n{USAGE}"));
-    }
-
-    match subcommand {
+    match subcommand.as_deref() {
         Some("render") => {
             let out = options.take_positional(1, "render needs an output .wav path")?;
             let source = match options.positional.get(2).map(String::as_str) {
@@ -120,6 +148,67 @@ fn run(args: &[String]) -> Result<(), String> {
         Some(other) => Err(format!("unknown command '{other}'\n{USAGE}")),
         None => play(preset, options.midi_in.take(), options.level),
     }
+}
+
+/// Resolves a destination path as accurately as possible without creating it:
+/// canonicalizes existing paths, or canonicalizes the existing parent directory
+/// plus normalized file name, falling back to lexical normalization against cwd.
+fn resolve_dest_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let normalized = lexical_normalize(&abs);
+    if let (Some(parent), Some(name)) = (normalized.parent(), normalized.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+    }
+    normalized
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Returns true if two output paths refer to the same destination (identical
+/// text, equivalent relative/normalized spellings, symlinked aliases, or the
+/// same existing filesystem object).
+fn paths_collide(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if resolve_dest_path(a) == resolve_dest_path(b) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn play(preset: Preset, midi_in: Option<MidiIn>, level_db: f32) -> Result<(), String> {
@@ -358,5 +447,59 @@ mod tests {
             .collect();
         let err = run(&args).unwrap_err();
         assert!(err.contains("--write-preset"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn midi_list_validates_incompatible_options_first() {
+        for bad in [
+            vec!["--midi-list", "--seed", "42"],
+            vec!["--midi-list", "--write-preset", "out.toml"],
+            vec!["--midi-list", "--vary", "0.5", "--seed", "1"],
+        ] {
+            let args: Vec<String> = bad.into_iter().map(String::from).collect();
+            let err = run(&args).unwrap_err();
+            assert!(
+                !err.contains("macOS only"),
+                "usage error was masked by platform error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_rejects_coincident_wav_and_write_preset_paths() {
+        let tmp = std::env::temp_dir().join(format!(
+            "piano_emulator_collide_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let wav = tmp.join("take.wav");
+        let dot_wav = tmp.join("./take.wav");
+
+        assert!(paths_collide(&wav, &wav));
+        assert!(paths_collide(&wav, &dot_wav));
+
+        #[cfg(unix)]
+        {
+            std::fs::write(&wav, b"keep").unwrap();
+            let link = tmp.join("alias.toml");
+            std::os::unix::fs::symlink(&wav, &link).unwrap();
+            assert!(paths_collide(&wav, &link));
+        }
+
+        let args: Vec<String> = [
+            "render",
+            wav.to_str().unwrap(),
+            "demo",
+            "--write-preset",
+            dot_wav.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let err = run(&args).unwrap_err();
+        assert!(err.contains("must differ"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

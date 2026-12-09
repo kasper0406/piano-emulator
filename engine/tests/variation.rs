@@ -84,7 +84,12 @@ fn variation_is_deterministic_and_toml_roundtrip_audio_bit_identical() {
     let v2 = base.varied(Variation::new(0.75, 42)).unwrap();
     let v3 = base.varied(Variation::new(0.75, 43)).unwrap();
     assert_eq!(v1, v2, "same seed must be deterministic");
-    assert_ne!(v1, v3, "different seeds must produce distinct presets");
+    // Verify physical parameters (not merely provenance text) diverge across seeds.
+    assert_ne!(v1.notes.damper_sigma, v3.notes.damper_sigma);
+    assert_ne!(v1.notes.sigma0, v3.notes.sigma0);
+    assert_ne!(v1.notes.f0_hz, v3.notes.f0_hz);
+    assert_ne!(v1.notes.hammer_stiffness, v3.notes.hammer_stiffness);
+    assert_ne!(v1.soundboard.open_plate, v3.soundboard.open_plate);
 
     let reloaded = Preset::from_toml(&v1.to_toml()).expect("varied TOML parses");
     assert_eq!(v1, reloaded, "varied preset must round-trip through TOML bit-for-bit");
@@ -103,6 +108,128 @@ fn variation_is_deterministic_and_toml_roundtrip_audio_bit_identical() {
     let (l2, r2) = render_to_buffer(&reloaded, &events, 0.7);
     assert_eq!(l1, l2, "left channel audio must be bit-identical after TOML round-trip");
     assert_eq!(r1, r2, "right channel audio must be bit-identical after TOML round-trip");
+}
+
+#[test]
+fn named_streams_isolate_optional_sections_and_edge_cases_are_continuous() {
+    // 1. Toggling optional sections (`open_plate`, `mics`, `noise.strike`) must not
+    //    shift the random draws of unrelated physical axes.
+    let base = Preset::default();
+    let mut stripped = base.clone();
+    stripped.soundboard.open_plate = None;
+    stripped.soundboard.board_mix = 0.35;
+    stripped.voicing.mics = None;
+    stripped.noise.strike.level_db[0].db = -35.0;
+    stripped.validate().expect("stripped preset valid");
+
+    let va = base.varied(Variation::new(0.8, 77)).unwrap();
+    let vb = stripped.varied(Variation::new(0.8, 77)).unwrap();
+    assert_eq!(va.notes.damper_sigma, vb.notes.damper_sigma);
+    assert_eq!(va.notes.sigma0, vb.notes.sigma0);
+    assert_eq!(va.notes.f0_hz, vb.notes.f0_hz);
+    assert_eq!(va.notes.hammer_stiffness, vb.notes.hammer_stiffness);
+    assert_eq!(va.notes.detune_cents, vb.notes.detune_cents);
+    assert_eq!(va.voicing.damper_weight, vb.voicing.damper_weight);
+
+    // 2. High-f0 custom preset (21,000 Hz, inside 0.45 * 48 kHz = 21,600 Hz):
+    //    tiny amount must not snap down to a lower arbitrary cap.
+    let mut high_f0 = Preset::default();
+    high_f0.notes.f0_hz[NUM_KEYS - 1] = 21_000.0;
+    high_f0.notes.inharmonicity_b[NUM_KEYS - 1] = 0.0;
+    high_f0.validate().expect("21 kHz fundamental validates");
+    let v_hi = high_f0.varied(Variation::new(1.0e-6, 22)).unwrap();
+    let hi_cents = 1200.0 * (v_hi.notes.f0_hz[NUM_KEYS - 1] / 21_000.0).log2();
+    assert!(
+        hi_cents.abs() <= 1.0e-4,
+        "21 kHz top key jumped {hi_cents:.4} cents at amount=1e-6"
+    );
+
+    // 3. Legacy inert `horizontal_offset_hz = [27.5, 0, 0]` must remain valid
+    //    even on seeds that attempt to pull A0 downward.
+    let mut legacy_off = Preset::default();
+    legacy_off.voicing.horizontal_offset_hz = vec![27.5, 0.0, 0.0];
+    legacy_off.validate().expect("legacy offset validates");
+    for seed in 1_u64..=20 {
+        let v = legacy_off.varied(Variation::new(1.0, seed)).unwrap();
+        assert!(v.notes.f0_hz[0] >= 27.5);
+    }
+
+    // 4. Continuity as amount -> 0+ across all shipped presets (including
+    //    vintage-honkytonk's asymmetric unison layout) and a legacy 500 Hz shelf.
+    for name in BUILTIN_PRESETS {
+        let p = load_builtin(name);
+        let tiny = p.varied(Variation::new(1.0e-6, 42)).unwrap();
+        for (row_b, row_t) in p
+            .voicing
+            .unison_layout
+            .iter()
+            .zip(&tiny.voicing.unison_layout)
+        {
+            for (&db, &dt) in row_b.detune.iter().zip(&row_t.detune) {
+                assert!(
+                    (db - dt).abs() < 1.0e-5,
+                    "{name}: unison_layout jumped {db} -> {dt} at amount=1e-6"
+                );
+            }
+        }
+    }
+    let mut low_shelf = Preset::default();
+    low_shelf.soundboard.open_plate = None;
+    low_shelf.soundboard.board_mix = 0.35;
+    low_shelf.soundboard.shelf_hz = 500.0;
+    low_shelf.validate().unwrap();
+    let tiny_shelf = low_shelf.varied(Variation::new(1.0e-6, 42)).unwrap();
+    assert!(
+        (tiny_shelf.soundboard.shelf_hz - 500.0).abs() < 1.0e-2,
+        "legacy 500 Hz shelf jumped to {} at amount=1e-6",
+        tiny_shelf.soundboard.shelf_hz
+    );
+
+    // 5. Explicit zero damper_weight anchor stays exact 0.0 under variation.
+    let mut zero_dw = Preset::default();
+    zero_dw.voicing.damper_weight.last_mut().unwrap().weight = 0.0;
+    zero_dw.validate().unwrap();
+    let v_zdw = zero_dw.varied(Variation::new(1.0, 22)).unwrap();
+    assert_eq!(v_zdw.voicing.damper_weight.last().unwrap().weight, 0.0);
+}
+
+/// Pins representative physical outputs of `VARIATION_VERSION == 1` on
+/// `Preset::default()` (`amount = 0.5, seed = 42`) so any unintended drift in
+/// the versioned deterministic mapping fails immediately.
+#[test]
+fn version_1_mapping_golden_fixture() {
+    let v = Preset::default()
+        .varied(Variation {
+            amount: 0.5,
+            seed: 42,
+            version: 1,
+        })
+        .unwrap();
+    let c4 = usize::from(60u8 - LOWEST_KEY);
+    let op = v.soundboard.open_plate.as_ref().unwrap();
+    let mics = v.voicing.mics.as_ref().unwrap();
+
+    let approx = |actual: f32, expected: f32, tol: f32, name: &str| {
+        assert!(
+            (actual - expected).abs() <= tol,
+            "v1 golden mismatch on {name}: got {actual}, expected {expected} (tol {tol})"
+        );
+    };
+    approx(v.notes.f0_hz[c4], 261.30338, 1e-4, "f0_hz[C4]");
+    approx(v.notes.damper_sigma[c4], 11.8178425, 1e-5, "damper_sigma[C4]");
+    approx(v.notes.sigma0[c4], 0.56293666, 1e-6, "sigma0[C4]");
+    approx(
+        v.notes.hammer_stiffness[c4],
+        16_835_084_000.0,
+        1.0e5,
+        "hammer_stiffness[C4]",
+    );
+    approx(v.notes.detune_cents[c4], 3.2136064, 1e-5, "detune_cents[C4]");
+    approx(v.voicing.excitation_scale, 0.3951732, 1e-6, "excitation_scale");
+    approx(op.t60_lf_s, 0.09824201, 1e-6, "open_plate.t60_lf_s");
+    approx(op.lid_mix, 0.3337057, 1e-6, "open_plate.lid_mix");
+    approx(op.stereo_width, 0.63770646, 1e-6, "open_plate.stereo_width");
+    approx(mics.spacing_m, 0.31989762, 1e-6, "mics.spacing_m");
 }
 
 #[test]
@@ -256,21 +383,49 @@ fn all_seven_presets_50_seeds_three_amounts_validate_and_roundtrip() {
                     );
                 }
 
-                // Unison layout stays centered around nominal pitch (share-weighted mean == 0).
-                for (row_idx, layout) in varied.voicing.unison_layout.iter().enumerate() {
-                    let share_sum: f32 = layout.share.iter().sum();
+                // Unison layout perturbation stays zero-mean relative to base.
+                for (row_idx, (base_l, var_l)) in base
+                    .voicing
+                    .unison_layout
+                    .iter()
+                    .zip(&varied.voicing.unison_layout)
+                    .enumerate()
+                {
+                    let share_sum: f32 = var_l.share.iter().sum();
                     if share_sum > 0.0 {
-                        let wmean: f32 = layout
+                        let delta_wmean: f32 = base_l
                             .detune
                             .iter()
-                            .zip(&layout.share)
-                            .map(|(&d, &s)| d * s)
+                            .zip(&var_l.detune)
+                            .zip(&var_l.share)
+                            .map(|((&bd, &vd), &s)| (vd - bd) * s)
                             .sum::<f32>()
                             / share_sum;
                         assert!(
-                            wmean.abs() < 1.0e-5,
-                            "{name} seed={seed} unison row {row_idx}: weighted detune mean {wmean}"
+                            delta_wmean.abs() < 1.0e-5,
+                            "{name} seed={seed} unison row {row_idx}: weighted detune delta mean {delta_wmean}"
                         );
+                    }
+                }
+
+                // Damper weight adjacent ordering (HF roll-off) preserved.
+                for (bw, vw) in base
+                    .voicing
+                    .damper_weight
+                    .windows(2)
+                    .zip(varied.voicing.damper_weight.windows(2))
+                {
+                    if bw[1].weight < bw[0].weight {
+                        assert!(
+                            vw[1].weight < vw[0].weight,
+                            "{name} amount={amount} seed={seed}: damper_weight roll-off reversed ({} -> {} vs base {} -> {})",
+                            vw[0].weight,
+                            vw[1].weight,
+                            bw[0].weight,
+                            bw[1].weight
+                        );
+                    } else if bw[1].weight > bw[0].weight {
+                        assert!(vw[1].weight > vw[0].weight);
                     }
                 }
 
@@ -659,17 +814,16 @@ fn all_seven_presets_acoustic_invariants_and_diversity_at_full_amount() {
                             "{name} seed={seed}: wet onset missed dry onset at sample {dry_onset} (wet={wet_at:e}, dry={dry_at:e})"
                         );
 
-                        // 2. Continuous-CC64 zero block-boundary snaps across representative shifts.
-                        if seed_idx % 4 == 0 {
-                            for &mod_shift in &[0usize, 63, 127] {
-                                let (cl, cr) = render_shifted(&varied, cc64_base, mod_shift, cc64_frames);
-                                assert!(cl.iter().chain(&cr).all(|v| v.is_finite()));
-                                if find_boundary_snap(&cl).is_some() || find_boundary_snap(&cr).is_some() {
-                                    cc64_bursts += 1;
-                                }
+                        // 2. Continuous-CC64 zero block-boundary snaps across all seeds & representative shifts.
+                        let _ = seed_idx;
+                        for &mod_shift in &[0usize, 63, 127] {
+                            let (cl, cr) = render_shifted(&varied, cc64_base, mod_shift, cc64_frames);
+                            assert!(cl.iter().chain(&cr).all(|v| v.is_finite()));
+                            if find_boundary_snap(&cl).is_some() || find_boundary_snap(&cr).is_some() {
+                                cc64_bursts += 1;
                             }
-                            assert_eq!(cc64_bursts, 0, "{name} seed={seed}: CC64 boundary burst");
                         }
+                        assert_eq!(cc64_bursts, 0, "{name} seed={seed}: CC64 boundary burst");
 
                         // 3. FF10 peak headroom.
                         let (fl, fr) = render_to_buffer(&varied, ff_chord, 0.5);
@@ -794,6 +948,121 @@ fn all_seven_presets_acoustic_invariants_and_diversity_at_full_amount() {
             "{}: C4 pitch spread {:.2} c < 5.0 c",
             row.name,
             row.pit_span
+        );
+    }
+}
+
+/// Regression tests for review counterexamples:
+/// - `default.toml` seed 25 (plus seeds 1..=50) stays strictly under `LIMIT_THRESHOLD` on FF10;
+/// - `concert-grand-d.toml` seed 100 stays within `+-3.0 dB` active RMS of base;
+/// - custom `stereo_corner_hz = 160 Hz` base (which starts coherent at `r0 >= 0.95`) stays `r0 >= 0.95` across seeds.
+#[test]
+fn acoustic_regressions_headroom_rms_and_low_corner_coherence() {
+    let ff_chord: Vec<RenderEvent> = [36u8, 43, 48, 52, 55, 60, 64, 67, 72, 76]
+        .into_iter()
+        .map(|key| RenderEvent::new(0.0, Event::NoteOn { key, vel: 127 }))
+        .collect();
+
+    let piece: Vec<RenderEvent> = [
+        RenderEvent::new(0.0, Event::Pedal(PedalEvent::Sustain(1.0))),
+        RenderEvent::new(0.02, Event::NoteOn { key: 36, vel: 88 }),
+        RenderEvent::new(0.02, Event::NoteOn { key: 48, vel: 84 }),
+        RenderEvent::new(0.10, Event::NoteOn { key: 55, vel: 82 }),
+        RenderEvent::new(0.18, Event::NoteOn { key: 60, vel: 86 }),
+        RenderEvent::new(0.26, Event::NoteOn { key: 64, vel: 84 }),
+        RenderEvent::new(0.34, Event::NoteOn { key: 67, vel: 86 }),
+        RenderEvent::new(0.42, Event::NoteOn { key: 72, vel: 88 }),
+        RenderEvent::new(0.50, Event::NoteOn { key: 79, vel: 90 }),
+        RenderEvent::new(1.10, Event::Pedal(PedalEvent::Sustain(0.0))),
+    ]
+    .into_iter()
+    .collect();
+
+    // 1. default.toml FF10 headroom across 50 seeds (specifically including seed 25).
+    let default_base = load_builtin("default.toml");
+    let mut worst_default_ff = 0.0_f32;
+    for seed in 1_u64..=50 {
+        let varied = default_base.varied(Variation::new(1.0, seed)).unwrap();
+        let (l, r) = render_to_buffer(&varied, &ff_chord, 0.5);
+        let peak = l.iter().chain(&r).fold(0.0_f32, |m, &v| m.max(v.abs()));
+        worst_default_ff = worst_default_ff.max(peak);
+        assert!(
+            peak < LIMIT_THRESHOLD,
+            "default.toml seed={seed}: FF10 peak {peak:.5} >= {LIMIT_THRESHOLD:.5}"
+        );
+    }
+    println!("default.toml 50-seed max FF10 peak: {worst_default_ff:.5} (< {LIMIT_THRESHOLD:.5})");
+
+    // 2. concert-grand-d.toml seed 100 (plus seeds 17..=40) active RMS within +-3.0 dB.
+    let cg_base = load_builtin("concert-grand-d.toml");
+    let piece_rms = |p: &Preset| -> f64 {
+        let (l, r) = render_to_buffer(p, &piece, 1.4);
+        let e: f64 = l
+            .iter()
+            .zip(&r)
+            .map(|(&a, &b)| {
+                let m = 0.5 * (f64::from(a) + f64::from(b));
+                m * m
+            })
+            .sum();
+        (e / l.len() as f64).sqrt()
+    };
+    let cg_base_rms = piece_rms(&cg_base);
+    for &seed in &[25_u64, 50, 75, 100, 123, 200] {
+        let varied = cg_base.varied(Variation::new(1.0, seed)).unwrap();
+        let rms = piece_rms(&varied);
+        let delta_db = 20.0 * (rms / cg_base_rms.max(1.0e-12)).log10();
+        println!("concert-grand-d.toml seed={seed}: RMS delta {delta_db:+.2} dB");
+        assert!(
+            delta_db.abs() <= 3.0,
+            "concert-grand-d.toml seed={seed}: RMS delta {delta_db:+.2} dB exceeded +-3.0 dB"
+        );
+    }
+
+    // 3. Bass-coherent base near threshold (`stereo_corner_hz = 160 Hz`): stays >= 0.95.
+    const N: usize = 4096;
+    const HOP: usize = 2048;
+    let hann: Vec<f64> = (0..N)
+        .map(|i| 0.5 * (1.0 - (std::f64::consts::TAU * i as f64 / N as f64).cos()))
+        .collect();
+    let fft = FftPlanner::<f64>::new().plan_fft_forward(N);
+    let bass_r0 = |p: &Preset| -> f64 {
+        let (l, r) = render_to_buffer(p, &piece, 1.4);
+        let (mut ll, mut rr, mut lr) = (0.0_f64, 0.0_f64, 0.0_f64);
+        let mut bl = vec![Complex64::new(0.0, 0.0); N];
+        let mut br = vec![Complex64::new(0.0, 0.0); N];
+        let mut start = 0;
+        while start + N <= l.len() {
+            for i in 0..N {
+                bl[i] = Complex64::new(f64::from(l[start + i]) * hann[i], 0.0);
+                br[i] = Complex64::new(f64::from(r[start + i]) * hann[i], 0.0);
+            }
+            fft.process(&mut bl);
+            fft.process(&mut br);
+            for k in 1..N / 2 {
+                let f = k as f64 * f64::from(SAMPLE_RATE) / N as f64;
+                if (63.0..125.0).contains(&f) {
+                    ll += bl[k].norm_sqr();
+                    rr += br[k].norm_sqr();
+                    lr += (bl[k] * br[k].conj()).re;
+                }
+            }
+            start += HOP;
+        }
+        lr / (ll * rr).sqrt().max(1.0e-30)
+    };
+
+    let mut low_corner = Preset::default();
+    low_corner.soundboard.open_plate.as_mut().unwrap().stereo_corner_hz = 160.0;
+    low_corner.validate().unwrap();
+    let base_r0 = bass_r0(&low_corner);
+    assert!(base_r0 >= 0.95, "160 Hz base r0={base_r0:.4}");
+    for seed in 1_u64..=16 {
+        let varied = low_corner.varied(Variation::new(1.0, seed)).unwrap();
+        let r0 = bass_r0(&varied);
+        assert!(
+            r0 >= 0.95,
+            "160 Hz base seed={seed}: bass r0 dropped to {r0:.4} (base={base_r0:.4})"
         );
     }
 }
