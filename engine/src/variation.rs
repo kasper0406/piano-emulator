@@ -289,8 +289,10 @@ impl Preset {
         }
 
         // Vary `voicing.damper_weight` with a uniform firmness shift plus a
-        // frequency-dependent HF tilt backed off so adjacent anchor ordering
-        // (e.g., monotone HF roll-off) and zero-weight anchors are never inverted.
+        // frequency-dependent HF tilt, backing off both together (falling back
+        // to the validated base weights) so adjacent anchor ordering (e.g.,
+        // monotone HF roll-off) and zero-weight anchors are never inverted or
+        // flattened by ceiling saturation.
         {
             let base_anchors = &self.voicing.damper_weight;
             let ln_lo = 500.0_f64.ln();
@@ -298,7 +300,7 @@ impl Preset {
             let uniform_log = a * 0.06 * z_damper_firm;
             let tilt_log = a * (0.18 * z_damper_firm + 0.22 * z_damper_hf);
 
-            let compute_weights = |tilt_scale: f64| -> Vec<f32> {
+            let compute_weights = |scale: f64| -> Vec<f32> {
                 base_anchors
                     .iter()
                     .map(|anchor| {
@@ -308,7 +310,7 @@ impl Preset {
                         }
                         let hf_frac =
                             ((f64::from(anchor.hz).ln() - ln_lo) / (ln_hi - ln_lo)).clamp(0.0, 1.0);
-                        let mult = (uniform_log + tilt_scale * hf_frac * tilt_log).exp();
+                        let mult = (scale * (uniform_log + hf_frac * tilt_log)).exp();
                         let lo = 0.02_f64.min(base_w);
                         (base_w * mult).clamp(lo, f64::from(MAX_DAMPER_WEIGHT)) as f32
                     })
@@ -332,15 +334,15 @@ impl Preset {
                     })
             };
 
-            let mut chosen = compute_weights(0.0);
-            let mut tilt_scale = 1.0_f64;
+            let mut chosen: Vec<f32> = base_anchors.iter().map(|a| a.weight).collect();
+            let mut scale = 1.0_f64;
             for _ in 0..16 {
-                let cand = compute_weights(tilt_scale);
+                let cand = compute_weights(scale);
                 if preserves_order(&cand) {
                     chosen = cand;
                     break;
                 }
-                tilt_scale *= 0.5;
+                scale *= 0.5;
             }
             for (anchor, w) in out.voicing.damper_weight.iter_mut().zip(chosen) {
                 anchor.weight = w;
@@ -378,7 +380,7 @@ impl Preset {
 
             let base_sp = f64::from(self.notes.strike_position[i]);
             let sp_lo = base_sp.min(0.02);
-            let sp_hi = base_sp.clamp(0.45, 0.95);
+            let sp_hi = base_sp.max(0.45).min(0.999_999);
             let sp_mult = (a * 0.015 * z_strike_pos).exp();
             out.notes.strike_position[i] = (base_sp * sp_mult).clamp(sp_lo, sp_hi) as f32;
         }
@@ -394,7 +396,7 @@ impl Preset {
 
             let base_refl = f64::from(self.hammer.reflection_gain);
             let lo = base_refl.min(0.50);
-            let hi = base_refl.clamp(0.96, 0.99);
+            let hi = base_refl.max(0.96);
             let mult = (a * (0.04 * z_felt_hard + 0.05 * z_refl_resid)).exp();
             out.hammer.reflection_gain = (base_refl * mult).clamp(lo, hi) as f32;
 
@@ -405,42 +407,9 @@ impl Preset {
             out.hammer.una_corda_stiffness = (base_uc * mult).clamp(lo, hi) as f32;
         }
 
-        // Modest velocity-curve touch variation: moves pp..mf smoothly while
-        // adding a small `fff` (`t -> 1`) crest-factor safety margin so
-        // simultaneous ten-note vel=127 chords never cross into the limiter
-        // without depressing mezzo-forte active RMS.
-        {
-            let velocities = out.hammer.velocity_curve.velocities.clone();
-            for reg in &mut out.hammer.velocity_curve.registers {
-                let key_idx = usize::from(reg.key.saturating_sub(crate::types::LOWEST_KEY))
-                    .min(NUM_KEYS - 1);
-                let s_reg = key_slope(key_idx);
-                let base_speeds = reg.speeds.clone();
-                let mut scale = 1.0_f64;
-                for _ in 0..16 {
-                    let mut candidate = Vec::with_capacity(base_speeds.len());
-                    for (&v, &bs) in velocities.iter().zip(&base_speeds) {
-                        let t = ((f64::from(v) - 1.0) / 126.0).clamp(0.0, 1.0);
-                        let t3 = t * t * t;
-                        let delta_ln = scale
-                            * a
-                            * (0.07 * z_touch_curve * (1.0 - t)
-                                + 0.04 * z_touch_mid * 4.0 * t * (1.0 - t)
-                                + 0.03 * z_touch_reg_tilt * s_reg * (1.0 - t)
-                                - (0.085 + 0.045 * z_felt_hard.max(0.0)) * t3);
-                        let s_new = (f64::from(bs) * delta_ln.exp())
-                            .clamp(f64::from(MIN_HAMMER_SPEED), f64::from(MAX_HAMMER_SPEED))
-                            as f32;
-                        candidate.push(s_new);
-                    }
-                    if candidate.windows(2).all(|w| w[1] > w[0]) {
-                        reg.speeds = candidate;
-                        break;
-                    }
-                    scale *= 0.5;
-                }
-            }
-        }
+        // Velocity-curve touch variation is applied after open-plate/soundboard
+        // variation so it can coordinate `fff` (`t -> 1`) crest-factor margin
+        // and `pp..mf` loudness recovery with the final EQ/hammer/sustain shifts.
 
         // -----------------------------------------------------------------
         // 4. Tuning, inharmonicity & unison spread
@@ -638,21 +607,31 @@ impl Preset {
             let mut hf = (base_hf * (a * (0.24 * z_plate_decay + 0.08 * z_plate_tilt)).exp())
                 .clamp(f64::from(OPEN_PLATE_T60_HF.0), f64::from(OPEN_PLATE_T60_HF.1));
 
-            // Enforce monotonic early-plate damping: t60_lf >= t60_mid >= t60_hf.
-            if mid > lf {
+            // Preserve monotone early-plate damping (`t60_lf >= t60_mid >= t60_hf`)
+            // whenever the base preset is monotone, while staying continuous as
+            // `amount -> 0+` on custom presets whose base is non-monotone.
+            if base_lf >= base_mid && mid > lf {
                 mid = lf;
             }
-            if hf > mid {
+            if base_mid >= base_hf && hf > mid {
                 hf = mid;
             }
             lf = lf.clamp(f64::from(OPEN_PLATE_T60_LF.0), f64::from(OPEN_PLATE_T60_LF.1));
             mid = mid.clamp(
                 f64::from(OPEN_PLATE_T60_MID.0),
-                lf.min(f64::from(OPEN_PLATE_T60_MID.1)),
+                if base_lf >= base_mid {
+                    lf.min(f64::from(OPEN_PLATE_T60_MID.1))
+                } else {
+                    f64::from(OPEN_PLATE_T60_MID.1)
+                },
             );
             hf = hf.clamp(
                 f64::from(OPEN_PLATE_T60_HF.0),
-                mid.min(f64::from(OPEN_PLATE_T60_HF.1)),
+                if base_mid >= base_hf {
+                    mid.min(f64::from(OPEN_PLATE_T60_HF.1))
+                } else {
+                    f64::from(OPEN_PLATE_T60_HF.1)
+                },
             );
             op.t60_lf_s = lf as f32;
             op.t60_mid_s = mid as f32;
@@ -720,21 +699,21 @@ impl Preset {
                     .clamp(sw_lo, sw_hi) as f32;
             }
             let base_sc = f64::from(op.stereo_corner_hz);
-            let sc_lo = if low_corner_guard {
-                base_sc
-            } else {
-                BASS_COHERENT_CORNER_HZ
-            };
             let sc_hi = base_sc
                 .max(480.0)
                 .min(f64::from(OPEN_PLATE_STEREO_CORNER_HZ.1));
-            let sc_delta = if low_corner_guard {
-                // Only move corner upward (toward 190 Hz) on low-corner bases.
-                (-0.14 * z_stereo_eff + 0.08 * z_corner_resid).max(0.0)
+            if low_corner_guard {
+                // Smoothly move low-corner bases upward toward 190 Hz (O(a),
+                // continuous as `a -> 0+`) so 63-125 Hz bass coherence cannot
+                // dip under `0.95` from secondary plate/pitch shifts.
+                let lift_frac = 0.25 + 0.25 * 0.5 * (z_corner_resid + 1.0);
+                let raised = base_sc + a * (BASS_COHERENT_CORNER_HZ - base_sc) * lift_frac;
+                op.stereo_corner_hz = raised.clamp(base_sc, sc_hi) as f32;
             } else {
-                -0.14 * z_stereo_eff + 0.08 * z_corner_resid
-            };
-            op.stereo_corner_hz = (base_sc * (a * sc_delta).exp()).clamp(sc_lo, sc_hi) as f32;
+                let sc_delta = -0.14 * z_stereo_eff + 0.08 * z_corner_resid;
+                op.stereo_corner_hz =
+                    (base_sc * (a * sc_delta).exp()).clamp(BASS_COHERENT_CORNER_HZ, sc_hi) as f32;
+            }
         } else {
             // Legacy soundboard fallback when `open_plate` is absent, with all
             // rails bounded relative to the validated base for continuity as `a -> 0+`.
@@ -790,7 +769,7 @@ impl Preset {
 
         if let Some(ref mut m) = out.voicing.mics {
             let base_sp = f64::from(m.spacing_m);
-            let sp_lo = base_sp.clamp(1.0e-3, 0.08);
+            let sp_lo = base_sp.min(0.08);
             let sp_hi = if low_corner_guard {
                 base_sp
             } else {
@@ -843,20 +822,7 @@ impl Preset {
         }
 
         // -----------------------------------------------------------------
-        // 6. Sympathetic coupling (clamped to realised bridge/duplex ceiling)
-        // -----------------------------------------------------------------
-        {
-            let base_res = f64::from(self.voicing.resonance_coupling);
-            if base_res > 0.0 {
-                let ceiling = f64::from((0.98 * out.max_safe_coupling()).min(MAX_COUPLING));
-                let res_mult = (a * (0.18 * z_sustain + 0.14 * z_res_resid)).exp();
-                out.voicing.resonance_coupling =
-                    (base_res * res_mult).clamp(0.0, ceiling) as f32;
-            }
-        }
-
-        // -----------------------------------------------------------------
-        // 7. Mechanism noise (respecting silent sentinel!)
+        // 6. Mechanism noise (respecting silent sentinel!)
         // -----------------------------------------------------------------
         let mut s_noise = Stream::new(ver, seed, "noise");
         let z_action = s_noise.signed();
@@ -867,12 +833,16 @@ impl Preset {
         vary_strike_noise(&mut out.noise.strike, a, z_action, &mut s_noise);
 
         // -----------------------------------------------------------------
-        // 8. Closed-form loudness & FF10 headroom calibration on
-        //    `voicing.excitation_scale`
+        // 7. Closed-form loudness & FF10 headroom calibration on
+        //    `voicing.excitation_scale` + `hammer.velocity_curve`
         // -----------------------------------------------------------------
-        // Signed broadband loudness compensation: pulls net upward EQ/hammer/
-        // sustain shifts back down to protect FF10 headroom and gently recovers
-        // net downward shifts so dark/soft seeds stay well inside +-3 dB RMS.
+        // - `excitation_scale` never exceeds the base preset (strictly <= 1x),
+        //   attenuating net upward EQ/hammer/sustain shifts to protect FF10.
+        // - `velocity_curve` applies a smooth concave `fff` (`t^3`) crest-factor
+        //   margin (`O(sqrt(a))`, continuous as `a -> 0+`) so simultaneous
+        //   ten-note vel=127 chords never enter the safety limiter at any
+        //   intermediate or full `amount`, while gentle `1 - t^3` makeup keeps
+        //   dark/soft seeds well within +-3 dB active RMS at mezzo-forte.
         {
             let (eq_rms_db, stereo_crest_db) =
                 match (&self.soundboard.open_plate, &out.soundboard.open_plate) {
@@ -929,15 +899,81 @@ impl Preset {
                 - 1.5 * ln_s0
                 - 0.6 * ln_lf_rad;
 
-            let adjust_db = if signed_level_db >= 0.0 {
-                -(0.70 * signed_level_db + stereo_crest_db).min(1.8 * a)
+            // Never boost `excitation_scale` above base; only attenuate upward
+            // level/crest shifts so FF10 headroom is never eroded.
+            let exc_atten_db = if signed_level_db >= 0.0 {
+                (0.70 * signed_level_db + stereo_crest_db).min(1.8 * a)
             } else {
-                ((-0.40 * signed_level_db) - 0.50 * stereo_crest_db).clamp(-1.0 * a, 0.60 * a)
+                (0.50 * stereo_crest_db).min(0.8 * a)
             };
-
-            let gain = 10.0_f64.powf(adjust_db / 20.0);
+            let exc_gain = 10.0_f64.powf(-exc_atten_db / 20.0);
             out.voicing.excitation_scale =
-                (f64::from(self.voicing.excitation_scale) * gain) as f32;
+                (f64::from(self.voicing.excitation_scale) * exc_gain) as f32;
+
+            // Gentle `pp..mf` recovery for dark/soft seeds (`1 - t^3` vanishes
+            // identically at `vel = 127`) paired with concave `t^3` `fff` crest margin.
+            let mf_makeup_ln = if signed_level_db < 0.0 {
+                (0.055 * (-signed_level_db)).min(0.09 * a)
+            } else {
+                0.0
+            };
+            let fff_margin_ln = 0.12 * a.sqrt() + 0.045 * a * z_felt_hard.max(0.0);
+
+            let velocities = out.hammer.velocity_curve.velocities.clone();
+            for reg in &mut out.hammer.velocity_curve.registers {
+                let key_idx = usize::from(reg.key.saturating_sub(crate::types::LOWEST_KEY))
+                    .min(NUM_KEYS - 1);
+                let s_reg = key_slope(key_idx);
+                let base_speeds = reg.speeds.clone();
+                let mut scale = 1.0_f64;
+                for _ in 0..16 {
+                    let mut candidate = Vec::with_capacity(base_speeds.len());
+                    for (&v, &bs) in velocities.iter().zip(&base_speeds) {
+                        let t = ((f64::from(v) - 1.0) / 126.0).clamp(0.0, 1.0);
+                        let t3 = t * t * t;
+                        let delta_ln = scale
+                            * (a * (0.07 * z_touch_curve * (1.0 - t)
+                                + 0.04 * z_touch_mid * 4.0 * t * (1.0 - t)
+                                + 0.03 * z_touch_reg_tilt * s_reg * (1.0 - t))
+                                + mf_makeup_ln * (1.0 - t3)
+                                - fff_margin_ln * t3);
+                        let s_new = (f64::from(bs) * delta_ln.exp())
+                            .clamp(f64::from(MIN_HAMMER_SPEED), f64::from(MAX_HAMMER_SPEED))
+                            as f32;
+                        candidate.push(s_new);
+                    }
+                    if candidate.windows(2).all(|w| w[1] > w[0]) {
+                        reg.speeds = candidate;
+                        break;
+                    }
+                    scale *= 0.5;
+                }
+            }
+        }
+
+        // -----------------------------------------------------------------
+        // 8. Sympathetic coupling (computed AFTER final `excitation_scale`
+        //    so realized bridge/duplex loop gain matches `Preset::validate()`)
+        // -----------------------------------------------------------------
+        {
+            let base_res = f64::from(self.voicing.resonance_coupling);
+            if base_res > 0.0 {
+                // Use the exact realized ceiling (never introducing a finite
+                // discontinuity at tiny `amount`), with a minimal ULP safety
+                // margin only if rounding would cross `Preset::validate()`.
+                let safe = out.max_safe_coupling().min(MAX_COUPLING);
+                let res_mult = (a * (0.18 * z_sustain + 0.14 * z_res_resid)).exp();
+                let mut cand = (base_res * res_mult).clamp(0.0, f64::from(safe)) as f32;
+                if cand > safe {
+                    cand = safe;
+                }
+                out.voicing.resonance_coupling = cand;
+                if out.validate().is_err() && cand > 0.0 {
+                    // Step just below exact boundary if f32 rounding in
+                    // `coupling * max_b * duplex_response` crossed by 1 ULP.
+                    out.voicing.resonance_coupling = (f64::from(safe) * (1.0 - 1.0e-5)) as f32;
+                }
+            }
         }
 
         // -----------------------------------------------------------------
@@ -1009,9 +1045,12 @@ fn vary_event_noise(event: &mut EventNoise, a: f64, z_action: f64, stream: &mut 
         let hi = base_db.clamp(-6.0, 0.0);
         anchor.db = (base_db + delta_db).clamp(lo, hi) as f32;
     }
-    let max_cent = 0.40 * f64::from(SAMPLE_RATE);
-    event.centroid_hz = (f64::from(event.centroid_hz) * (a * 0.10 * z_cent).exp())
-        .clamp(30.0_f64.min(f64::from(event.centroid_hz)), max_cent) as f32;
+    let base_cent = f64::from(event.centroid_hz);
+    let max_cent = base_cent
+        .max(0.40 * f64::from(SAMPLE_RATE))
+        .min(0.45 * f64::from(SAMPLE_RATE));
+    event.centroid_hz = (base_cent * (a * 0.10 * z_cent).exp())
+        .clamp(30.0_f64.min(base_cent), max_cent) as f32;
     event.decay_s = (f64::from(event.decay_s) * (a * 0.12 * z_dec).exp())
         .clamp(MIN_EVENT_NOISE_DECAY_S, MAX_EVENT_NOISE_DECAY_S) as f32;
 }

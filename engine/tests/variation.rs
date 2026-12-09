@@ -2,7 +2,9 @@
 //! physical instrument variation (`Preset::varied` and CLI `--vary`/`--seed`).
 
 use piano_emulator::open_plate::{OpenPlateRadiator, OPEN_PLATE_LEN};
-use piano_emulator::preset::{Preset, StrikeNoise, Variation, VariationError, VARIATION_VERSION};
+use piano_emulator::preset::{
+    DuplexMode, Preset, StrikeNoise, Variation, VariationError, VARIATION_VERSION,
+};
 use piano_emulator::render::{render_to_buffer, RenderEvent};
 use piano_emulator::soundboard::LIMIT_THRESHOLD;
 use piano_emulator::types::{
@@ -185,12 +187,81 @@ fn named_streams_isolate_optional_sections_and_edge_cases_are_continuous() {
         tiny_shelf.soundboard.shelf_hz
     );
 
-    // 5. Explicit zero damper_weight anchor stays exact 0.0 under variation.
+    // 5. Explicit zero damper_weight anchor stays exact 0.0 under variation,
+    //    and strictly ordered weights near MAX_DAMPER_WEIGHT never flatten.
     let mut zero_dw = Preset::default();
     zero_dw.voicing.damper_weight.last_mut().unwrap().weight = 0.0;
     zero_dw.validate().unwrap();
     let v_zdw = zero_dw.varied(Variation::new(1.0, 22)).unwrap();
     assert_eq!(v_zdw.voicing.damper_weight.last().unwrap().weight, 0.0);
+
+    let mut top_dw = Preset::default();
+    top_dw.voicing.damper_weight[0].weight = 100.0;
+    top_dw.voicing.damper_weight[1].weight = 99.99;
+    top_dw.validate().unwrap();
+    let v_top = top_dw.varied(Variation::new(1.0, 1)).unwrap();
+    assert!(
+        v_top.voicing.damper_weight[1].weight < v_top.voicing.damper_weight[0].weight,
+        "damper_weight near ceiling flattened: {:?}",
+        v_top.voicing.damper_weight
+    );
+
+    // 6. Low-corner guard with tiny valid `spacing_m = 0.0001` must not panic
+    //    and must stay continuous at `amount = 1e-6`.
+    let mut tiny_sp = Preset::default();
+    tiny_sp.soundboard.open_plate.as_mut().unwrap().stereo_corner_hz = 160.0;
+    tiny_sp.voicing.mics.as_mut().unwrap().spacing_m = 0.0001;
+    tiny_sp.validate().unwrap();
+    let v_sp = tiny_sp.varied(Variation::new(1.0e-6, 1)).unwrap();
+    assert!(
+        (v_sp.voicing.mics.unwrap().spacing_m - 0.0001).abs() < 1.0e-7,
+        "tiny spacing_m jumped: {}",
+        v_sp.voicing.mics.unwrap().spacing_m
+    );
+
+    // 7. Continuity at `amount = 1e-6` on valid boundary custom bases:
+    //    non-monotone plate T60s (0.04/0.06), reflection_gain = 1.0, resonance_coupling = 0.05.
+    let mut edge = Preset::default();
+    edge.soundboard.open_plate.as_mut().unwrap().t60_lf_s = 0.04;
+    edge.soundboard.open_plate.as_mut().unwrap().t60_mid_s = 0.06;
+    edge.hammer.reflection_gain = 1.0;
+    edge.voicing.resonance_coupling = 0.05;
+    edge.validate().unwrap();
+    let v_edge = edge.varied(Variation::new(1.0e-6, 1)).unwrap();
+    assert!(
+        (v_edge.soundboard.open_plate.unwrap().t60_mid_s - 0.06).abs() < 1.0e-4,
+        "non-monotone plate t60_mid_s jumped: {}",
+        v_edge.soundboard.open_plate.unwrap().t60_mid_s
+    );
+    assert!(
+        (v_edge.hammer.reflection_gain - 1.0).abs() < 1.0e-4,
+        "reflection_gain = 1.0 jumped: {}",
+        v_edge.hammer.reflection_gain
+    );
+    assert!(
+        (v_edge.voicing.resonance_coupling - 0.05).abs() < 1.0e-4,
+        "resonance_coupling = 0.05 jumped: {}",
+        v_edge.voicing.resonance_coupling
+    );
+
+    // 8. Duplex coupling ceiling computed AFTER final `excitation_scale`
+    //    calibration so tight duplex presets always validate across seeds.
+    let mut tight_duplex = Preset::default();
+    tight_duplex.notes.duplex = vec![
+        vec![DuplexMode {
+            hz: 4_000.0,
+            gain_db: 0.0,
+            t60_s: 1.0,
+        }];
+        NUM_KEYS
+    ];
+    tight_duplex.voicing.resonance_coupling = 0.005051455;
+    tight_duplex.validate().expect("tight duplex base valid");
+    for seed in 1_u64..=20 {
+        tight_duplex
+            .varied(Variation::new(1.0, seed))
+            .unwrap_or_else(|e| panic!("tight duplex seed={seed} failed: {e}"));
+    }
 }
 
 /// Pins representative physical outputs of `VARIATION_VERSION == 1` on
@@ -978,20 +1049,34 @@ fn acoustic_regressions_headroom_rms_and_low_corner_coherence() {
     .into_iter()
     .collect();
 
-    // 1. default.toml FF10 headroom across 50 seeds (specifically including seed 25).
+    // 1. default.toml FF10 headroom across 100 seeds at full amount (incl. seeds 25, 31, 48, 76)
+    //    plus intermediate strength `amount = 0.25` (incl. seed 48).
     let default_base = load_builtin("default.toml");
-    let mut worst_default_ff = 0.0_f32;
-    for seed in 1_u64..=50 {
+    let mut worst_default_ff_full = 0.0_f32;
+    for seed in 1_u64..=100 {
         let varied = default_base.varied(Variation::new(1.0, seed)).unwrap();
         let (l, r) = render_to_buffer(&varied, &ff_chord, 0.5);
         let peak = l.iter().chain(&r).fold(0.0_f32, |m, &v| m.max(v.abs()));
-        worst_default_ff = worst_default_ff.max(peak);
+        worst_default_ff_full = worst_default_ff_full.max(peak);
         assert!(
             peak < LIMIT_THRESHOLD,
-            "default.toml seed={seed}: FF10 peak {peak:.5} >= {LIMIT_THRESHOLD:.5}"
+            "default.toml amount=1.0 seed={seed}: FF10 peak {peak:.5} >= {LIMIT_THRESHOLD:.5}"
         );
     }
-    println!("default.toml 50-seed max FF10 peak: {worst_default_ff:.5} (< {LIMIT_THRESHOLD:.5})");
+    let mut worst_default_ff_qtr = 0.0_f32;
+    for &seed in &[1_u64, 6, 12, 25, 31, 42, 48, 59, 76, 100] {
+        let varied = default_base.varied(Variation::new(0.25, seed)).unwrap();
+        let (l, r) = render_to_buffer(&varied, &ff_chord, 0.5);
+        let peak = l.iter().chain(&r).fold(0.0_f32, |m, &v| m.max(v.abs()));
+        worst_default_ff_qtr = worst_default_ff_qtr.max(peak);
+        assert!(
+            peak < LIMIT_THRESHOLD,
+            "default.toml amount=0.25 seed={seed}: FF10 peak {peak:.5} >= {LIMIT_THRESHOLD:.5}"
+        );
+    }
+    println!(
+        "default.toml FF10 max peak: amount=1.0 (100 seeds) {worst_default_ff_full:.5}, amount=0.25 {worst_default_ff_qtr:.5} (< {LIMIT_THRESHOLD:.5})"
+    );
 
     // 2. concert-grand-d.toml seed 100 (plus seeds 17..=40) active RMS within +-3.0 dB.
     let cg_base = load_builtin("concert-grand-d.toml");
@@ -1052,17 +1137,19 @@ fn acoustic_regressions_headroom_rms_and_low_corner_coherence() {
         lr / (ll * rr).sqrt().max(1.0e-30)
     };
 
-    let mut low_corner = Preset::default();
-    low_corner.soundboard.open_plate.as_mut().unwrap().stereo_corner_hz = 160.0;
-    low_corner.validate().unwrap();
-    let base_r0 = bass_r0(&low_corner);
-    assert!(base_r0 >= 0.95, "160 Hz base r0={base_r0:.4}");
-    for seed in 1_u64..=16 {
-        let varied = low_corner.varied(Variation::new(1.0, seed)).unwrap();
-        let r0 = bass_r0(&varied);
-        assert!(
-            r0 >= 0.95,
-            "160 Hz base seed={seed}: bass r0 dropped to {r0:.4} (base={base_r0:.4})"
-        );
+    for &corner in &[160.0_f32, 157.1_f32] {
+        let mut low_corner = Preset::default();
+        low_corner.soundboard.open_plate.as_mut().unwrap().stereo_corner_hz = corner;
+        low_corner.validate().unwrap();
+        let base_r0 = bass_r0(&low_corner);
+        assert!(base_r0 >= 0.95, "{corner} Hz base r0={base_r0:.4}");
+        for &seed in &[1_u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 59] {
+            let varied = low_corner.varied(Variation::new(1.0, seed)).unwrap();
+            let r0 = bass_r0(&varied);
+            assert!(
+                r0 >= 0.95,
+                "{corner} Hz base seed={seed}: bass r0 dropped to {r0:.4} (base={base_r0:.4})"
+            );
+        }
     }
 }

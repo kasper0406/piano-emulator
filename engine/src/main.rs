@@ -64,6 +64,7 @@ fn run(args: &[String]) -> Result<(), String> {
             || options.vary.is_some()
             || options.seed.is_some()
             || options.duration.is_some()
+            || options.level.is_some()
             || options.midi_in.is_some()
         {
             return Err(format!(
@@ -117,12 +118,13 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             let (events, duration) = source.resolve()?;
             let duration = options.duration.unwrap_or(duration);
+            let level_db = options.level.unwrap_or(0.0);
             render_to_wav_at_level(
                 &PathBuf::from(&out),
                 &preset,
                 &events,
                 duration,
-                options.level,
+                level_db,
             )
             .map_err(|e| format!("could not write {out}: {e}"))?;
             if let Some(preset_out) = &options.write_preset {
@@ -146,31 +148,68 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some(other) => Err(format!("unknown command '{other}'\n{USAGE}")),
-        None => play(preset, options.midi_in.take(), options.level),
+        None => play(preset, options.midi_in.take(), options.level.unwrap_or(0.0)),
     }
 }
 
 /// Resolves a destination path as accurately as possible without creating it:
-/// canonicalizes existing paths, or canonicalizes the existing parent directory
-/// plus normalized file name, falling back to lexical normalization against cwd.
+/// follows symlinks (including dangling symlinks pointing at not-yet-created
+/// output files), canonicalizes existing ancestor directories, and normalizes
+/// `.` / `..` segments against cwd.
 fn resolve_dest_path(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return canon;
-    }
-    let abs = if path.is_absolute() {
+    let mut cur = if path.is_absolute() {
         path.to_path_buf()
     } else if let Ok(cwd) = std::env::current_dir() {
         cwd.join(path)
     } else {
         path.to_path_buf()
     };
-    let normalized = lexical_normalize(&abs);
-    if let (Some(parent), Some(name)) = (normalized.parent(), normalized.file_name()) {
-        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
-            return canon_parent.join(name);
+    cur = lexical_normalize(&cur);
+
+    for _ in 0..40 {
+        if let Ok(canon) = std::fs::canonicalize(&cur) {
+            return canon;
         }
+        // Canonicalize the longest existing ancestor prefix so symlinked parent
+        // directories resolve before inspecting or returning the leaf.
+        let mut prefix = cur.as_path();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        while !prefix.as_os_str().is_empty() {
+            if let Ok(canon_prefix) = std::fs::canonicalize(prefix) {
+                let mut rebuilt = canon_prefix;
+                for seg in tail.into_iter().rev() {
+                    rebuilt.push(seg);
+                }
+                cur = lexical_normalize(&rebuilt);
+                break;
+            }
+            match (prefix.parent(), prefix.file_name()) {
+                (Some(parent), Some(name)) => {
+                    tail.push(name.to_os_string());
+                    prefix = parent;
+                }
+                _ => break,
+            }
+        }
+        // Follow a dangling symlink on `cur` itself (which `canonicalize` fails on
+        // with ENOENT because the target does not yet exist).
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                if let Ok(target) = std::fs::read_link(&cur) {
+                    cur = if target.is_absolute() {
+                        lexical_normalize(&target)
+                    } else if let Some(parent) = cur.parent() {
+                        lexical_normalize(&parent.join(target))
+                    } else {
+                        lexical_normalize(&target)
+                    };
+                    continue;
+                }
+            }
+        }
+        break;
     }
-    normalized
+    cur
 }
 
 fn lexical_normalize(path: &Path) -> PathBuf {
@@ -293,8 +332,8 @@ struct Options {
     seed: Option<u64>,
     write_preset: Option<PathBuf>,
     duration: Option<f32>,
-    /// Master output level in dB; 0 is the calibrated instrument.
-    level: f32,
+    /// Master output level in dB (`None` uses 0 dB, the calibrated instrument).
+    level: Option<f32>,
     midi_in: Option<MidiIn>,
     midi_list: bool,
 }
@@ -308,7 +347,7 @@ impl Options {
             seed: None,
             write_preset: None,
             duration: None,
-            level: 0.0,
+            level: None,
             midi_in: None,
             midi_list: false,
         };
@@ -359,7 +398,7 @@ impl Options {
                     if !(lo..=hi).contains(&db) {
                         return Err(format!("--level must be between {lo} and {hi} dB"));
                     }
-                    options.level = db;
+                    options.level = Some(db);
                 }
                 "--midi-in" => {
                     // The source name is optional, so it is taken only when the
@@ -455,6 +494,7 @@ mod tests {
             vec!["--midi-list", "--seed", "42"],
             vec!["--midi-list", "--write-preset", "out.toml"],
             vec!["--midi-list", "--vary", "0.5", "--seed", "1"],
+            vec!["--midi-list", "--level", "0"],
         ] {
             let args: Vec<String> = bad.into_iter().map(String::from).collect();
             let err = run(&args).unwrap_err();
@@ -481,6 +521,30 @@ mod tests {
 
         #[cfg(unix)]
         {
+            // Dangling symlink pointing to not-yet-created `take.wav` must collide
+            // before either file is opened.
+            let dangling = tmp.join("dangling.toml");
+            std::os::unix::fs::symlink(&wav, &dangling).unwrap();
+            assert!(
+                paths_collide(&wav, &dangling),
+                "dangling symlink to target wav must collide"
+            );
+            let dangling_args: Vec<String> = [
+                "render",
+                wav.to_str().unwrap(),
+                "demo",
+                "--duration",
+                "0.01",
+                "--write-preset",
+                dangling.to_str().unwrap(),
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect();
+            let err = run(&dangling_args).unwrap_err();
+            assert!(err.contains("must differ"), "unexpected error: {err}");
+            assert!(!wav.exists(), "render must not create target on collision");
+
             std::fs::write(&wav, b"keep").unwrap();
             let link = tmp.join("alias.toml");
             std::os::unix::fs::symlink(&wav, &link).unwrap();
