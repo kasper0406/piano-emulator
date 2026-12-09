@@ -219,13 +219,17 @@ fn named_streams_isolate_optional_sections_and_edge_cases_are_continuous() {
         v_sp.voicing.mics.unwrap().spacing_m
     );
 
-    // 7. Continuity at `amount = 1e-6` on valid boundary custom bases:
-    //    non-monotone plate T60s (0.04/0.06), reflection_gain = 1.0, resonance_coupling = 0.05.
+    // 7. Continuity at `amount = 1e-6` / `1e-12` on valid boundary custom bases:
+    //    non-monotone plate T60s (0.04/0.06), reflection_gain = 1.0, resonance_coupling = 0.05,
+    //    single-string unison_layout[0].detune[0] = 0.5, and strike_position = 0.99999994.
     let mut edge = Preset::default();
     edge.soundboard.open_plate.as_mut().unwrap().t60_lf_s = 0.04;
     edge.soundboard.open_plate.as_mut().unwrap().t60_mid_s = 0.06;
     edge.hammer.reflection_gain = 1.0;
     edge.voicing.resonance_coupling = 0.05;
+    edge.voicing.unison_layout[0].detune[0] = 0.5;
+    let max_sp = f32::from_bits(1.0_f32.to_bits() - 1);
+    edge.notes.strike_position[0] = max_sp;
     edge.validate().unwrap();
     let v_edge = edge.varied(Variation::new(1.0e-6, 1)).unwrap();
     assert!(
@@ -242,6 +246,16 @@ fn named_streams_isolate_optional_sections_and_edge_cases_are_continuous() {
         (v_edge.voicing.resonance_coupling - 0.05).abs() < 1.0e-4,
         "resonance_coupling = 0.05 jumped: {}",
         v_edge.voicing.resonance_coupling
+    );
+    let v_tiny = edge.varied(Variation::new(1.0e-12, 1)).unwrap();
+    assert_eq!(
+        v_tiny.voicing.unison_layout[0].detune[0], 0.5,
+        "unison_layout[0].detune[0] jumped at amount=1e-12"
+    );
+    assert!(
+        (v_tiny.notes.strike_position[0] - max_sp).abs() <= 1.0e-6,
+        "strike_position near 1.0 jumped: {} vs {max_sp}",
+        v_tiny.notes.strike_position[0]
     );
 
     // 8. Duplex coupling ceiling computed AFTER final `excitation_scale`
@@ -790,10 +804,14 @@ fn all_seven_presets_acoustic_invariants_and_diversity_at_full_amount() {
 
                     let (bfl, bfr) = render_to_buffer(&base, ff_chord, 0.5);
                     let base_ff_peak = bfl.iter().chain(&bfr).fold(0.0_f32, |m, &v| m.max(v.abs()));
+                    // Headroom contract: presets whose unvaried base sits below the
+                    // safety limiter stay strictly below `LIMIT_THRESHOLD`; presets
+                    // whose unvaried base already touches the soft limiter never
+                    // exceed their base FF10 peak.
                     let ff_ceiling = if base_ff_peak < LIMIT_THRESHOLD {
                         LIMIT_THRESHOLD
                     } else {
-                        (base_ff_peak + 0.02).min(0.98)
+                        base_ff_peak
                     };
 
                     let mut rel_t60s = Vec::new();
@@ -1077,6 +1095,21 @@ fn acoustic_regressions_headroom_rms_and_low_corner_coherence() {
     println!(
         "default.toml FF10 max peak: amount=1.0 (100 seeds) {worst_default_ff_full:.5}, amount=0.25 {worst_default_ff_qtr:.5} (< {LIMIT_THRESHOLD:.5})"
     );
+
+    // Hot-base headroom preservation: `salamander-c5.toml` (unvaried base FF10 ~0.9847)
+    // stays strictly below its own base peak across full and intermediate amounts.
+    let sal_base = load_builtin("salamander-c5.toml");
+    let (sbl, sbr) = render_to_buffer(&sal_base, &ff_chord, 0.5);
+    let sal_base_ff = sbl.iter().chain(&sbr).fold(0.0_f32, |m, &v| m.max(v.abs()));
+    for &(amount, seed) in &[(1.0_f32, 25_u64), (0.25_f32, 1_u64)] {
+        let varied = sal_base.varied(Variation::new(amount, seed)).unwrap();
+        let (l, r) = render_to_buffer(&varied, &ff_chord, 0.5);
+        let peak = l.iter().chain(&r).fold(0.0_f32, |m, &v| m.max(v.abs()));
+        assert!(
+            peak < sal_base_ff,
+            "salamander-c5.toml amount={amount} seed={seed}: FF10 peak {peak:.5} >= base {sal_base_ff:.5}"
+        );
+    }
 
     // 2. concert-grand-d.toml seed 100 (plus seeds 17..=40) active RMS within +-3.0 dB.
     let cg_base = load_builtin("concert-grand-d.toml");

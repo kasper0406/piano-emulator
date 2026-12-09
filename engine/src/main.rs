@@ -11,6 +11,8 @@ use piano_emulator::midi::EventInput;
 use piano_emulator::preset::{Preset, Variation};
 use piano_emulator::render::render_to_wav_at_level;
 use piano_emulator::repl::{self, RenderSource};
+use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
@@ -152,80 +154,68 @@ fn run(args: &[String]) -> Result<(), String> {
     }
 }
 
-/// Resolves a destination path as accurately as possible without creating it:
-/// follows symlinks (including dangling symlinks pointing at not-yet-created
-/// output files), canonicalizes existing ancestor directories, and normalizes
-/// `.` / `..` segments against cwd.
+/// Resolves a destination path in POSIX filesystem order without creating it:
+/// expands symlinks component by component (including symlinked parent
+/// directories preceding `..`, e.g. `alias/../take.wav`, and dangling symlinks
+/// pointing at not-yet-created output files).
 fn resolve_dest_path(path: &Path) -> PathBuf {
-    let mut cur = if path.is_absolute() {
-        path.to_path_buf()
+    let mut resolved = if path.is_absolute() {
+        PathBuf::new()
     } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(path)
+        std::fs::canonicalize(&cwd).unwrap_or(cwd)
     } else {
-        path.to_path_buf()
+        PathBuf::new()
     };
-    cur = lexical_normalize(&cur);
 
-    for _ in 0..40 {
-        if let Ok(canon) = std::fs::canonicalize(&cur) {
-            return canon;
+    let mut queue: VecDeque<OsString> = VecDeque::new();
+    push_components_front(&mut queue, path);
+
+    let mut symlink_hops = 0usize;
+    while let Some(part) = queue.pop_front() {
+        if part == "/" {
+            resolved = PathBuf::from("/");
+            continue;
         }
-        // Canonicalize the longest existing ancestor prefix so symlinked parent
-        // directories resolve before inspecting or returning the leaf.
-        let mut prefix = cur.as_path();
-        let mut tail: Vec<std::ffi::OsString> = Vec::new();
-        while !prefix.as_os_str().is_empty() {
-            if let Ok(canon_prefix) = std::fs::canonicalize(prefix) {
-                let mut rebuilt = canon_prefix;
-                for seg in tail.into_iter().rev() {
-                    rebuilt.push(seg);
-                }
-                cur = lexical_normalize(&rebuilt);
-                break;
-            }
-            match (prefix.parent(), prefix.file_name()) {
-                (Some(parent), Some(name)) => {
-                    tail.push(name.to_os_string());
-                    prefix = parent;
-                }
-                _ => break,
-            }
+        if part == "." || part.is_empty() {
+            continue;
         }
-        // Follow a dangling symlink on `cur` itself (which `canonicalize` fails on
-        // with ENOENT because the target does not yet exist).
-        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
-            if meta.file_type().is_symlink() {
-                if let Ok(target) = std::fs::read_link(&cur) {
-                    cur = if target.is_absolute() {
-                        lexical_normalize(&target)
-                    } else if let Some(parent) = cur.parent() {
-                        lexical_normalize(&parent.join(target))
-                    } else {
-                        lexical_normalize(&target)
-                    };
-                    continue;
+        if part == ".." {
+            resolved.pop();
+            continue;
+        }
+        resolved.push(&part);
+        if symlink_hops < 40 {
+            if let Ok(meta) = std::fs::symlink_metadata(&resolved) {
+                if meta.file_type().is_symlink() {
+                    if let Ok(target) = std::fs::read_link(&resolved) {
+                        symlink_hops += 1;
+                        resolved.pop();
+                        if target.is_absolute() {
+                            resolved = PathBuf::from("/");
+                        }
+                        push_components_front(&mut queue, &target);
+                    }
                 }
             }
         }
-        break;
     }
-    cur
+    resolved
 }
 
-fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
+fn push_components_front(queue: &mut VecDeque<OsString>, path: &Path) {
+    let mut items: Vec<OsString> = Vec::new();
     for comp in path.components() {
         match comp {
+            Component::Prefix(p) => items.push(p.as_os_str().to_os_string()),
+            Component::RootDir => items.push(OsString::from("/")),
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp);
-                }
-            }
-            other => out.push(other),
+            Component::ParentDir => items.push(OsString::from("..")),
+            Component::Normal(s) => items.push(s.to_os_string()),
         }
     }
-    out
+    for item in items.into_iter().rev() {
+        queue.push_front(item);
+    }
 }
 
 /// Returns true if two output paths refer to the same destination (identical
@@ -544,6 +534,37 @@ mod tests {
             let err = run(&dangling_args).unwrap_err();
             assert!(err.contains("must differ"), "unexpected error: {err}");
             assert!(!wav.exists(), "render must not create target on collision");
+
+            // Symlinked directory followed by `..` (`dir_alias/../take.wav` -> `actual/take.wav`)
+            // must follow the symlink before folding `..`, matching POSIX kernel resolution.
+            let actual_sub = tmp.join("actual/sub");
+            std::fs::create_dir_all(&actual_sub).unwrap();
+            let dir_alias = tmp.join("dir_alias");
+            std::os::unix::fs::symlink(&actual_sub, &dir_alias).unwrap();
+            let actual_wav = tmp.join("actual/take.wav");
+            let via_parent_wav = dir_alias.join("../take.wav");
+            assert!(
+                paths_collide(&actual_wav, &via_parent_wav),
+                "symlinked dir + '..' must collide with actual/take.wav"
+            );
+            let parent_args: Vec<String> = [
+                "render",
+                actual_wav.to_str().unwrap(),
+                "demo",
+                "--duration",
+                "0.01",
+                "--write-preset",
+                via_parent_wav.to_str().unwrap(),
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect();
+            let err = run(&parent_args).unwrap_err();
+            assert!(err.contains("must differ"), "unexpected error: {err}");
+            assert!(
+                !actual_wav.exists(),
+                "render must not create actual/take.wav on symlink/.. collision"
+            );
 
             std::fs::write(&wav, b"keep").unwrap();
             let link = tmp.join("alias.toml");

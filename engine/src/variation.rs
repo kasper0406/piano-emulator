@@ -380,7 +380,10 @@ impl Preset {
 
             let base_sp = f64::from(self.notes.strike_position[i]);
             let sp_lo = base_sp.min(0.02);
-            let sp_hi = base_sp.max(0.45).min(0.999_999);
+            // Largest `f32` strictly below 1.0 (`0.99999994`) so any valid
+            // `0 < strike_position < 1` remains continuous as `amount -> 0+`.
+            let max_strike_pos = f64::from(f32::from_bits(1.0_f32.to_bits() - 1));
+            let sp_hi = base_sp.max(0.45).min(max_strike_pos);
             let sp_mult = (a * 0.015 * z_strike_pos).exp();
             out.notes.strike_position[i] = (base_sp * sp_mult).clamp(sp_lo, sp_hi) as f32;
         }
@@ -505,7 +508,7 @@ impl Preset {
             let mut s_layout = Stream::new(ver, seed, "unison_layout");
             for (row_idx, layout) in out.voicing.unison_layout.iter_mut().enumerate() {
                 if row_idx == 0 {
-                    layout.detune[0] = 0.0;
+                    // Single-string row is untouched (preserving continuity as `amount -> 0+`).
                     continue;
                 }
                 let base_dets: Vec<f64> = layout.detune.iter().map(|&d| f64::from(d)).collect();
