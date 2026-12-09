@@ -130,7 +130,7 @@ const STRIKE_SEED_SALT: u64 = 0x9e37_79b9_7f4a_7c15;
 /// Highest MIDI key (C3 inclusive) where the opt-in sub-fundamental bridge
 /// radiation high-pass filter is strictly bypassed so bass keys (`A0..=C3`)
 /// are bit-for-bit untouched even on stretched or varied presets.
-const RADIATION_HPF_BYPASS_KEY: u8 = 48;
+pub(crate) const RADIATION_HPF_BYPASS_KEY: u8 = 48;
 
 /// Semitone span above [`RADIATION_HPF_BYPASS_KEY`] over which the filter
 /// corner ramps smoothly via cubic Hermite (`3t^2 - 2t^3`) from 0 to full.
@@ -366,6 +366,18 @@ impl Voice {
         shapes: &NoiseShapes,
         calibration: &MechanismCalibration,
     ) -> Self {
+        Self::new_with_rad_hpf(key, preset, shapes, calibration, true)
+    }
+
+    /// Internal constructor allowing [`MechanismCalibration`] to measure an
+    /// unfiltered boundary anchor without cloning [`Preset`].
+    pub(crate) fn new_with_rad_hpf(
+        key: u8,
+        preset: &Preset,
+        shapes: &NoiseShapes,
+        calibration: &MechanismCalibration,
+        allow_rad_hpf: bool,
+    ) -> Self {
         let hammer = Hammer::new(preset.hammer_params(key));
         let pan = pan_for_key(key);
         // The slow horizontal polarization goes to one side of the key's pan
@@ -375,10 +387,11 @@ impl Voice {
         // whole instrument: every voice would put its aftersound on the same
         // side of itself and the sum of 88 of them is a lateral bias.
         let spread = preset.pan_spread(key) * if key % 2 == 0 { 1.0 } else { -1.0 };
-        let rad_hpf = preset
-            .soundboard
-            .open_plate
-            .is_some_and(|op| op.sub_fundamental_hpf);
+        let rad_hpf = allow_rad_hpf
+            && preset
+                .soundboard
+                .open_plate
+                .is_some_and(|op| op.sub_fundamental_hpf);
         let rad_coeffs = if rad_hpf {
             BridgeLfCoeffs::from_key(key, preset.string_params(key).f0)
         } else {

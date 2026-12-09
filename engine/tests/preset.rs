@@ -1143,3 +1143,36 @@ fn salamander_sub_fundamental_hpf_cuts_mid_melody_63hz_thump() {
         "sub_fundamental_hpf cut C4-G4 63 Hz band by only {cut_db:.2} dB (off {off_db:+.2}, on {on_db:+.2})"
     );
 }
+
+#[test]
+fn salamander_sub_fundamental_hpf_preserves_c3_note_and_silent_press_bit_for_bit() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../presets/salamander-c5.toml");
+    let mut on = Preset::load(&path).expect("salamander loads");
+    on.voicing.resonance_coupling = 0.0;
+    on.soundboard.open_plate.as_mut().unwrap().sub_fundamental_hpf = true;
+
+    let mut off = on.clone();
+    off.soundboard.open_plate.as_mut().unwrap().sub_fundamental_hpf = false;
+
+    // Silent key press isolates damper-lift mechanism noise (calibrated via
+    // anchor interpolation across MIDI 45..57) and must be bit-identical at C3.
+    let silent_press = [RenderEvent::new(0.0, Event::KeyDown { key: 48 })];
+    let (sl0, sr0) = render_to_buffer(&off, &silent_press, 0.20);
+    let (sl1, sr1) = render_to_buffer(&on, &silent_press, 0.20);
+    assert!(
+        sl0.iter().any(|&v| v.abs() > 1e-6),
+        "C3 silent press must produce audible damper-lift noise"
+    );
+    assert_eq!(sl0, sl1, "C3 silent press left differs with sub_fundamental_hpf");
+    assert_eq!(sr0, sr1, "C3 silent press right differs with sub_fundamental_hpf");
+
+    // Full C3 strike + release (speaking strings + strike noise + key-off noise).
+    let note = [
+        RenderEvent::new(0.0, Event::NoteOn { key: 48, vel: 90 }),
+        RenderEvent::new(0.10, Event::NoteOff { key: 48, vel: 64 }),
+    ];
+    let (nl0, nr0) = render_to_buffer(&off, &note, 0.25);
+    let (nl1, nr1) = render_to_buffer(&on, &note, 0.25);
+    assert_eq!(nl0, nl1, "C3 note-on/off left differs with sub_fundamental_hpf");
+    assert_eq!(nr0, nr1, "C3 note-on/off right differs with sub_fundamental_hpf");
+}

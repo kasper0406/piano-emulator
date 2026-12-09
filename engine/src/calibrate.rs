@@ -39,12 +39,14 @@ use crate::preset::Preset;
 use crate::resonance::ResonanceBus;
 use crate::soundboard::{pan_for_key, Soundboard};
 use crate::types::{interp_anchors, key_position, BLOCK, SAMPLE_RATE};
-use crate::voice::Voice;
+use crate::voice::{Voice, RADIATION_HPF_BYPASS_KEY};
 
 /// Keys whose strike is rendered: one per octave from A0 plus the C anchors
 /// (`C4`, `C5`, `C7`) where mechanism levels are measured and where soundboard
 /// modes and stereo mic delays make octave-only interpolation drift by a few dB.
 const ANCHOR_KEYS: [u8; 11] = [21, 33, 45, 57, 60, 69, 72, 81, 93, 96, 105];
+/// Index of the first anchor above [`RADIATION_HPF_BYPASS_KEY`] (MIDI 57, A3).
+const FIRST_ABOVE_BYPASS_ANCHOR: usize = 3;
 
 /// How long a strike is rendered for its peak. The peak of a velocity-90 strike
 /// arrives with the attack: over the whole compass, 40 ms of render is within
@@ -78,6 +80,11 @@ pub const PEDAL_REFERENCE_KEY: u8 = 60;
 pub struct MechanismCalibration {
     /// Mono fold-down output peak of a velocity-90 strike at each of [`ANCHOR_KEYS`].
     strike_peak: [f32; ANCHOR_KEYS.len()],
+    /// Unfiltered mono fold-down output peak at [`ANCHOR_KEYS[FIRST_ABOVE_BYPASS_ANCHOR]`]
+    /// (MIDI 57) used when interpolating keys inside the bass bypass range
+    /// (`key <= RADIATION_HPF_BYPASS_KEY`) so toggling `sub_fundamental_hpf`
+    /// keeps bass mechanism levels bit-for-bit identical through C3.
+    bass_boundary_peak: f32,
     /// Board mono peak gain at `pan = 0.0` (centre) for each event shape, in the
     /// order key-off, damper-lift, pedal-down, pedal-up, strike.
     board_gain_center: [f32; 5],
@@ -94,8 +101,23 @@ impl MechanismCalibration {
         let mut board = Soundboard::new(&preset.soundboard);
         let mut strike_peak = [0.0f32; ANCHOR_KEYS.len()];
         for (slot, &key) in strike_peak.iter_mut().zip(&ANCHOR_KEYS) {
-            *slot = strike_output_peak(preset, shapes, key, &mut board);
+            *slot = strike_output_peak(preset, shapes, key, &mut board, true);
         }
+        let bass_boundary_peak = if preset
+            .soundboard
+            .open_plate
+            .is_some_and(|op| op.sub_fundamental_hpf)
+        {
+            strike_output_peak(
+                preset,
+                shapes,
+                ANCHOR_KEYS[FIRST_ABOVE_BYPASS_ANCHOR],
+                &mut board,
+                false,
+            )
+        } else {
+            strike_peak[FIRST_ABOVE_BYPASS_ANCHOR]
+        };
         let shape_list = [
             shapes.key_off,
             shapes.damper_lift,
@@ -111,6 +133,7 @@ impl MechanismCalibration {
         }
         MechanismCalibration {
             strike_peak,
+            bass_boundary_peak,
             board_gain_center,
             board_gain_edge,
         }
@@ -125,6 +148,7 @@ impl MechanismCalibration {
     pub fn silent() -> MechanismCalibration {
         MechanismCalibration {
             strike_peak: [0.0; ANCHOR_KEYS.len()],
+            bass_boundary_peak: 0.0,
             board_gain_center: [1.0; 5],
             board_gain_edge: [1.0; 5],
         }
@@ -140,6 +164,9 @@ impl MechanismCalibration {
             .zip(ANCHOR_KEYS.iter().zip(&self.strike_peak))
         {
             *anchor = (key_position(k), peak);
+        }
+        if key <= RADIATION_HPF_BYPASS_KEY {
+            anchors[FIRST_ABOVE_BYPASS_ANCHOR].1 = self.bass_boundary_peak;
         }
         // Direct-path mono sum factor `0.5 * (cos(theta) + sin(theta))` moves
         // smoothly from `0.5` at `|pan| = 1` to `FRAC_1_SQRT_2` at `pan = 0`.
@@ -183,8 +210,15 @@ fn strike_output_peak(
     shapes: &NoiseShapes,
     key: u8,
     board: &mut Soundboard,
+    allow_rad_hpf: bool,
 ) -> f32 {
-    let mut voice = Voice::new(key, preset, shapes, &MechanismCalibration::silent());
+    let mut voice = Voice::new_with_rad_hpf(
+        key,
+        preset,
+        shapes,
+        &MechanismCalibration::silent(),
+        allow_rad_hpf,
+    );
     board.reset();
     // No sympathetic bus: one voice cannot answer itself (`resonance.rs`
     // subtracts a string's own contribution), so an uncoupled bus renders
@@ -269,7 +303,7 @@ mod tests {
         let calibration = MechanismCalibration::new(&preset, &shapes);
         let mut board = Soundboard::new(&preset.soundboard);
         for &key in &ANCHOR_KEYS {
-            let db = amp_to_db(strike_output_peak(&preset, &shapes, key, &mut board));
+            let db = amp_to_db(strike_output_peak(&preset, &shapes, key, &mut board, true));
             // Physical LF dipole radiation rolloff (`lf_radiation_hz ~ 82 Hz`)
             // attenuates A0 (27.5 Hz) by ~9 dB relative to midrange strikes.
             assert!(
