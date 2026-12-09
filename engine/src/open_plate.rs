@@ -1416,11 +1416,35 @@ fn synthesize_kernels_inner(
 
     let mut re = vec![0.0f64; DESIGN_FFT];
     let mut im = vec![0.0f64; DESIGN_FFT];
+    let reg_w = (upright_c * 4.0).min(1.0);
     for _ in 0..12 {
         re[..OPEN_PLATE_LEN].copy_from_slice(&h0);
         re[OPEN_PLATE_LEN..].fill(0.0);
         im.fill(0.0);
         fft_f64_in_place(&mut re, &mut im, false);
+        // When blending grand + upright priors (`upright_c > 0`), smoothly nudge
+        // any near-unit-circle zero crossing toward the minimum-phase interior
+        // (`(+Im dZ/dw, -Re dZ/dw)`, conjugate-symmetric) so 180-deg phase jumps
+        // never pin a sharp notch across intermediate `upright_cabinet` blends.
+        if reg_w > 0.0 {
+            let orig_re = re.clone();
+            let orig_im = im.clone();
+            for k in 1..DESIGN_FFT - 1 {
+                if k == DESIGN_FFT / 2 {
+                    continue;
+                }
+                let mag = orig_re[k].hypot(orig_im[k]);
+                if mag < 0.35 {
+                    let vr = orig_re[k + 1] - orig_re[k - 1];
+                    let vi = orig_im[k + 1] - orig_im[k - 1];
+                    let vnorm = vr.hypot(vi).max(1.0e-12);
+                    let t = 1.0 - mag / 0.35;
+                    let push = 0.35 * reg_w * t * t;
+                    re[k] += push * (vi / vnorm);
+                    im[k] += push * (-vr / vnorm);
+                }
+            }
+        }
         for k in 0..DESIGN_FFT {
             let mag = re[k].hypot(im[k]).max(1.0e-12);
             re[k] /= mag;
@@ -2158,7 +2182,7 @@ mod tests {
     fn colored_upright_and_mic_kernels_preserve_smoothness_and_low_autocorrelation() {
         const N: usize = 16_384;
         let mut cases: Vec<(String, OpenPlateVoicing, Option<MicVoicing>)> = Vec::new();
-        for pct in (10..=100).step_by(10) {
+        for pct in 1..=100 {
             let c = pct as f32 / 100.0;
             cases.push((
                 format!("default_c{pct}"),
