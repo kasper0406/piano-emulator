@@ -43,8 +43,10 @@ use piano_emulator::types::Event;
 use piano_tuner::estimate::colour::bracketing;
 use piano_tuner::estimate::melody::a_weighted_channels_db;
 use piano_tuner::estimate::presence::{
-    corrected_rows, drops, errors, interpolated, mean_rows, partial_powers_db, LOWEST_CLOSED_KEY,
-    MAX_PARTIAL_HZ, PASSES, VELOCITIES, WINDOWS, WINDOWS_S,
+    clamp_top_octave_p1_sigma_scale, corrected_rows_screened, decay_residuals_screened, drops,
+    errors_screened, interpolated_screened, mean_rows, partial_powers_db,
+    partial_powers_screened_db, ScreenedPowers, LOWEST_CLOSED_KEY, MAX_PARTIAL_HZ, PASSES,
+    VELOCITIES, WINDOWS, WINDOWS_S,
 };
 use piano_tuner::estimate::shaping::MAX_ROW_CELLS;
 use piano_tuner::preset::{
@@ -74,8 +76,8 @@ struct Closure {
     recorded: bool,
     f0: f64,
     partial_hz: Vec<f64>,
-    /// Per velocity of [`VELOCITIES`], the target powers.
-    target: Vec<Powers>,
+    /// Per velocity of [`VELOCITIES`], the SNR-screened target powers.
+    target: Vec<ScreenedPowers>,
     level_db: f64,
     before: (Vec<f32>, Vec<f32>),
 }
@@ -89,11 +91,11 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
 
     // The recordings, read once: per channel, at each velocity's own layer.
     let declared: Vec<u8> = library.keys().collect();
-    let recorded: Vec<(u8, Vec<Powers>)> = declared
+    let recorded: Vec<(u8, Vec<ScreenedPowers>)> = declared
         .par_iter()
         .filter_map(|&key| {
             let (f0, partial_hz) = partials(preset, &engine, key)?;
-            let per_velocity: Option<Vec<Powers>> = VELOCITIES
+            let per_velocity: Option<Vec<ScreenedPowers>> = VELOCITIES
                 .iter()
                 .map(|&v| {
                     let sample = library
@@ -101,14 +103,14 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
                         .iter()
                         .find(|s| (s.lovel..=s.hivel).contains(&v))?;
                     let audio = audio::load_at(&sample.path, SAMPLE_RATE).ok()?;
-                    read(&audio.channels, &partial_hz, f0)
+                    read_screened(&audio.channels, &partial_hz, f0)
                 })
                 .collect();
             Some((key, per_velocity?))
         })
         .collect();
     let recorded_keys: Vec<u8> = recorded.iter().map(|r| r.0).collect();
-    let powers_of = |key: u8| -> &Vec<Powers> {
+    let powers_of = |key: u8| -> &Vec<ScreenedPowers> {
         &recorded
             .iter()
             .find(|r| r.0 == key)
@@ -123,7 +125,7 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
             let (f0, partial_hz) = partials(preset, &engine, key)?;
             let cells = partial_hz.len();
             let recorded = declared.contains(&key);
-            let target: Vec<Powers> = if recorded {
+            let target: Vec<ScreenedPowers> = if recorded {
                 // A declared key whose recording did not read is left alone:
                 // its rows are never overwritten from a neighbour.
                 if !recorded_keys.contains(&key) {
@@ -131,7 +133,14 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
                 }
                 powers_of(key)
                     .iter()
-                    .map(|p| std::array::from_fn(|w| p[w].iter().copied().take(cells).collect()))
+                    .map(|p| ScreenedPowers {
+                        powers_db: std::array::from_fn(|w| {
+                            p.powers_db[w].iter().copied().take(cells).collect()
+                        }),
+                        resolved: std::array::from_fn(|w| {
+                            p.resolved[w].iter().copied().take(cells).collect()
+                        }),
+                    })
                     .collect()
             } else {
                 let (lo, hi) = bracketing(&recorded_keys, key)?;
@@ -139,7 +148,12 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
                     .iter()
                     .enumerate()
                     .map(|(v, _)| {
-                        interpolated(key, (lo, &powers_of(lo)[v]), (hi, &powers_of(hi)[v]), cells)
+                        interpolated_screened(
+                            key,
+                            (lo, &powers_of(lo)[v]),
+                            (hi, &powers_of(hi)[v]),
+                            cells,
+                        )
                     })
                     .collect()
             };
@@ -178,11 +192,12 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
 
     for pass in 0..=PASSES {
         let engine = engine_of(preset);
-        // (mean error per window, mean drop per later window) per key
-        let measured: Vec<Option<(Powers, [Vec<f64>; 2])>> = closures
+        // (mean error per window, mean screened late decay residual, mean drop per later window) per key
+        let measured: Vec<Option<(Powers, [Vec<f64>; 2], [Vec<f64>; 2])>> = closures
             .par_iter()
             .map(|c| {
                 let mut errs: Vec<Powers> = Vec::new();
+                let mut decay_resids: Vec<[Vec<f64>; 2]> = Vec::new();
                 let mut drop_rows: Vec<[Vec<f64>; 2]> = Vec::new();
                 for (v, &vel) in VELOCITIES.iter().enumerate() {
                     let rendered = render(&engine, c.key, vel);
@@ -190,7 +205,8 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
                     let Some(p) = partial_powers_db(&channels, &c.partial_hz, c.f0, SR) else {
                         continue;
                     };
-                    errs.push(errors(&p, &c.target[v]));
+                    errs.push(errors_screened(&p, &c.target[v]));
+                    decay_resids.push(decay_residuals_screened(&p, &c.target[v]));
                     drop_rows.push(drops(&p));
                 }
                 if errs.is_empty() {
@@ -199,10 +215,18 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
                 let error: Powers = std::array::from_fn(|w| {
                     mean_rows(&errs.iter().map(|e| e[w].clone()).collect::<Vec<_>>())
                 });
+                let decay_residual: [Vec<f64>; 2] = std::array::from_fn(|w| {
+                    mean_rows(
+                        &decay_resids
+                            .iter()
+                            .map(|d| d[w].clone())
+                            .collect::<Vec<_>>(),
+                    )
+                });
                 let drop: [Vec<f64>; 2] = std::array::from_fn(|w| {
                     mean_rows(&drop_rows.iter().map(|d| d[w].clone()).collect::<Vec<_>>())
                 });
-                Some((error, drop))
+                Some((error, decay_residual, drop))
             })
             .collect();
         // Mean over keys of the mean, over partials 1-6 that read, of
@@ -212,7 +236,7 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
             let v: Vec<f64> = measured
                 .iter()
                 .flatten()
-                .filter_map(|(e, _)| {
+                .filter_map(|(e, _, _)| {
                     let read: Vec<f64> = e[w]
                         .iter()
                         .take(6)
@@ -245,21 +269,40 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
                 .join(" ")
         );
         if pass == PASSES {
-            report(&closures, &measured);
+            let report_rows: Vec<Option<(Powers, [Vec<f64>; 2])>> = measured
+                .iter()
+                .map(|m| m.as_ref().map(|(e, _, d)| (e.clone(), d.clone())))
+                .collect();
+            report(&closures, &report_rows);
             break;
         }
         for (c, m) in closures.iter().zip(&measured) {
-            let Some((error, drop)) = m else { continue };
-            let (g, s) = corrected_rows(
+            let Some((error, decay_residual, drop)) = m else {
+                continue;
+            };
+            let (g, s) = corrected_rows_screened(
                 &preset.notes.partial_gains[c.index],
                 &preset.notes.partial_sigma_scale[c.index],
-                error,
+                &error[0],
+                decay_residual,
                 drop,
                 c.partial_hz.len(),
             );
             preset.notes.partial_gains[c.index] = clamp(g, MIN_PARTIAL_GAIN, MAX_PARTIAL_GAIN);
-            preset.notes.partial_sigma_scale[c.index] =
-                clamp(s, MIN_PARTIAL_SIGMA_SCALE, MAX_PARTIAL_SIGMA_SCALE);
+            let mut clamped_s = clamp(s, MIN_PARTIAL_SIGMA_SCALE, MAX_PARTIAL_SIGMA_SCALE);
+            // Guard top-octave fundamentals (C7..C8) against crossing IDLE_ENERGY
+            // before 3 s (`DECISIONS.md` 574): capping the engine's actual
+            // fundamental decay rate `partial_sigma(1) * ps[0] <= MAX_TOP_OCTAVE_P1_SIGMA`
+            // preserves a smooth horizontal aftersound while leaving upper
+            // partials (p2..p4, 8-16 kHz) free to decay rapidly.
+            if c.key >= 96 {
+                let p1_sigma = engine.string_params(c.key).partial_sigma(1);
+                if let Some(ps0) = clamped_s.first_mut() {
+                    *ps0 = clamp_top_octave_p1_sigma_scale(*ps0, p1_sigma)
+                        .clamp(MIN_PARTIAL_SIGMA_SCALE, MAX_PARTIAL_SIGMA_SCALE);
+                }
+            }
+            preset.notes.partial_sigma_scale[c.index] = clamped_s;
         }
         // The level put back on the render, the level stage's way.
         let after = levels_of(&engine_of(preset), &closures);
@@ -388,9 +431,8 @@ fn partials(
     (!hz.is_empty()).then_some((f64::from(preset.notes.f0_hz[index]), hz))
 }
 
-/// A note's channels read from their own onset: the detector over the power of
-/// the two channels together (so a channel the other cancels still counts).
-fn read(channels: &[Vec<f32>], partial_hz: &[f64], f0: f64) -> Option<Powers> {
+/// A note's channels read from their own onset with local non-modal noise SNR screening.
+fn read_screened(channels: &[Vec<f32>], partial_hz: &[f64], f0: f64) -> Option<ScreenedPowers> {
     let n = channels.iter().map(Vec::len).min()?;
     let power: Vec<f32> = (0..n)
         .map(|i| {
@@ -400,7 +442,7 @@ fn read(channels: &[Vec<f32>], partial_hz: &[f64], f0: f64) -> Option<Powers> {
         .collect();
     let start = (detect_onset(&power, SR) * SR).round() as usize;
     let cut: Vec<&[f32]> = channels.iter().map(|c| &c[start.min(c.len())..]).collect();
-    partial_powers_db(&cut, partial_hz, f0, SR)
+    partial_powers_screened_db(&cut, partial_hz, f0, SR)
 }
 
 /// One strike at `PREROLL_S`, both channels, the whole render (the detector

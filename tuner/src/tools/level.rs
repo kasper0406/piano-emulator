@@ -52,9 +52,11 @@ use piano_emulator::preset::Preset;
 use piano_emulator::render::{render_to_buffer, RenderEvent};
 use piano_emulator::types::Event;
 use piano_tuner::cache;
-use piano_tuner::estimate::level::{LevelCurve, LevelPoint, MAX_LEVEL_DB};
+use piano_tuner::estimate::level::{
+    unsampled_level_correction_db, LevelCurve, LevelPoint, MAX_LEVEL_DB,
+};
 use piano_tuner::estimate::melody::a_weighted_channels_db;
-use piano_tuner::estimate::shaping::{flatten_row, ShapingConfig};
+use piano_tuner::estimate::shaping::{flatten_row, ShapingConfig, MAX_ROW_CELLS};
 use piano_tuner::realism::VelocityLayers;
 use piano_tuner::sampler::SAMPLER_VERSION;
 use piano_tuner::{Audio, SampleLibrary, Sampler, SamplerEvent, TimedEvent, SAMPLE_RATE};
@@ -108,12 +110,15 @@ fn with_sampler<T>(
     })
 }
 
-fn render_engine(preset: &Preset, key: u8) -> Audio {
+/// Secondary calibration velocity for unsampled-key smoothness closure.
+const HIGH_VELOCITY: u8 = 92;
+
+fn render_engine_vel(preset: &Preset, key: u8, velocity: u8) -> Audio {
     let events = [RenderEvent::new(
         PREROLL_S as f32,
         Event::NoteOn {
             key,
-            vel: u16::from(VELOCITY),
+            vel: u16::from(velocity),
         },
     )];
     let (left, right) = render_to_buffer(preset, &events, (PREROLL_S + RENDER_S) as f32);
@@ -123,6 +128,10 @@ fn render_engine(preset: &Preset, key: u8) -> Audio {
         vec![left[skip..].to_vec(), right[skip..].to_vec()],
     )
     .expect("the engine renders stereo")
+}
+
+fn render_engine(preset: &Preset, key: u8) -> Audio {
+    render_engine_vel(preset, key, VELOCITY)
 }
 
 fn render_reference(sampler: &mut Sampler, key: u8, vel: u8) -> Result<Audio, piano_tuner::Error> {
@@ -325,6 +334,75 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             .map(|(i, &k)| (current[i].1 - before[i].1 - curve.at(k)).abs())
             .fold(0.0f64, f64::max);
         println!("  pass {pass}: worst recorded key still {worst:.2} dB from its target");
+    }
+
+    // ---- unsampled-key smoothness closure ----------------------------------
+    // Recorded keys are frozen above. Every unsampled key is closed against the
+    // linear interpolation of its bracketing recorded keys' FINAL rendered
+    // A-weighted levels across velocities 76 and 92, with a deadband derived
+    // from neighboring take-to-take variability.
+    if passes > 0 {
+        let engine_levels_vel = |preset: &Preset, vel: u8| -> Vec<f64> {
+            keys.par_iter()
+                .map(|&key| head_db(&render_engine_vel(preset, key, vel)))
+                .collect()
+        };
+        let take_of = |key: u8| -> f64 {
+            reference
+                .get(usize::from(key - FIRST_KEY))
+                .and_then(|(_, r)| *r)
+                .map(|(own, alt)| (own - alt).abs())
+                .unwrap_or(1.0)
+        };
+        let mut lv76 = current.iter().map(|&(_, d)| d).collect::<Vec<f64>>();
+        let mut lv92 = engine_levels_vel(&preset, HIGH_VELOCITY);
+        for upass in 1..=3 {
+            let mut moved_keys = 0usize;
+            let mut worst_dev = 0.0f64;
+            for (i, &key) in keys.iter().enumerate() {
+                if sampled.contains(&key) {
+                    continue;
+                }
+                let lo = sampled.iter().copied().filter(|&s| s < key).max();
+                let hi = sampled.iter().copied().filter(|&s| s > key).min();
+                let (Some(lo), Some(hi)) = (lo, hi) else {
+                    continue;
+                };
+                let t = f64::from(key - lo) / f64::from(hi - lo);
+                let ilo = usize::from(lo - FIRST_KEY);
+                let ihi = usize::from(hi - FIRST_KEY);
+                let tgt76 = lv76[ilo] * (1.0 - t) + lv76[ihi] * t;
+                let tgt92 = lv92[ilo] * (1.0 - t) + lv92[ihi] * t;
+                let dev = 0.5 * ((lv76[i] - tgt76) + (lv92[i] - tgt92));
+                worst_dev = worst_dev.max(dev.abs());
+                let deadband = 0.5 * (take_of(lo) + take_of(hi));
+                let corr = unsampled_level_correction_db(lv76[i], lv92[i], tgt76, tgt92, deadband);
+                let step = DAMPING * corr;
+                if !step.is_finite() || step.abs() < 0.02 {
+                    continue;
+                }
+                let index = usize::from(key - FIRST_KEY);
+                let mut row = preset.notes.partial_gains[index].clone();
+                let was_empty = row.is_empty();
+                let need = preset.string_params(key).partial_count().min(MAX_ROW_CELLS);
+                if row.len() < need {
+                    row.resize(need, 1.0);
+                }
+                preset.notes.partial_gains[index] = flatten_row(&row, 1.0, step, &shaping);
+                if was_empty && !preset.notes.synthesized_texture.contains(&key) {
+                    preset.notes.synthesized_texture.push(key);
+                    preset.notes.synthesized_texture.sort_unstable();
+                }
+                moved_keys += 1;
+            }
+            preset.validate()?;
+            lv76 = engine_levels_vel(&preset, VELOCITY);
+            lv92 = engine_levels_vel(&preset, HIGH_VELOCITY);
+            println!(
+                "  unsampled pass {upass}: moved {moved_keys} keys (pre-step worst |dev| {worst_dev:.2} dB)"
+            );
+        }
+        current = keys.iter().copied().zip(lv76).collect();
     }
 
     if let Some(path) = &out {
