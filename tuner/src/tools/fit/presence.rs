@@ -43,9 +43,9 @@ use piano_emulator::types::Event;
 use piano_tuner::estimate::colour::bracketing;
 use piano_tuner::estimate::melody::a_weighted_channels_db;
 use piano_tuner::estimate::presence::{
-    corrected_rows_screened, decay_residuals_screened, drops, errors_screened,
-    interpolated_screened, mean_rows, partial_powers_db, partial_powers_screened_db,
-    ScreenedPowers, LOWEST_CLOSED_KEY, MAX_PARTIAL_HZ, MAX_TOP_OCTAVE_P1_SIGMA, PASSES,
+    clamp_top_octave_p1_sigma_scale, corrected_rows_screened, decay_residuals_screened, drops,
+    errors_screened, interpolated_screened, mean_rows, partial_powers_db,
+    partial_powers_screened_db, ScreenedPowers, LOWEST_CLOSED_KEY, MAX_PARTIAL_HZ, PASSES,
     VELOCITIES, WINDOWS, WINDOWS_S,
 };
 use piano_tuner::estimate::shaping::MAX_ROW_CELLS;
@@ -298,11 +298,8 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
             if c.key >= 96 {
                 let p1_sigma = engine.string_params(c.key).partial_sigma(1);
                 if let Some(ps0) = clamped_s.first_mut() {
-                    if p1_sigma > 0.0 {
-                        let ceiling = (MAX_TOP_OCTAVE_P1_SIGMA / p1_sigma)
-                            .clamp(MIN_PARTIAL_SIGMA_SCALE, MAX_PARTIAL_SIGMA_SCALE);
-                        *ps0 = (*ps0).min(ceiling);
-                    }
+                    *ps0 = clamp_top_octave_p1_sigma_scale(*ps0, p1_sigma)
+                        .clamp(MIN_PARTIAL_SIGMA_SCALE, MAX_PARTIAL_SIGMA_SCALE);
                 }
             }
             preset.notes.partial_sigma_scale[c.index] = clamped_s;

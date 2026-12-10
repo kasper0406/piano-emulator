@@ -112,6 +112,21 @@ pub const MIN_PEAK3_SNR_DB: f64 = 10.0;
 /// (`p2..p4`, 8–16 kHz) free to decay rapidly.
 pub const MAX_TOP_OCTAVE_P1_SIGMA: f32 = 4.9;
 
+/// Clamp a top-octave fundamental `partial_sigma_scale[0]` so its `f64` product
+/// with `p1_sigma` never exceeds `f64::from(MAX_TOP_OCTAVE_P1_SIGMA)` even when
+/// the `f32` quotient rounds upward.
+pub fn clamp_top_octave_p1_sigma_scale(scale: f32, p1_sigma: f32) -> f32 {
+    if !(p1_sigma.is_finite() && p1_sigma > 0.0) {
+        return scale;
+    }
+    let limit = f64::from(MAX_TOP_OCTAVE_P1_SIGMA);
+    let mut ceiling = (limit / f64::from(p1_sigma)) as f32;
+    while f64::from(p1_sigma) * f64::from(ceiling) > limit && ceiling > 0.0 {
+        ceiling = f32::from_bits(ceiling.to_bits() - 1);
+    }
+    scale.min(ceiling)
+}
+
 /// Frequency above which flanking-bin noise screening is applied (Hz).
 /// Below this frequency, dense lower-register partials and body/sympathetic
 /// skirts populate the flanking bands while the recording's room hiss lies
@@ -936,5 +951,31 @@ mod tests {
             "got {}",
             mean_sustain[0]
         );
+    }
+
+    #[test]
+    fn top_octave_ceiling_steps_down_upward_f32_quotient_rounding() {
+        // Shipped MIDI 106 partial_sigma(1): f32 quotient 4.9 / p1_sigma rounds upward so
+        // f64(p1_sigma) * f64(quotient) exceeds f64(4.9_f32). The helper must step down
+        // by one ULP so the stored f32 value satisfies the register guard.
+        let p1_sigma: f32 = 4.621_057;
+        let naive = MAX_TOP_OCTAVE_P1_SIGMA / p1_sigma;
+        assert!(
+            f64::from(p1_sigma) * f64::from(naive) > f64::from(MAX_TOP_OCTAVE_P1_SIGMA),
+            "expected naive f32 quotient to round above the f64 limit"
+        );
+        let clamped = clamp_top_octave_p1_sigma_scale(1.5, p1_sigma);
+        assert!(
+            f64::from(p1_sigma) * f64::from(clamped) <= f64::from(MAX_TOP_OCTAVE_P1_SIGMA),
+            "clamped rate {} exceeds limit {}",
+            f64::from(p1_sigma) * f64::from(clamped),
+            f64::from(MAX_TOP_OCTAVE_P1_SIGMA)
+        );
+        assert!(
+            f64::from(p1_sigma) * f64::from(clamped) > f64::from(MAX_TOP_OCTAVE_P1_SIGMA) - 1e-5,
+            "clamped value stepped down too far"
+        );
+        // Below-ceiling scales stay untouched.
+        assert_eq!(clamp_top_octave_p1_sigma_scale(0.8, p1_sigma), 0.8);
     }
 }
