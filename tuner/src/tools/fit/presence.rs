@@ -45,7 +45,8 @@ use piano_tuner::estimate::melody::a_weighted_channels_db;
 use piano_tuner::estimate::presence::{
     corrected_rows_screened, decay_residuals_screened, drops, errors_screened,
     interpolated_screened, mean_rows, partial_powers_db, partial_powers_screened_db,
-    ScreenedPowers, LOWEST_CLOSED_KEY, MAX_PARTIAL_HZ, PASSES, VELOCITIES, WINDOWS, WINDOWS_S,
+    ScreenedPowers, LOWEST_CLOSED_KEY, MAX_PARTIAL_HZ, MAX_TOP_OCTAVE_P1_SIGMA, PASSES,
+    VELOCITIES, WINDOWS, WINDOWS_S,
 };
 use piano_tuner::estimate::shaping::MAX_ROW_CELLS;
 use piano_tuner::preset::{
@@ -291,10 +292,9 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
             let mut clamped_s = clamp(s, MIN_PARTIAL_SIGMA_SCALE, MAX_PARTIAL_SIGMA_SCALE);
             // Guard top-octave fundamentals (C7..C8) against crossing IDLE_ENERGY
             // before 3 s (`DECISIONS.md` 574): capping the engine's actual
-            // fundamental decay rate `partial_sigma(1) * ps[0] <= 4.9` preserves
-            // a smooth horizontal aftersound while leaving upper partials
-            // (p2..p4, 8-16 kHz) free to decay rapidly.
-            const MAX_TOP_OCTAVE_P1_SIGMA: f32 = 4.9;
+            // fundamental decay rate `partial_sigma(1) * ps[0] <= MAX_TOP_OCTAVE_P1_SIGMA`
+            // preserves a smooth horizontal aftersound while leaving upper
+            // partials (p2..p4, 8-16 kHz) free to decay rapidly.
             if c.key >= 96 {
                 let p1_sigma = engine.string_params(c.key).partial_sigma(1);
                 if let Some(ps0) = clamped_s.first_mut() {

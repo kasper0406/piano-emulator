@@ -871,3 +871,31 @@ fn the_law_refuses_cells_the_limiter_would_bend() {
         Err(LawRefusal::UnusableCell)
     );
 }
+
+/// Every top-octave key (C7–C8, MIDI 96–108) of the shipped Salamander preset
+/// must keep its effective fundamental decay rate
+/// `partial_sigma(1) * partial_sigma_scale[0]` at or below
+/// `MAX_TOP_OCTAVE_P1_SIGMA` (4.9 s⁻¹), preventing premature switch-off before
+/// 3 s (`DECISIONS.md` 574).
+#[test]
+fn the_top_octave_fundamental_decay_rate_stays_within_the_ceiling() {
+    let preset = shipped_preset();
+    let limit = f64::from(piano_tuner::estimate::presence::MAX_TOP_OCTAVE_P1_SIGMA);
+    for key in 96..=108u8 {
+        let p1_sigma = f64::from(preset.string_params(key).partial_sigma(1));
+        let ps0 = f64::from(
+            preset
+                .notes
+                .partial_sigma_scale
+                .get(usize::from(key - 21))
+                .and_then(|row| row.first().copied())
+                .unwrap_or(1.0),
+        );
+        let eff = p1_sigma * ps0;
+        assert!(
+            eff <= limit,
+            "MIDI key {key}: fundamental decay rate partial_sigma(1)*ps[0] = {eff:.6} s^-1 \
+             exceeds MAX_TOP_OCTAVE_P1_SIGMA ({limit:.2} s^-1)"
+        );
+    }
+}

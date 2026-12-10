@@ -106,6 +106,12 @@ pub const MIN_PARTIAL_SNR_DB: f64 = 6.0;
 /// integrating `±f0/4` spans hundreds of bins.
 pub const MIN_PEAK3_SNR_DB: f64 = 10.0;
 
+/// Maximum fitted fundamental decay rate (`partial_sigma(1) * partial_sigma_scale[0]`,
+/// 1/s) for the top octave (`MIDI >= 96`, C7–C8), guarding against crossing
+/// `IDLE_ENERGY` before 3 s (`DECISIONS.md` 574) while leaving upper partials
+/// (`p2..p4`, 8–16 kHz) free to decay rapidly.
+pub const MAX_TOP_OCTAVE_P1_SIGMA: f32 = 4.9;
+
 /// Frequency above which flanking-bin noise screening is applied (Hz).
 /// Below this frequency, dense lower-register partials and body/sympathetic
 /// skirts populate the flanking bands while the recording's room hiss lies
