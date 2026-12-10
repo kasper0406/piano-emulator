@@ -77,6 +77,44 @@ pub const MAX_LEVEL_DB: f64 = 6.40;
 /// bound on the arithmetic rather than on the measurement.
 pub const MIN_TAKE_SIGMA_DB: f64 = 0.25;
 
+/// Minimum and maximum deadband (dB) for unsampled-key loudness closure so
+/// natural small piano key-to-key differences survive while large bridge-peak
+/// outliers are pulled smoothly toward the bracketing recorded keys' final
+/// rendered levels.
+pub const UNSAMPLED_DEADBAND_MIN_DB: f64 = 0.5;
+pub const UNSAMPLED_DEADBAND_MAX_DB: f64 = 1.5;
+
+/// Signed gain correction (dB) for an unsampled key from its rendered
+/// A-weighted head levels at two calibration velocities against the linearly
+/// interpolated targets of its bracketing recorded keys.
+///
+/// Positive raises a quiet key; negative lowers a hot key; returns `0.0`
+/// within the neighbor-take deadband.
+pub fn unsampled_level_correction_db(
+    actual_v1: f64,
+    actual_v2: f64,
+    target_v1: f64,
+    target_v2: f64,
+    deadband_db: f64,
+) -> f64 {
+    if !(actual_v1.is_finite()
+        && actual_v2.is_finite()
+        && target_v1.is_finite()
+        && target_v2.is_finite())
+    {
+        return 0.0;
+    }
+    let err = 0.5 * ((actual_v1 - target_v1) + (actual_v2 - target_v2));
+    let db = deadband_db
+        .abs()
+        .clamp(UNSAMPLED_DEADBAND_MIN_DB, UNSAMPLED_DEADBAND_MAX_DB);
+    if err.abs() <= db {
+        0.0
+    } else {
+        -err.signum() * (err.abs() - db)
+    }
+}
+
 /// One recorded key's measurement: its own level deficit and the take-to-take
 /// distance measured beside it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -374,5 +412,17 @@ mod tests {
             departure(72)
         );
         assert!(departure(72) < 1e-6, "{:.4}", departure(72));
+    }
+
+    #[test]
+    fn unsampled_level_correction_respects_deadband_and_combines_velocities() {
+        // Inside deadband -> no move
+        assert_eq!(unsampled_level_correction_db(-20.0, -14.0, -20.5, -14.5, 0.8), 0.0);
+        // +6 dB hot outlier with 1.0 dB deadband -> asks for -5.0 dB correction
+        let hot = unsampled_level_correction_db(-14.0, -8.0, -20.0, -14.0, 1.0);
+        assert!((hot - (-5.0)).abs() < 1e-9, "got {hot}");
+        // -5 dB quiet outlier with 0.2 dB take (clamped to 0.5 dB min) -> asks for +4.5 dB
+        let quiet = unsampled_level_correction_db(-25.0, -19.0, -20.0, -14.0, 0.2);
+        assert!((quiet - 4.5).abs() < 1e-9, "got {quiet}");
     }
 }

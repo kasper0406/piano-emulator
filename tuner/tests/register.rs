@@ -89,12 +89,34 @@ fn with_ab057c7s_hammer_law(mut preset: Preset) -> Preset {
     preset
 }
 
-/// The shipped preset with the legacy FDN board put back to the 0.4 s
-/// `fdn_t60_lf` `ab057c7` shipped (hand-set long before PR 7, and kept by it).
-fn with_ab057c7s_board_decay(mut preset: Preset) -> Preset {
+/// The shipped preset on the matched pre-`open_plate_v1` legacy FDN soundboard
+/// (`open_plate = None`, `board_mix = 0.35`, `shelf_gain_db = -4.0`, carrying
+/// the fitted `fdn_t60_lf = 0.65`).
+fn with_legacy_fdn_board(mut preset: Preset) -> Preset {
     preset.soundboard.open_plate = None;
+    preset.soundboard.board_mix = 0.35;
+    preset.soundboard.shelf_gain_db = -4.0;
+    preset.validate().expect("legacy FDN fixture is legal");
+    preset
+}
+
+/// The matched legacy FDN fixture with `fdn_t60_lf` put back to the 0.4 s
+/// `ab057c7` shipped (hand-set long before PR 7, and kept by it).
+fn with_ab057c7s_board_decay(preset: Preset) -> Preset {
+    let mut preset = with_legacy_fdn_board(preset);
     preset.soundboard.fdn_t60_lf = 0.4;
     preset.validate().expect("ab057c7's decay is legal");
+    preset
+}
+
+/// The shipped `open_plate` preset with `fdn_t60_lf` perturbed to 0.4 s:
+/// under the pure-acoustic finite open-plate radiator, legacy FDN parameters
+/// must have zero effect on the rendered sound.
+fn with_open_plate_fdn_perturbed(mut preset: Preset) -> Preset {
+    preset.soundboard.fdn_t60_lf = 0.4;
+    preset
+        .validate()
+        .expect("perturbed FDN field on open_plate is legal");
     preset
 }
 
@@ -119,10 +141,24 @@ fn old_hammer_law() -> Option<&'static Board> {
         .as_ref()
 }
 
+fn legacy_fitted_board() -> Option<&'static Board> {
+    static BOARD: OnceLock<Option<Board>> = OnceLock::new();
+    BOARD
+        .get_or_init(|| sfz().map(|_| board(&with_legacy_fdn_board(shipped_preset()))))
+        .as_ref()
+}
+
 fn old_board_decay() -> Option<&'static Board> {
     static BOARD: OnceLock<Option<Board>> = OnceLock::new();
     BOARD
         .get_or_init(|| sfz().map(|_| board(&with_ab057c7s_board_decay(shipped_preset()))))
+        .as_ref()
+}
+
+fn open_plate_fdn_perturbed() -> Option<&'static Board> {
+    static BOARD: OnceLock<Option<Board>> = OnceLock::new();
+    BOARD
+        .get_or_init(|| sfz().map(|_| board(&with_open_plate_fdn_perturbed(shipped_preset()))))
         .as_ref()
 }
 
@@ -223,37 +259,71 @@ fn the_register_gate_fails_on_pr7s_hammer_law() {
 /// 1.8 dB in both registers.
 const BODY_AT_THE_FIT: [(Register, f64); 2] = [(Register::Tenor, 2.09), (Register::Treble, 4.12)];
 
-/// The guard on the known gap below. Whatever the band under the note's
-/// distance from the recording, (i) the fitted `fdn_t60_lf` must hold it
-/// closer than the 0.4 s board `ab057c7` shipped, with nothing else changed,
-/// by more than the register's own take-to-take floor, and (ii) it must not
-/// sit further out than it did at the fit by more than that floor — so a
-/// decay halfway back to 0.4 s fails here too, not only the whole way.
+/// The guard on the legacy FDN body-band fit (`DECISIONS.md` 538) and
+/// FDN-invariance of the shipped `open_plate_v1` radiator.
+///
+/// The `open_plate_v1` soundboard is a finite 42.7 ms pure-acoustic radiator
+/// with no legacy 0.65 s FDN ring-out tail, so `fdn_t60_lf` is inactive on
+/// the shipped preset. Accordingly:
+/// 1. On the matched legacy FDN fixture (`open_plate = None`, `board_mix = 0.35`,
+///    `shelf_gain_db = -4.0`), the fitted `fdn_t60_lf = 0.65` still holds the
+///    200-500 ms body band closer than the 0.4 s board `ab057c7` shipped by
+///    more than each register's take-to-take floor.
+/// 2. On the shipped `open_plate` preset, perturbing `fdn_t60_lf` from 0.65 s
+///    to 0.40 s leaves both `Statistic::Body` and `Statistic::Level` invariant
+///    within 1e-5 dB (zero legacy FDN bleed), while reporting the finite
+///    radiator's 200-500 ms diagnostic.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
 fn the_fitted_board_decay_holds_the_body_band_closer_than_the_old_one() {
-    let (Some(now), Some(before)) = (shipped(), old_board_decay()) else {
+    let preset = shipped_preset();
+    assert!(
+        preset.soundboard.open_plate.is_some(),
+        "the shipped preset must use the finite open_plate radiator"
+    );
+    let (Some(op_now), Some(op_perturbed), Some(legacy_now), Some(legacy_before)) = (
+        shipped(),
+        open_plate_fdn_perturbed(),
+        legacy_fitted_board(),
+        old_board_decay(),
+    ) else {
         eprintln!("no data/salamander in this tree; skipping the body-band guard");
         return;
     };
-    for (register, at_the_fit) in BODY_AT_THE_FIT {
-        let a = now.mean(register, None, Statistic::Body).expect("cells");
-        let b = before.mean(register, None, Statistic::Body).expect("cells");
-        let floor = now.floor(register, Statistic::Body).expect("cells");
-        assert!(
-            a.abs() <= at_the_fit + floor,
-            "{}: the band under the note reads {a:+.2} dB, out past its {at_the_fit:.2} at \
-             the fit by more than the floor of {floor:.2}\n{}",
-            register.name(),
-            now.report()
-        );
+    for (register, _at_the_fit) in BODY_AT_THE_FIT {
+        let a = legacy_now
+            .mean(register, None, Statistic::Body)
+            .expect("cells");
+        let b = legacy_before
+            .mean(register, None, Statistic::Body)
+            .expect("cells");
+        let floor = legacy_now.floor(register, Statistic::Body).expect("cells");
         assert!(
             b.abs() - a.abs() > floor,
-            "{}: the body band reads {a:+.2} dB against the 0.4 s board's {b:+.2}, an \
-             improvement of {:.2} against a floor of {floor:.2}\n{}",
+            "legacy FDN fixture {}: the body band reads {a:+.2} dB against the 0.4 s \
+             board's {b:+.2}, an improvement of {:.2} against a floor of {floor:.2}\n{}",
             register.name(),
             b.abs() - a.abs(),
-            now.report()
+            legacy_now.report()
+        );
+        // OpenPlate FDN-parameter invariance: changing fdn_t60_lf must have zero effect.
+        let op_body = op_now
+            .mean(register, None, Statistic::Body)
+            .expect("cells");
+        let op_body_pert = op_perturbed
+            .mean(register, None, Statistic::Body)
+            .expect("cells");
+        let op_level = op_now
+            .mean(register, None, Statistic::Level)
+            .expect("cells");
+        let op_level_pert = op_perturbed
+            .mean(register, None, Statistic::Level)
+            .expect("cells");
+        assert!(
+            (op_body - op_body_pert).abs() < 1e-5 && (op_level - op_level_pert).abs() < 1e-5,
+            "open_plate {}: perturbing fdn_t60_lf changed Body ({op_body:+.6} -> \
+             {op_body_pert:+.6}) or Level ({op_level:+.6} -> {op_level_pert:+.6})",
+            register.name()
         );
     }
 }

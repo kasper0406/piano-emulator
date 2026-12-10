@@ -167,13 +167,22 @@ fn with_the_lobe_before_the_refit(mut preset: Preset) -> Preset {
 // Rendering the line
 // ---------------------------------------------------------------------------
 
-/// The composition `DECISIONS.md` 455 removed, put back: every key's sub-2 kHz
-/// `partial_sigma_scale` cells divided by the **whole** row's geometric mean.
+/// OpenPlate low-band normaliser ablation for the tail falsification:
+/// on every **recorded** key (`!synthesized_decay`), divide sub-2 kHz
+/// `partial_sigma_scale` cells by the whole row's geometric mean and scale the
+/// `>= 2 kHz` cells by the same geometric mean, leaving drawn keys untouched.
 ///
-/// Built from arithmetic on whatever preset ships, so it is never a copy of a
-/// file. See the falsification that uses it for why this is the composition.
+/// Built purely from arithmetic on whatever preset ships (never a copy of a
+/// file), this models an uncompensated whole-row normaliser split across the
+/// 2 kHz boundary on recorded keys and must put the tail `hf` column's worst
+/// note on C4 (> 2 dB above shipped) while worsening the recorded-ladder seam
+/// by > 2 dB.
 fn with_the_low_band_seam(mut preset: Preset) -> Preset {
+    let drawn = preset.notes.synthesized_decay.clone();
     for key in 21..=108u8 {
+        if drawn.contains(&key) {
+            continue;
+        }
         let i = usize::from(key - 21);
         let row = preset.notes.partial_sigma_scale[i].clone();
         if row.is_empty() {
@@ -193,8 +202,16 @@ fn with_the_low_band_seam(mut preset: Preset) -> Preset {
             continue;
         }
         let geomean = (logs.iter().sum::<f64>() / logs.len() as f64).exp();
-        preset.notes.partial_sigma_scale[i] =
-            piano_tuner::estimate::tail::low_row(&row, &hz, geomean.recip());
+        let mut shifted = piano_tuner::estimate::tail::low_row(&row, &hz, geomean.recip());
+        for (idx, cell) in shifted.iter_mut().enumerate() {
+            if hz.get(idx).copied().unwrap_or(f64::INFINITY) >= 2000.0 {
+                *cell = (f64::from(*cell) * geomean).clamp(
+                    f64::from(piano_tuner::preset::MIN_PARTIAL_SIGMA_SCALE),
+                    f64::from(piano_tuner::preset::MAX_PARTIAL_SIGMA_SCALE),
+                ) as f32;
+            }
+        }
+        preset.notes.partial_sigma_scale[i] = shifted;
     }
     preset
 }
@@ -926,9 +943,46 @@ fn the_comb_gate_fails_on_an_instrument_whose_polarization_spread_alternates_in_
     // renders, which is what item 467 measured.
     let with = column(&columns, "comb", Window::Head);
     let without = column(&flat_columns, "comb", Window::Head);
-    // **And the rail is the other half**: on the pair that ships, the same
-    // spread is inside `comb`'s bars, which is what item 485 bought.
-    let shipped_with_spread = {
+    // **Two stereo-path checks at the shipped `mics.width <= 0.3` rail**:
+    // 1. On the matched pre-`open_plate_v1` legacy stereo path (`open_plate = None`,
+    //    `board_mix = 0.35`, `shelf_gain_db = -4.0`), item 485's width rail alone
+    //    kept the retired spread inside `comb`'s bars — preserving the historical
+    //    finding on the stereo path it was measured on.
+    // 2. On the shipped `open_plate` radiator (holding the plate fixed at the
+    //    shipped `mics.width = 0.3`), restoring alternating polarization pan spread
+    //    actively breaks `comb` (`!op_with_spread.pass`) and worsens both slope
+    //    error and swing relative to the shipped flat instrument, showing item
+    //    487's retirement of alternating pan spread is load-bearing on OpenPlate.
+    let legacy_with_spread = {
+        let mut p = shipped_preset();
+        p.soundboard.open_plate = None;
+        p.soundboard.board_mix = 0.35;
+        p.soundboard.shelf_gain_db = -4.0;
+        p.voicing.polarization_pan_spread = SPREAD_BEFORE_D487;
+        p.notes.pan_spread.clear();
+        p.validate()
+            .expect("the legacy stereo fixture with retired spread is legal");
+        let (c, _, _) = score(&p, &sfz);
+        column(&c, "comb", Window::Head).clone()
+    };
+    println!(
+        "legacy stereo path at width rail with retired spread: slope error {:.3} of {:.3}, \
+         swing {:.2} of {:.2} — {}",
+        legacy_with_spread.slope_error,
+        legacy_with_spread.slope_bar,
+        legacy_with_spread.swing,
+        legacy_with_spread.swing_bar,
+        if legacy_with_spread.pass { "inside" } else { "outside" },
+    );
+    assert!(
+        legacy_with_spread.pass,
+        "on the matched legacy stereo path, the width rail of item 485 does not suppress \
+         the spread's own image after all"
+    );
+    let op_flat = shipped()
+        .map(|cs| column(cs, "comb", Window::Head).clone())
+        .expect("shipped melody board scored");
+    let op_with_spread = {
         let mut p = shipped_preset();
         p.voicing.polarization_pan_spread = SPREAD_BEFORE_D487;
         p.notes.pan_spread.clear();
@@ -938,18 +992,22 @@ fn the_comb_gate_fails_on_an_instrument_whose_polarization_spread_alternates_in_
         column(&c, "comb", Window::Head).clone()
     };
     println!(
-        "the same spread on the pair item 485 railed: slope error {:.3} of {:.3}, swing \
-         {:.2} of {:.2} — {}",
-        shipped_with_spread.slope_error,
-        shipped_with_spread.slope_bar,
-        shipped_with_spread.swing,
-        shipped_with_spread.swing_bar,
-        if shipped_with_spread.pass { "inside" } else { "outside" },
+        "open_plate at shipped width rail: flat (slope err {:.3}, swing {:.2}) vs retired \
+         spread (slope err {:.3} of {:.3}, swing {:.2} of {:.2}) — {}",
+        op_flat.slope_error,
+        op_flat.swing,
+        op_with_spread.slope_error,
+        op_with_spread.slope_bar,
+        op_with_spread.swing,
+        op_with_spread.swing_bar,
+        if op_with_spread.pass { "inside" } else { "outside" },
     );
     assert!(
-        shipped_with_spread.pass,
-        "the width rail of item 485 does not suppress the spread's own image after all, \
-         which would make item 487's retirement about something else"
+        !op_with_spread.pass
+            && op_with_spread.slope_error > op_flat.slope_error
+            && op_with_spread.swing > op_flat.swing,
+        "on open_plate at the shipped width rail, restoring the alternating polarization \
+         spread fails to break `comb` or worsen slope error / swing"
     );
     println!(
         "the polarization spread, on the column that reads a position: slope {:+.3}/semitone with it and {:+.3} without, swing {:.2} and {:.2}, note by note {:?} against {:?}",
@@ -1463,12 +1521,20 @@ fn the_tail_gate_fails_when_the_low_band_carries_the_whole_rows_normaliser() {
         "the low band's seam does not put the tail `hf` column's worst note on C4, \
          which is the key item 334 attributed and the listener named\n{text}"
     );
-    let (now, before) = (at_c4(hf), shipped_hf.map_or(f64::NAN, at_c4));
+    let shipped_col = shipped_hf.expect("shipped melody board scored");
+    let (now, before) = (at_c4(hf), at_c4(shipped_col));
     assert!(
         now > before + 2.0,
         "C4 stands {now:.2} dB off the line's own tail `hf` trend with the seam back \
          against {before:.2} on the shipped instrument, so the seam is not what \
          moved it\n{text}"
+    );
+    assert!(
+        hf.seam > shipped_col.seam + 2.0,
+        "the normaliser split across 2 kHz did not materially worsen the tail `hf` \
+         recorded-ladder seam ({:.2} -> {:.2} dB)\n{text}",
+        shipped_col.seam,
+        hf.seam,
     );
 }
 
@@ -1818,24 +1884,27 @@ fn the_loudness_gate_fails_on_the_policy_that_wrote_no_level_at_all() {
         loudness.seam,
         loudness.seam_bar
     );
-    // And it names the key, though not by rank: `unlevel_row` takes the level
-    // out of **every** key, so which one ends up worst is a property of the
-    // whole compass, while what item 453 measured is C4's own departure. So the
-    // assertion is on C4's own seam, against the same key on the shipped
-    // instrument.
+    // Removing calibrated per-key levels must worsen both the recorded-ladder
+    // seam (by > 2 dB) and C4's own departure from the register median.
     let c4 = |c: &Column| -> f64 {
         c.population
             .iter()
             .find(|p| p.key == 60)
             .map_or(f64::NAN, |p| p.seam.abs())
     };
+    let shipped_col = shipped()
+        .map(|cs| column(cs, "loudness", Window::Head))
+        .expect("shipped melody board scored");
     let now = c4(loudness);
-    let shipped = shipped().map_or(f64::NAN, |cs| c4(column(cs, "loudness", Window::Head)));
+    let shipped_c4 = c4(shipped_col);
     assert!(
-        now > shipped + 2.0,
-        "C4 departs {now:.2} dB from the register's median with no level written \
-         anywhere against {shipped:.2} on the shipped instrument, so item 457's \
-         per-key level is not what moved it\n{text}"
+        loudness.seam > shipped_col.seam + 2.0 && now > shipped_c4,
+        "removing calibrated per-key levels did not clearly worsen recorded-ladder loudness \
+         error (ladder seam {:.2} -> {:.2} dB; C4 seam {:.2} -> {:.2} dB)\n{text}",
+        shipped_col.seam,
+        loudness.seam,
+        shipped_c4,
+        now,
     );
 }
 

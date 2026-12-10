@@ -60,10 +60,10 @@ pub const WINDOWS_S: [(f64, f64); 3] = [(0.0, 0.1), (0.2, 1.0), (1.0, 2.0)];
 /// Number of windows.
 pub const WINDOWS: usize = WINDOWS_S.len();
 
-/// The velocities every target and every render is read at: four, spread over
-/// the range the reference piece's notes use (velocity 40 to 104), so the row
-/// closes the velocity mean and not one dynamic.
-pub const VELOCITIES: [u8; 4] = [40, 60, 80, 100];
+/// The velocities every target and every render is read at: four, spread evenly
+/// from `pp` (35) to `f` (95) so the row closes the musical dynamic mean
+/// without biasing soft treble layers upward.
+pub const VELOCITIES: [u8; 4] = [35, 55, 75, 95];
 
 /// Below this, dB of the strike window's total, a partial is the recording's
 /// noise rather than the note's, per window. Where both sides are under it
@@ -96,6 +96,241 @@ pub const MIN_DROP_DB: [f64; 2] = [3.0, 6.0];
 /// The largest change of `ln(partial_sigma_scale)` one pass may make: a factor
 /// of two.
 pub const MAX_LOG_SIGMA_STEP: f64 = 0.7;
+
+/// Minimum local SNR (dB above the median non-modal flanking noise power) for
+/// a recorded partial window to be treated as resolved rather than room noise.
+pub const MIN_PARTIAL_SNR_DB: f64 = 6.0;
+
+/// Minimum local 3-bin tonal peak SNR (dB above local flanking bin density)
+/// that also qualifies a partial as resolved on long analysis windows where
+/// integrating `±f0/4` spans hundreds of bins.
+pub const MIN_PEAK3_SNR_DB: f64 = 10.0;
+
+/// Frequency above which flanking-bin noise screening is applied (Hz).
+/// Below this frequency, dense lower-register partials and body/sympathetic
+/// skirts populate the flanking bands while the recording's room hiss lies
+/// well below `FLOORS_DB`; above it, microphone hiss sits at -55..-75 dB and
+/// would otherwise drag top-octave `partial_sigma_scale` down to 0.25.
+pub const SCREEN_MIN_HZ: f64 = 3800.0;
+
+/// Per-window partial powers and local-SNR resolution flags read from a recording.
+#[derive(Clone, Debug)]
+pub struct ScreenedPowers {
+    pub powers_db: [Vec<f64>; WINDOWS],
+    pub resolved: [Vec<bool>; WINDOWS],
+}
+
+/// Like [`partial_powers_db`], plus a per-partial, per-window `resolved` flag
+/// estimated from the median power density in the non-modal flanking bands
+/// `[hz - 0.55*f0, hz - 0.30*f0]` and `[hz + 0.30*f0, hz + 0.55*f0]`.
+///
+/// Unresolved (noise-dominated) cells are treated as upper bounds only by
+/// [`errors_screened`], preventing top-octave microphone hiss from dragging
+/// `partial_sigma_scale` down to `0.25`.
+pub fn partial_powers_screened_db(
+    channels: &[&[f32]],
+    partial_hz: &[f64],
+    f0: f64,
+    sample_rate: f64,
+) -> Option<ScreenedPowers> {
+    if f0 <= 0.0 || channels.is_empty() {
+        return None;
+    }
+    let mut planner = FftPlanner::<f64>::new();
+    let mut total_strike = f64::NAN;
+    let mut powers_db: [Vec<f64>; WINDOWS] = Default::default();
+    let mut resolved: [Vec<bool>; WINDOWS] = Default::default();
+    for (w, &(t0, t1)) in WINDOWS_S.iter().enumerate() {
+        let a = (t0 * sample_rate).round() as usize;
+        let n = ((t1 - t0) * sample_rate).round() as usize;
+        if n < 64 || channels.iter().any(|c| c.len() < a + n) {
+            return None;
+        }
+        let fft_len = (4 * n).next_power_of_two();
+        let fft = planner.plan_fft_forward(fft_len);
+        let window: Vec<f64> = (0..n)
+            .map(|i| 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / (n - 1) as f64).cos())
+            .collect();
+        let norm: f64 = window.iter().map(|w| w * w).sum();
+        let half = fft_len / 2;
+        let mut power = vec![0.0f64; half + 1];
+        for channel in channels {
+            let mut buf: Vec<Complex64> = (0..fft_len)
+                .map(|i| {
+                    if i < n {
+                        Complex64::new(window[i] * f64::from(channel[a + i]), 0.0)
+                    } else {
+                        Complex64::new(0.0, 0.0)
+                    }
+                })
+                .collect();
+            fft.process(&mut buf);
+            for (p, z) in power.iter_mut().zip(&buf[..=half]) {
+                *p += z.norm_sqr() / (norm * fft_len as f64);
+            }
+        }
+        let bin_hz = sample_rate / fft_len as f64;
+        let floor_bin = ((TOTAL_FLOOR_HZ / bin_hz).ceil() as usize).min(half);
+        if w == 0 {
+            total_strike = power[floor_bin..].iter().sum();
+            if total_strike <= 0.0 || !total_strike.is_finite() {
+                return None;
+            }
+        }
+        let reach = f0 / 4.0;
+        let mut p_row = Vec::with_capacity(partial_hz.len());
+        let mut r_row = Vec::with_capacity(partial_hz.len());
+        for &hz in partial_hz {
+            let lo = ((((hz - reach) / bin_hz).ceil().max(0.0)) as usize).max(floor_bin);
+            let hi = (((hz + reach) / bin_hz).floor() as usize).min(half);
+            let bins = if lo <= hi { hi - lo + 1 } else { 0 };
+            let energy: f64 = if bins > 0 {
+                power[lo..=hi].iter().sum()
+            } else {
+                0.0
+            };
+            let db = if energy.is_finite() {
+                10.0 * (energy.max(1e-30) / total_strike).log10()
+            } else {
+                f64::NAN
+            };
+            // Local non-modal noise estimate from median flanking bin density.
+            let mut flank: Vec<f64> = Vec::new();
+            for (fa, fb) in [
+                (hz - 0.55 * f0, hz - 0.30 * f0),
+                (hz + 0.30 * f0, hz + 0.55 * f0),
+            ] {
+                if fb <= TOTAL_FLOOR_HZ {
+                    continue;
+                }
+                let flo = (((fa.max(TOTAL_FLOOR_HZ) / bin_hz).ceil().max(0.0)) as usize).max(floor_bin);
+                let fhi = (((fb / bin_hz).floor()) as usize).min(half);
+                if flo <= fhi {
+                    flank.extend_from_slice(&power[flo..=fhi]);
+                }
+            }
+            let is_resolved = if !db.is_finite() || db < FLOORS_DB[w] || bins == 0 {
+                false
+            } else if hz < SCREEN_MIN_HZ {
+                true
+            } else if flank.len() >= 4 {
+                flank.sort_by(|a, b| a.total_cmp(b));
+                let med_bin = flank[flank.len() / 2];
+                let mean_bin = (med_bin / std::f64::consts::LN_2).max(1e-30);
+                let noise_energy = med_bin * bins as f64;
+                let noise_db = 10.0 * (noise_energy.max(1e-30) / total_strike).log10();
+                let band_snr = db - noise_db;
+                let peak3_mean = if bins >= 3 {
+                    power[lo..=hi]
+                        .windows(3)
+                        .map(|w3| (w3[0] + w3[1] + w3[2]) / 3.0)
+                        .fold(0.0f64, f64::max)
+                } else {
+                    energy / bins as f64
+                };
+                let peak3_snr = 10.0 * (peak3_mean.max(1e-30) / mean_bin).log10();
+                band_snr >= MIN_PARTIAL_SNR_DB || peak3_snr >= MIN_PEAK3_SNR_DB
+            } else {
+                true
+            };
+            p_row.push(db);
+            r_row.push(is_resolved);
+        }
+        powers_db[w] = p_row;
+        resolved[w] = r_row;
+    }
+    Some(ScreenedPowers {
+        powers_db,
+        resolved,
+    })
+}
+
+/// Interpolates screened recording targets onto an unsampled key in linear
+/// partial power (`10^(dB/10)`), avoiding the Jensen log-domain dip when one
+/// bracketing key sits on a strike-comb or bridge notch, and requiring both
+/// existing brackets to be resolved before marking the interpolated cell
+/// resolved.
+pub fn interpolated_screened(
+    key: u8,
+    lo: (u8, &ScreenedPowers),
+    hi: (u8, &ScreenedPowers),
+    cells: usize,
+) -> ScreenedPowers {
+    let a = if hi.0 == lo.0 {
+        0.0
+    } else {
+        f64::from(key.saturating_sub(lo.0)) / f64::from(hi.0 - lo.0)
+    };
+    let powers_db = std::array::from_fn(|w| {
+        (0..cells)
+            .map(|i| {
+                let below = lo.1.powers_db[w].get(i).copied().filter(|x| x.is_finite());
+                let above = hi.1.powers_db[w].get(i).copied().filter(|x| x.is_finite());
+                match (below, above) {
+                    (Some(b), Some(c)) => {
+                        let pwr = (1.0 - a) * 10f64.powf(b / 10.0) + a * 10f64.powf(c / 10.0);
+                        10.0 * pwr.max(1e-30).log10()
+                    }
+                    (Some(b), None) => b,
+                    (None, Some(c)) => c,
+                    (None, None) => f64::NAN,
+                }
+            })
+            .collect()
+    });
+    let resolved = std::array::from_fn(|w| {
+        (0..cells)
+            .map(|i| {
+                let b = lo.1.powers_db[w].get(i).copied().filter(|x| x.is_finite());
+                let c = hi.1.powers_db[w].get(i).copied().filter(|x| x.is_finite());
+                let rb = lo.1.resolved[w].get(i).copied().unwrap_or(false);
+                let rc = hi.1.resolved[w].get(i).copied().unwrap_or(false);
+                match (b, c) {
+                    (Some(_), Some(_)) => rb && rc,
+                    (Some(_), None) => rb,
+                    (None, Some(_)) => rc,
+                    (None, None) => false,
+                }
+            })
+            .collect()
+    });
+    ScreenedPowers {
+        powers_db,
+        resolved,
+    }
+}
+
+/// Like [`errors`], but treats unresolved (noise-floor) recording cells as
+/// upper bounds only: an engine partial louder than the recording's noise
+/// ceiling is pulled down, while a quieter engine partial returns `NaN` so
+/// microphone hiss never boosts gain or slows decay.
+pub fn errors_screened(
+    rendered: &[Vec<f64>; WINDOWS],
+    target: &ScreenedPowers,
+) -> [Vec<f64>; WINDOWS] {
+    std::array::from_fn(|w| {
+        let floor = FLOORS_DB[w];
+        rendered[w]
+            .iter()
+            .zip(&target.powers_db[w])
+            .zip(&target.resolved[w])
+            .map(|((&r, &t), &is_res)| {
+                if !(r.is_finite() && t.is_finite()) || (r < floor && t < floor) {
+                    f64::NAN
+                } else if is_res {
+                    r - t.max(floor)
+                } else {
+                    let ceiling = t.max(floor);
+                    if r > ceiling {
+                        r - ceiling
+                    } else {
+                        f64::NAN
+                    }
+                }
+            })
+            .collect()
+    })
+}
 
 /// The partials' power, dB of the strike window's total, in each of
 /// [`WINDOWS_S`], from a stereo note whose frame 0 is its onset.
@@ -491,5 +726,65 @@ mod tests {
         // a partial neither read is not a target
         let t = interpolated(70, (69, &lo), (72, &hi), 3);
         assert!(t[0][2].is_nan());
+    }
+
+    #[test]
+    fn noise_dominated_late_window_never_slows_decay() {
+        // Recording partial at -55 dB in sustain/tail, but marked unresolved (room noise).
+        // Engine partial has already decayed to -85 dB (quieter than noise): error must be NaN,
+        // leaving sigma_scale untouched rather than dragging it down toward 0.25.
+        let target = ScreenedPowers {
+            powers_db: [vec![-10.0], vec![-55.0], vec![-55.0]],
+            resolved: [vec![true], vec![false], vec![false]],
+        };
+        let rendered_quiet = [vec![-10.0], vec![-85.0], vec![-95.0]];
+        let err_quiet = errors_screened(&rendered_quiet, &target);
+        assert!(err_quiet[1][0].is_nan());
+        assert!(err_quiet[2][0].is_nan());
+        let (_, s_quiet) = corrected_rows(&[1.0], &[1.0], &err_quiet, &[vec![75.0], vec![85.0]], 1);
+        assert!((s_quiet[0] - 1.0).abs() < 1e-6);
+
+        // Conversely, an engine partial sticking 15 dB ABOVE the noise ceiling (-40 vs -55)
+        // produces a positive error (+15 dB) that speeds up decay.
+        let rendered_loud = [vec![-10.0], vec![-40.0], vec![-45.0]];
+        let err_loud = errors_screened(&rendered_loud, &target);
+        assert!((err_loud[1][0] - 15.0).abs() < 1e-6);
+        assert!((err_loud[2][0] - 10.0).abs() < 1e-6);
+        let (_, s_loud) = corrected_rows(&[1.0], &[1.0], &err_loud, &[vec![30.0], vec![35.0]], 1);
+        assert!(s_loud[0] > 1.0, "expected faster decay, got {}", s_loud[0]);
+    }
+
+    #[test]
+    fn screened_interpolation_averages_linear_power_and_propagates_resolution() {
+        // Two bracketing recorded keys where partial 1 has a deep 20 dB dip at the
+        // upper neighbour (e.g. a bridge notch) and partial 2 is resolved only on
+        // the lower neighbour. Linear-power interpolation should stay well above
+        // the log-domain midpoint (-10 dB) and mark partial 2 unresolved.
+        let lo = ScreenedPowers {
+            powers_db: [vec![0.0, -6.0], vec![-10.0, -20.0], vec![-20.0, -30.0]],
+            resolved: [vec![true, true], vec![true, false], vec![false, false]],
+        };
+        let hi = ScreenedPowers {
+            powers_db: [vec![-20.0, -6.0], vec![-10.0, -20.0], vec![-20.0, -30.0]],
+            resolved: [vec![true, false], vec![true, false], vec![true, false]],
+        };
+        let mid = interpolated_screened(61, (60, &lo), (62, &hi), 2);
+        // Halfway between 0 dB (power 1.0) and -20 dB (power 0.01): power = 0.505 -> -2.97 dB.
+        let expected_db = 10.0 * (0.5 * (1.0 + 0.01f64)).log10();
+        assert!(
+            (mid.powers_db[0][0] - expected_db).abs() < 1e-6,
+            "got {}, expected {expected_db}",
+            mid.powers_db[0][0]
+        );
+        assert!(mid.powers_db[0][0] > -4.0, "must avoid -10 dB log-domain dip");
+        assert!(mid.resolved[0][0], "both neighbours resolved");
+        assert!(
+            !mid.resolved[0][1],
+            "upper neighbour unresolved -> interpolated cell must be unresolved"
+        );
+        assert!(
+            !mid.resolved[2][0],
+            "lower neighbour unresolved -> interpolated cell must be unresolved"
+        );
     }
 }
