@@ -332,6 +332,87 @@ pub fn errors_screened(
     })
 }
 
+/// Per-velocity strike-adjusted decay residuals for the two late windows
+/// (`[sustain, tail]`), applying the one-sided noise-ceiling constraint
+/// **after** subtracting the strike error and **before** averaging across
+/// velocities.
+///
+/// For a resolved late cell, returns `(r_w - t_w.max(floor)) - strike_err`
+/// (two-sided). For an unresolved (noise-floor) late cell, returns that
+/// residual only when strictly positive — if correcting the strike error
+/// already puts the late window below the recording's noise ceiling, returns
+/// `NaN` so microphone hiss can never slow decay.
+pub fn decay_residuals_screened(
+    rendered: &[Vec<f64>; WINDOWS],
+    target: &ScreenedPowers,
+) -> [Vec<f64>; 2] {
+    let strike_errs = errors_screened(rendered, target);
+    let strike = &strike_errs[0];
+    std::array::from_fn(|i| {
+        let w = i + 1;
+        let floor = FLOORS_DB[w];
+        rendered[w]
+            .iter()
+            .zip(&target.powers_db[w])
+            .zip(&target.resolved[w])
+            .enumerate()
+            .map(|(k, ((&r, &t), &is_res))| {
+                let s = strike.get(k).copied().unwrap_or(f64::NAN);
+                if !(s.is_finite() && r.is_finite() && t.is_finite()) || (r < floor && t < floor) {
+                    return f64::NAN;
+                }
+                let resid = (r - t.max(floor)) - s;
+                if is_res || resid > 0.0 {
+                    resid
+                } else {
+                    f64::NAN
+                }
+            })
+            .collect()
+    })
+}
+
+/// Like [`corrected_rows`], but accepts pre-subtracted, per-velocity-screened
+/// late decay residuals (`decay_residual[0]` = sustain, `decay_residual[1]` =
+/// tail) from [`decay_residuals_screened`] averaged across velocities.
+pub fn corrected_rows_screened(
+    gains: &[f32],
+    sigma: &[f32],
+    strike_error: &[f64],
+    decay_residual: &[Vec<f64>; 2],
+    drop: &[Vec<f64>; 2],
+    cells: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let extend = |row: &[f32]| -> Vec<f32> {
+        let mut r = row.to_vec();
+        if r.len() < cells {
+            r.resize(cells, 1.0);
+        }
+        r
+    };
+    let mut g = extend(gains);
+    let mut s = extend(sigma);
+    for k in 0..cells.min(strike_error.len()) {
+        let strike = strike_error[k];
+        if !strike.is_finite() {
+            continue;
+        }
+        g[k] = (f64::from(g[k]) * 10f64.powf(-DAMPING * strike / 20.0)) as f32;
+        let ask = |w: usize| -> Option<f64> {
+            let resid = *decay_residual.get(w - 1)?.get(k)?;
+            let d = *drop.get(w - 1)?.get(k)?;
+            (resid.is_finite() && d.is_finite()).then(|| resid / d.max(MIN_DROP_DB[w - 1]))
+        };
+        let asks: Vec<f64> = [1, 2].iter().filter_map(|&w| ask(w)).collect();
+        if !asks.is_empty() {
+            let step = DAMPING * asks.iter().sum::<f64>() / asks.len() as f64;
+            let step = step.clamp(-MAX_LOG_SIGMA_STEP, MAX_LOG_SIGMA_STEP);
+            s[k] = (f64::from(s[k]) * step.exp()) as f32;
+        }
+    }
+    (g, s)
+}
+
 /// The partials' power, dB of the strike window's total, in each of
 /// [`WINDOWS_S`], from a stereo note whose frame 0 is its onset.
 ///
@@ -785,6 +866,69 @@ mod tests {
         assert!(
             !mid.resolved[2][0],
             "lower neighbour unresolved -> interpolated cell must be unresolved"
+        );
+    }
+
+    #[test]
+    fn unresolved_tail_never_slows_decay_even_with_large_positive_strike_error() {
+        // Strike is +12 dB too loud; unresolved late window is +3 dB above noise ceiling.
+        // After removing the +12 dB strike error, the tail sits -9 dB below the noise
+        // ceiling, so decay_residuals_screened must emit NaN and never lower sigma_scale.
+        let target = ScreenedPowers {
+            powers_db: [vec![-20.0], vec![-55.0], vec![-55.0]],
+            resolved: [vec![true], vec![false], vec![false]],
+        };
+        let rendered_excess_covered_by_strike = [vec![-8.0], vec![-52.0], vec![-52.0]];
+        let strike_errs = errors_screened(&rendered_excess_covered_by_strike, &target);
+        let decay_res = decay_residuals_screened(&rendered_excess_covered_by_strike, &target);
+        assert!((strike_errs[0][0] - 12.0).abs() < 1e-6);
+        assert!(decay_res[0][0].is_nan(), "got {}", decay_res[0][0]);
+        assert!(decay_res[1][0].is_nan(), "got {}", decay_res[1][0]);
+        let (g, s) = corrected_rows_screened(
+            &[1.0],
+            &[1.0],
+            &strike_errs[0],
+            &decay_res,
+            &[vec![44.0], vec![44.0]],
+            1,
+        );
+        assert!(g[0] < 1.0, "gain should drop for +12 dB strike error");
+        assert!(
+            (s[0] - 1.0).abs() < 1e-6,
+            "unresolved tail must not slow decay, got {}",
+            s[0]
+        );
+
+        // If the unresolved tail is +18 dB above ceiling while strike is +12 dB too loud,
+        // +6 dB excess remains after strike correction -> speeds up decay.
+        let rendered_still_over = [vec![-8.0], vec![-37.0], vec![-37.0]];
+        let strike_errs2 = errors_screened(&rendered_still_over, &target);
+        let decay_res2 = decay_residuals_screened(&rendered_still_over, &target);
+        assert!((decay_res2[0][0] - 6.0).abs() < 1e-6);
+        let (_, s2) = corrected_rows_screened(
+            &[1.0],
+            &[1.0],
+            &strike_errs2[0],
+            &decay_res2,
+            &[vec![29.0], vec![29.0]],
+            1,
+        );
+        assert!(s2[0] > 1.0, "expected faster decay, got {}", s2[0]);
+
+        // Velocity averaging: velocity 1 is resolved (-4 dB residual), velocity 2 is
+        // unresolved (+3 dB raw, +12 dB strike -> NaN). Mean residual must equal -4 dB
+        // (purely from the resolved velocity) rather than being dragged to -6.5 dB.
+        let target_v1 = ScreenedPowers {
+            powers_db: [vec![-20.0], vec![-40.0], vec![-50.0]],
+            resolved: [vec![true], vec![true], vec![true]],
+        };
+        let rendered_v1 = [vec![-20.0], vec![-44.0], vec![-54.0]];
+        let res_v1 = decay_residuals_screened(&rendered_v1, &target_v1);
+        let mean_sustain = mean_rows(&[res_v1[0].clone(), decay_res[0].clone()]);
+        assert!(
+            (mean_sustain[0] - (-4.0)).abs() < 1e-6,
+            "got {}",
+            mean_sustain[0]
         );
     }
 }

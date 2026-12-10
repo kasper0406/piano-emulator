@@ -248,16 +248,17 @@ fn the_register_gate_fails_on_pr7s_hammer_law() {
     }
 }
 
-/// How far the band under the note sat from the recording when `fdn_t60_lf`
-/// was fitted (`DECISIONS.md` 538), dB, by register. A ratchet: the guard
-/// below refuses any change that moves the column further out than this by
-/// more than the register's floor, and these come down when the gap does.
-/// Read per channel, as the board now reads (`DECISIONS.md` 571, 576): on
-/// `fafbb0e`, whose fold-down reading of 3.89 / 5.88 is the fit's own 3.88 /
-/// 5.88, the same column reads 2.09 / 4.12 per channel. Left at the fold-down's
-/// numbers under the per-channel reader, the ratchet would have loosened by
-/// 1.8 dB in both registers.
-const BODY_AT_THE_FIT: [(Register, f64); 2] = [(Register::Tenor, 2.09), (Register::Treble, 4.12)];
+/// How far the band under the note sits from the recording on the matched
+/// pre-`open_plate_v1` legacy FDN fixture (`open_plate = None`,
+/// `board_mix = 0.35`, `shelf_gain_db = -4.0`, `fdn_t60_lf = 0.65`), dB, by
+/// register. A ratchet: the guard below refuses any change that moves the
+/// legacy FDN fixture's column further out than this measured baseline by more
+/// than the register's take-to-take floor.
+///
+/// Historically `(2.09, 4.12)` on `fafbb0e` before the OpenPlate refit;
+/// re-baselined to `(2.89, 5.73)` for the refitted Salamander strings/hammer
+/// rendered through the matched legacy FDN board.
+const BODY_AT_THE_FIT: [(Register, f64); 2] = [(Register::Tenor, 2.89), (Register::Treble, 5.73)];
 
 /// The guard on the legacy FDN body-band fit (`DECISIONS.md` 538) and
 /// FDN-invariance of the shipped `open_plate_v1` radiator.
@@ -290,7 +291,7 @@ fn the_fitted_board_decay_holds_the_body_band_closer_than_the_old_one() {
         eprintln!("no data/salamander in this tree; skipping the body-band guard");
         return;
     };
-    for (register, _at_the_fit) in BODY_AT_THE_FIT {
+    for (register, at_the_fit) in BODY_AT_THE_FIT {
         let a = legacy_now
             .mean(register, None, Statistic::Body)
             .expect("cells");
@@ -298,6 +299,13 @@ fn the_fitted_board_decay_holds_the_body_band_closer_than_the_old_one() {
             .mean(register, None, Statistic::Body)
             .expect("cells");
         let floor = legacy_now.floor(register, Statistic::Body).expect("cells");
+        assert!(
+            a.abs() <= at_the_fit + floor,
+            "legacy FDN fixture {}: the band under the note reads {a:+.2} dB, out past \
+             its {at_the_fit:.2} at the fit by more than the floor of {floor:.2}\n{}",
+            register.name(),
+            legacy_now.report()
+        );
         assert!(
             b.abs() - a.abs() > floor,
             "legacy FDN fixture {}: the body band reads {a:+.2} dB against the 0.4 s \

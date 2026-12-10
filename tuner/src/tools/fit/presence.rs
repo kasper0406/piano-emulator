@@ -43,9 +43,9 @@ use piano_emulator::types::Event;
 use piano_tuner::estimate::colour::bracketing;
 use piano_tuner::estimate::melody::a_weighted_channels_db;
 use piano_tuner::estimate::presence::{
-    corrected_rows, drops, errors_screened, interpolated_screened, mean_rows, partial_powers_db,
-    partial_powers_screened_db, ScreenedPowers, LOWEST_CLOSED_KEY, MAX_PARTIAL_HZ, PASSES,
-    VELOCITIES, WINDOWS, WINDOWS_S,
+    corrected_rows_screened, decay_residuals_screened, drops, errors_screened,
+    interpolated_screened, mean_rows, partial_powers_db, partial_powers_screened_db,
+    ScreenedPowers, LOWEST_CLOSED_KEY, MAX_PARTIAL_HZ, PASSES, VELOCITIES, WINDOWS, WINDOWS_S,
 };
 use piano_tuner::estimate::shaping::MAX_ROW_CELLS;
 use piano_tuner::preset::{
@@ -191,11 +191,12 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
 
     for pass in 0..=PASSES {
         let engine = engine_of(preset);
-        // (mean error per window, mean drop per later window) per key
-        let measured: Vec<Option<(Powers, [Vec<f64>; 2])>> = closures
+        // (mean error per window, mean screened late decay residual, mean drop per later window) per key
+        let measured: Vec<Option<(Powers, [Vec<f64>; 2], [Vec<f64>; 2])>> = closures
             .par_iter()
             .map(|c| {
                 let mut errs: Vec<Powers> = Vec::new();
+                let mut decay_resids: Vec<[Vec<f64>; 2]> = Vec::new();
                 let mut drop_rows: Vec<[Vec<f64>; 2]> = Vec::new();
                 for (v, &vel) in VELOCITIES.iter().enumerate() {
                     let rendered = render(&engine, c.key, vel);
@@ -204,6 +205,7 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
                         continue;
                     };
                     errs.push(errors_screened(&p, &c.target[v]));
+                    decay_resids.push(decay_residuals_screened(&p, &c.target[v]));
                     drop_rows.push(drops(&p));
                 }
                 if errs.is_empty() {
@@ -212,10 +214,18 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
                 let error: Powers = std::array::from_fn(|w| {
                     mean_rows(&errs.iter().map(|e| e[w].clone()).collect::<Vec<_>>())
                 });
+                let decay_residual: [Vec<f64>; 2] = std::array::from_fn(|w| {
+                    mean_rows(
+                        &decay_resids
+                            .iter()
+                            .map(|d| d[w].clone())
+                            .collect::<Vec<_>>(),
+                    )
+                });
                 let drop: [Vec<f64>; 2] = std::array::from_fn(|w| {
                     mean_rows(&drop_rows.iter().map(|d| d[w].clone()).collect::<Vec<_>>())
                 });
-                Some((error, drop))
+                Some((error, decay_residual, drop))
             })
             .collect();
         // Mean over keys of the mean, over partials 1-6 that read, of
@@ -225,7 +235,7 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
             let v: Vec<f64> = measured
                 .iter()
                 .flatten()
-                .filter_map(|(e, _)| {
+                .filter_map(|(e, _, _)| {
                     let read: Vec<f64> = e[w]
                         .iter()
                         .take(6)
@@ -258,32 +268,38 @@ pub fn close_presence(preset: &mut Preset, library: &SampleLibrary, only: &[u8])
                 .join(" ")
         );
         if pass == PASSES {
-            report(&closures, &measured);
+            let report_rows: Vec<Option<(Powers, [Vec<f64>; 2])>> = measured
+                .iter()
+                .map(|m| m.as_ref().map(|(e, _, d)| (e.clone(), d.clone())))
+                .collect();
+            report(&closures, &report_rows);
             break;
         }
         for (c, m) in closures.iter().zip(&measured) {
-            let Some((error, drop)) = m else { continue };
-            let (g, s) = corrected_rows(
+            let Some((error, decay_residual, drop)) = m else {
+                continue;
+            };
+            let (g, s) = corrected_rows_screened(
                 &preset.notes.partial_gains[c.index],
                 &preset.notes.partial_sigma_scale[c.index],
-                error,
+                &error[0],
+                decay_residual,
                 drop,
                 c.partial_hz.len(),
             );
             preset.notes.partial_gains[c.index] = clamp(g, MIN_PARTIAL_GAIN, MAX_PARTIAL_GAIN);
             let mut clamped_s = clamp(s, MIN_PARTIAL_SIGMA_SCALE, MAX_PARTIAL_SIGMA_SCALE);
             // Guard top-octave fundamentals (C7..C8) against crossing IDLE_ENERGY
-            // before 3 s (`DECISIONS.md` 574): keeping `sigma0 * ps[0] <= 5.2`
-            // preserves a smooth horizontal aftersound while leaving upper
-            // partials (p2..p4, 8-16 kHz) free to decay rapidly.
+            // before 3 s (`DECISIONS.md` 574): capping the engine's actual
+            // fundamental decay rate `partial_sigma(1) * ps[0] <= 4.9` preserves
+            // a smooth horizontal aftersound while leaving upper partials
+            // (p2..p4, 8-16 kHz) free to decay rapidly.
             const MAX_TOP_OCTAVE_P1_SIGMA: f32 = 4.9;
             if c.key >= 96 {
-                if let (Some(&s0), Some(ps0)) = (
-                    preset.notes.sigma0.get(c.index),
-                    clamped_s.first_mut(),
-                ) {
-                    if s0 > 0.0 {
-                        let ceiling = (MAX_TOP_OCTAVE_P1_SIGMA / s0)
+                let p1_sigma = engine.string_params(c.key).partial_sigma(1);
+                if let Some(ps0) = clamped_s.first_mut() {
+                    if p1_sigma > 0.0 {
+                        let ceiling = (MAX_TOP_OCTAVE_P1_SIGMA / p1_sigma)
                             .clamp(MIN_PARTIAL_SIGMA_SCALE, MAX_PARTIAL_SIGMA_SCALE);
                         *ps0 = (*ps0).min(ceiling);
                     }

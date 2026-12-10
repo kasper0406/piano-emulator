@@ -383,14 +383,16 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let index = usize::from(key - FIRST_KEY);
                 let mut row = preset.notes.partial_gains[index].clone();
-                if row.is_empty() {
-                    continue;
-                }
+                let was_empty = row.is_empty();
                 let need = preset.string_params(key).partial_count().min(MAX_ROW_CELLS);
                 if row.len() < need {
                     row.resize(need, 1.0);
                 }
                 preset.notes.partial_gains[index] = flatten_row(&row, 1.0, step, &shaping);
+                if was_empty && !preset.notes.synthesized_texture.contains(&key) {
+                    preset.notes.synthesized_texture.push(key);
+                    preset.notes.synthesized_texture.sort_unstable();
+                }
                 moved_keys += 1;
             }
             preset.validate()?;
