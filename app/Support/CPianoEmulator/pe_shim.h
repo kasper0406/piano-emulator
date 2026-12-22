@@ -57,12 +57,10 @@
  *                     freed in `deallocateRenderResources` — so the pointer
  *                     the audio thread loads is always live and never reused
  *                     during a live session.
- *   reset_generation  main -> audio. Incremented on allocate, deallocate, and
- *                     reset (never concurrent with a render). Paired with
- *                     `applied_engine` (which detects live preset swaps by
- *                     unique pointer identity) so the audio thread re-applies
- *                     all current parameters to any fresh, swapped, or reset
- *                     engine without racing `applied[]`.
+ *   reset_generation  any -> audio. Incremented by `reset()`, possibly while a
+ *                     render is running; the next render calls `pe_reset` and
+ *                     re-applies all current parameters, as it does for a new
+ *                     engine (`applied_engine`).
  *   params            any -> audio. Float bits, written by the parameter
  *                     tree's value observer, which a host may call from any
  *                     thread.
@@ -76,7 +74,7 @@
  *   applied_engine,
  *   applied_reset_generation,
  *   event_scratch     audio only (aside from `deallocateRenderResources`
- *                     clearing `applied_engine` when no render is in flight).
+ *                     settling both when no render is in flight).
  */
 typedef struct {
     _Atomic(void *) engine;
@@ -117,7 +115,8 @@ static inline uint32_t pe_float_to_bits(float f) {
 static inline void pe_state_init(pe_render_state *s) {
     memset(s, 0, sizeof *s);
     atomic_store_explicit(&s->engine, (void *)0, memory_order_release);
-    atomic_store_explicit(&s->reset_generation, 1, memory_order_release);
+    /* The two generations start equal: a new engine is not reset. */
+    atomic_store_explicit(&s->reset_generation, 0, memory_order_release);
     s->applied_engine = (void *)0;
     s->applied_reset_generation = 0;
     for (int i = 0; i < PE_PARAM_COUNT; i++) {

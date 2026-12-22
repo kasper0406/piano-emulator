@@ -51,9 +51,12 @@ public struct PianoPanelView: View {
             Spacer()
             VStack(alignment: .trailing, spacing: 4) {
                 Picker("Instrument", selection: $controller.presetNumber) {
+                    if controller.presetNumber == nil {
+                        Text("From the saved state").tag(Int?.none)
+                    }
                     ForEach(Array(controller.presetNames.enumerated()), id: \.offset) {
                         index, name in
-                        Text(name).tag(index)
+                        Text(name).tag(Int?.some(index))
                     }
                 }
                 .labelsHidden()
@@ -62,9 +65,32 @@ public struct PianoPanelView: View {
                 if controller.busy {
                     Text("building the instrument…")
                         .font(.caption2).foregroundStyle(.secondary)
+                } else if let error = controller.presetError {
+                    Text(
+                        """
+                        The saved instrument could not be loaded (\(lastLine(of: error))). It stays in the \
+                        project as it was, and another one plays, until you choose a preset.
+                        """
+                    )
+                    .font(.caption2).foregroundStyle(.red)
+                    .frame(width: 240, alignment: .leading)
+                    .lineLimit(6)
+                } else if let number = controller.presetNumber,
+                    PresetLibrary.presets.indices.contains(number),
+                    let credit = PresetLibrary.presets[number].credit
+                {
+                    Text(credit)
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .frame(width: 240, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
+    }
+
+    /// A TOML error draws the offending line first and says what is wrong last.
+    private func lastLine(of error: String) -> String {
+        error.split(separator: "\n").last.map(String.init) ?? error
     }
 
     private var pedals: some View {

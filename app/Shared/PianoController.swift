@@ -77,7 +77,11 @@ public final class PianoController: ObservableObject {
         didSet { push(PianoParameter.outputTrim, outputTrim) }
     }
     @Published public private(set) var presetNames: [String] = []
-    @Published public var presetNumber: Int = 0 { didSet { selectPreset(presetNumber) } }
+    /// The factory preset playing, or `nil` when it is none of them: a user
+    /// preset, or a state that names none.
+    @Published public var presetNumber: Int? { didSet { selectPreset(presetNumber) } }
+    /// Why the instrument that was asked for is not the one playing.
+    @Published public private(set) var presetError: String?
 
     public let meters = PianoMeters()
     /// Set while a preset is being built, because `pe_create` and
@@ -87,14 +91,25 @@ public final class PianoController: ObservableObject {
 
     private var timer: Timer?
     private var pushing = false
+    private var observations: [NSKeyValueObservation] = []
 
     public init(audioUnit: AUAudioUnit) {
         self.audioUnit = audioUnit
         presetNames = (audioUnit.factoryPresets ?? []).map(\.name)
-        if let current = audioUnit.currentPreset, current.number >= 0 {
-            presetNumber = current.number
-        }
+        readPreset()
         readParameters()
+        // A host restores a project whether or not this view is open. Only an
+        // audio unit in this process can say so; a proxy for the appex has no
+        // `presetError`, and the appex's own view shows it.
+        if let piano = audioUnit as? PianoAudioUnit {
+            let changed: @Sendable () -> Void = { [weak self] in
+                DispatchQueue.main.async {
+                    self?.readPreset()
+                    self?.readParameters()
+                }
+            }
+            observations = [piano.observe(\.presetError) { _, _ in changed() }]
+        }
     }
 
     deinit {
@@ -167,10 +182,18 @@ public final class PianoController: ObservableObject {
 
     // MARK: - presets
 
-    private func selectPreset(_ number: Int) {
-        guard let presets = audioUnit.factoryPresets, presets.indices.contains(number) else {
-            return
-        }
+    private func readPreset() {
+        pushing = true
+        defer { pushing = false }
+        let number = audioUnit.currentPreset?.number
+        presetNumber = number.flatMap { $0 >= 0 ? $0 : nil }
+        presetError = (audioUnit as? PianoAudioUnit)?.presetError
+    }
+
+    private func selectPreset(_ number: Int?) {
+        guard !pushing, let number, let presets = audioUnit.factoryPresets,
+            presets.indices.contains(number)
+        else { return }
         guard audioUnit.currentPreset?.number != number else { return }
         busy = true
         let unit = audioUnit
@@ -179,9 +202,9 @@ public final class PianoController: ObservableObject {
         // It is a main-thread call *of the AU's*, not of the UI's, and the AU
         // is on the other side of an XPC boundary when the appex is hosted, so
         // hopping off this thread is both allowed and necessary.
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             unit.currentPreset = preset
-            DispatchQueue.main.async { [weak self] in
+            DispatchQueue.main.async {
                 self?.busy = false
                 self?.readParameters()
             }
