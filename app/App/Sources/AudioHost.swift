@@ -189,6 +189,8 @@ public final class AudioHost: ObservableObject {
                     ? "the boundary resampler is bypassed: this is the offline render, sample for sample"
                     : "boundary-resampled from the engine's own 48 kHz")
         }
+        // A pedal that was down when `stop` was called has nobody holding it.
+        if midi == nil { sender?.allNotesOff() }
         if controller == nil {
             let sender = AUMIDISender(unit: unit)
             self.sender = sender

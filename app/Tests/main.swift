@@ -209,6 +209,31 @@ func a_host_cannot_edit_the_presets() throws {
     check(
         unit.currentPreset?.number == 0 && unit.factoryPresets?.map(\.number) == Array(0..<7),
         "the numbers are what they were")
+
+    let edited = unit.factoryPresets![1]
+    edited.number = 2
+    unit.currentPreset = edited
+    check(
+        unit.currentPreset?.name == "Felt Intimate"
+            && presetName(unit.fullState) == "name = \"felt-intimate\"",
+        "number 2 is Felt Intimate, whatever the host calls it: \(unit.currentPreset?.name ?? "nil")")
+}
+
+func an_observer_can_tear_down_what_it_hears_was_refused() throws {
+    let unit = try makeUnit()
+    unit.fullState = [Key.schemaVersion: 1, Key.presetTOML: "nonsense = 1\n"]
+    let observation = unit.observe(\.presetError) { unit, _ in
+        if unit.presetError != nil, unit.renderResourcesAllocated { unit.deallocateRenderResources() }
+    }
+    let done = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        try? unit.allocateRenderResources()
+        done.signal()
+    }
+    let returned = done.wait(timeout: .now() + 60) == .success
+    check(returned, "the allocation returns")
+    if returned { check(!unit.renderResourcesAllocated, "torn down") } else { exit(1) }
+    observation.invalidate()
 }
 
 func a_newer_state_is_kept() throws {
@@ -316,6 +341,13 @@ func a_reset_silences_the_next_render() throws {
         check(
             player.unit.post(press) && player.unit.post(release),
             "\(Int(rate)) Hz: a reset makes room for new events")
+        player.render()
+        let bad = MIDITranslation.event(MIDITranslation.Kind.sustain, value: .nan)
+        let unknown = MIDITranslation.event(MIDITranslation.Kind.outputLevel, value: 0)
+        check(
+            (0..<1024).allSatisfy { _ in !player.unit.post(bad) && !player.unit.post(unknown) }
+                && player.unit.post(release) && player.unit.appliedParameters[0] == 1,
+            "\(Int(rate)) Hz: what is not an event is refused and takes no room")
     }
 }
 
@@ -511,6 +543,29 @@ func a_source_that_leaves_lets_go() throws {
     let half = remove(1)
     check(half == ["176 64 40"], "sustain goes back to where the other pedal is: \(half)")
 
+    // Three pedals; the last one moved is heard, and stays when another goes.
+    held.add(1)
+    held.add(3)
+    send(1, 0xB0, 64, 127)
+    send(2, 0xB0, 64, 32)
+    send(3, 0xB0, 64, 1)
+    let unheard = remove(2)
+    check(unheard == [], "a pedal that is not the one heard changes nothing: \(unheard)")
+    _ = remove(3)
+    _ = remove(1)
+
+    // All Sound Off and All Notes Off let go of every source's keys.
+    for panic: UInt8 in [120, 123] {
+        held.add(1)
+        held.add(2)
+        send(1, 0x90, 48, 90)
+        send(2, 0xB0, panic, 0)
+        send(2, 0x90, 48, 90)
+        let after = remove(2)
+        check(after == ["128 48 64"], "CC \(panic): nobody else holds the key: \(after)")
+        _ = remove(1)
+    }
+
     // Another keyboard's pedal goes down while the first one's is being let go.
     held.add(1)
     held.add(2)
@@ -528,10 +583,10 @@ func a_source_that_leaves_lets_go() throws {
             withEventList(0xB0, 64, 127) { held.receive($0, from: 2) { _ in note("down") } }
             pressed.signal()
         }
-        _ = pressed.wait(timeout: .now() + 0.3)
+        if pressed.wait(timeout: .now() + 0.3) == .success { pressed.signal() }
         note("up")
     }
-    pressed.wait()
+    check(pressed.wait(timeout: .now() + 20) == .success, "the other keyboard is heard")
     check(order == ["up", "down"], "a pedal pressed meanwhile stays down: \(order)")
 }
 
@@ -668,10 +723,15 @@ func the_app_follows_the_hardware() throws {
         check(wait { host.midiSources.contains("app-tests pedal") }, "a keyboard is plugged in")
         keyboard.send(0xB0, 64, 127)
         wait(1) { false }
-        _ = try peak(seconds: 0.1)
-        host.controller?.readParameters()
-        check(host.controller?.sustain == 1, "its pedal goes down")
+    } else {
+        // The same way in, without the cable.
+        AUMIDISender(unit: units()[0]).send(status: 0xB0, d1: 64, d2: 127)
     }
+    func sustain() -> Float {
+        (units()[0].auAudioUnit as! PianoAudioUnit).appliedParameters[0]
+    }
+    _ = try peak(seconds: 0.1)
+    check(sustain() == 1, "a pedal goes down")
 
     host.stop()
     check(wait { !engine.isRunning }, "stopped")
@@ -680,8 +740,7 @@ func the_app_follows_the_hardware() throws {
     check(wait(20) { engine.isRunning }, "and started again")
     wait(1) { false }
     _ = try peak(seconds: 0.1)
-    host.controller?.readParameters()
-    check(host.controller?.sustain == 0, "with the pedal up")
+    check(sustain() == 0, "with the pedal up")
     host.controller?.noteOn(key: 60, velocity: 100)
     check(try peak(seconds: 0.3) > 0.001 && units().count == 1, "the same piano plays")
     host.stop()
@@ -718,6 +777,10 @@ let tests: [(String, () throws -> Void)] = [
     ("a_refused_preset_is_kept", a_refused_preset_is_kept),
     ("the_text_outranks_the_preset_number", the_text_outranks_the_preset_number),
     ("a_host_cannot_edit_the_presets", a_host_cannot_edit_the_presets),
+    (
+        "an_observer_can_tear_down_what_it_hears_was_refused",
+        an_observer_can_tear_down_what_it_hears_was_refused
+    ),
     ("a_newer_state_is_kept", a_newer_state_is_kept),
     ("the_current_preset_is_the_one_playing", the_current_preset_is_the_one_playing),
     ("a_reset_does_not_race_the_render", a_reset_does_not_race_the_render),

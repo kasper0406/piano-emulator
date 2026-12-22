@@ -141,33 +141,31 @@ final class MIDIInput: @unchecked Sendable {
 final class HeldBySource: @unchecked Sendable {
     private struct Held {
         var keys: Set<UInt8> = []
-        /// CC 64, 0…1.
-        var sustain: Float = 0
-        /// CC 66 and 67.
-        var switches: Set<UInt8> = []
-
-        mutating func update(_ event: pe_event_t) {
-            func set(_ controller: UInt8) {
-                if event.value > 0 {
-                    switches.insert(controller)
-                } else {
-                    switches.remove(controller)
-                }
-            }
-            switch event.kind {
-            case MIDITranslation.Kind.noteOn: keys.insert(UInt8(event.key))
-            case MIDITranslation.Kind.noteOff: keys.remove(UInt8(event.key))
-            case MIDITranslation.Kind.allNotesOff: keys.removeAll()
-            case MIDITranslation.Kind.sustain: sustain = event.value
-            case MIDITranslation.Kind.sostenuto: set(MIDITranslation.ccSostenuto)
-            case MIDITranslation.Kind.unaCorda: set(MIDITranslation.ccUnaCorda)
-            default: break
-            }
-        }
+        /// Where CC 64, 66 and 67 were last put, 0…1, and when.
+        var pedals: [UInt8: (position: Float, order: UInt64)] = [:]
     }
 
     private let lock = NSLock()
     private var held: [MIDIEndpointRef: Held] = [:]
+    private var order: UInt64 = 0
+
+    private func update(_ source: MIDIEndpointRef, _ event: pe_event_t) {
+        func pedal(_ controller: UInt8) {
+            order += 1
+            held[source]!.pedals[controller] = (event.value, order)
+        }
+        switch event.kind {
+        case MIDITranslation.Kind.noteOn: held[source]!.keys.insert(UInt8(event.key))
+        case MIDITranslation.Kind.noteOff: held[source]!.keys.remove(UInt8(event.key))
+        case MIDITranslation.Kind.allNotesOff, MIDITranslation.Kind.allSoundOff:
+            // The engine lets go of every key, whoever held it.
+            for source in held.keys { held[source]!.keys.removeAll() }
+        case MIDITranslation.Kind.sustain: pedal(MIDITranslation.ccSustain)
+        case MIDITranslation.Kind.sostenuto: pedal(MIDITranslation.ccSostenuto)
+        case MIDITranslation.Kind.unaCorda: pedal(MIDITranslation.ccUnaCorda)
+        default: break
+        }
+    }
 
     var sources: Set<MIDIEndpointRef> {
         lock.lock()
@@ -190,7 +188,7 @@ final class HeldBySource: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard held[source] != nil else { return }
-        MIDITranslation.parse(eventList) { held[source]!.update($0) }
+        MIDITranslation.parse(eventList) { update(source, $0) }
         forward?(eventList)
     }
 
@@ -207,14 +205,14 @@ final class HeldBySource: @unchecked Sendable {
         for key in gone.keys.sorted() where !others.contains(where: { $0.keys.contains(key) }) {
             release(0x80, key, UInt8(MIDITranslation.defaultReleaseVelocity))
         }
-        if gone.sustain > 0 {
-            // Back to where the other sources' pedals are.
-            let left = others.map(\.sustain).max() ?? 0
-            release(0xB0, MIDITranslation.ccSustain, UInt8((left * 127).rounded()))
-        }
-        for pedal in gone.switches.sorted()
-        where !others.contains(where: { $0.switches.contains(pedal) }) {
-            release(0xB0, pedal, 0)
+        // The last source to move a pedal is the one that is heard. If that was
+        // this one, with the pedal down, the pedal goes where the last of the
+        // others put it.
+        for (controller, last) in gone.pedals.sorted(by: { $0.key < $1.key })
+        where last.position > 0 {
+            let left = others.compactMap { $0.pedals[controller] }.max { $0.order < $1.order }
+            if let left, left.order > last.order { continue }
+            release(0xB0, controller, UInt8(((left?.position ?? 0) * 127).rounded()))
         }
     }
 }

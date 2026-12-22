@@ -357,15 +357,16 @@ public final class PianoAudioUnit: AUAudioUnit {
                 }
                 return
             }
-            let preset = PresetID(number: newValue.number, name: newValue.name)
-            if preset.number >= 0 {
-                guard let toml = PresetLibrary.toml(forPresetNumber: preset.number) else {
-                    PianoAudioUnit.log.error(
-                        "factory preset \(preset.number) is not in the bundle")
+            let number = newValue.number
+            if number >= 0 {
+                // By number: the name is ours, whatever the host calls it.
+                guard let toml = PresetLibrary.toml(forPresetNumber: number) else {
+                    PianoAudioUnit.log.error("factory preset \(number) is not in the bundle")
                     return
                 }
-                select((toml, preset, preset.number))
+                select((toml, PianoAudioUnit.factoryIDs[number], number))
             } else {
+                let preset = PresetID(number: number, name: newValue.name)
                 // A user preset: the base class hands its saved `fullState`
                 // back through `presetState`.
                 do {
@@ -390,11 +391,20 @@ public final class PianoAudioUnit: AUAudioUnit {
     /// Makes a change to the fields `currentPreset` and `presetError` are
     /// computed from, under the lock, and tells their observers outside it.
     private func changingPreset(_ change: () -> Void) {
-        willChangeValue(forKey: "currentPreset")
-        willChangeValue(forKey: "presetError")
+        presetWillChange()
         lifecycleLock.lock()
         change()
         lifecycleLock.unlock()
+        presetDidChange()
+    }
+
+    /// An observer may call anything here, so never under a lock.
+    private func presetWillChange() {
+        willChangeValue(forKey: "currentPreset")
+        willChangeValue(forKey: "presetError")
+    }
+
+    private func presetDidChange() {
         didChangeValue(forKey: "presetError")
         didChangeValue(forKey: "currentPreset")
     }
@@ -576,8 +586,10 @@ public final class PianoAudioUnit: AUAudioUnit {
                     NSLocalizedDescriptionKey: "the piano's output is a stereo microphone pair"
                 ])
         }
+        presetWillChange()
+        defer { presetDidChange() }
         renderResourcesLock.lock()
-        defer { renderResourcesLock.unlock() }
+        defer { renderResourcesLock.unlock() }  // runs before the notifications
         try super.allocateRenderResources()
 
         let frames = Int(maximumFramesToRender)
@@ -598,14 +610,15 @@ public final class PianoAudioUnit: AUAudioUnit {
                     domain: NSOSStatusErrorDomain, code: Int(kAudioUnitErr_FailedInitialization),
                     userInfo: [NSLocalizedDescriptionKey: "the piano engine could not be built"])
             }
-            changingPreset {
-                guard revision == started else { return }
+            lifecycleLock.lock()
+            if revision == started {
                 allocateScratch(frames: frames)
                 pe_state_publish_meter(state, 0, 0, 0)
                 publish(built)
                 resourcesActive = true
                 published = true
             }
+            lifecycleLock.unlock()
             if !published { pe_destroy(built.engine) }
         }
     }
@@ -686,12 +699,30 @@ public final class PianoAudioUnit: AUAudioUnit {
     public func post(_ event: pe_event_t) -> Bool {
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
-        guard liveEngine != nil else { return false }
+        guard liveEngine != nil, PianoAudioUnit.isPlayable(event) else { return false }
         let posted = pe_state_post(state, event)
         if posted {
             PianoAudioUnit.recordMidiPedalState(event, state: state)
         }
         return posted
+    }
+
+    /// What `pe_post_event` would take. The rest must not use up the ring, nor
+    /// reach the mirrored pedal positions.
+    private static func isPlayable(_ event: pe_event_t) -> Bool {
+        switch event.kind {
+        case MIDITranslation.Kind.noteOn, MIDITranslation.Kind.noteOff,
+            MIDITranslation.Kind.keyDown:
+            return event.key <= UInt32(UInt8.max)
+        case MIDITranslation.Kind.sustain, MIDITranslation.Kind.sostenuto,
+            MIDITranslation.Kind.unaCorda:
+            return event.value.isFinite
+        case MIDITranslation.Kind.allOff, MIDITranslation.Kind.allNotesOff,
+            MIDITranslation.Kind.allSoundOff:
+            return true
+        default:
+            return false
+        }
     }
 
     // MARK: - metering, for a UI that wants one
