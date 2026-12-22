@@ -203,7 +203,7 @@ public final class AudioHost: ObservableObject {
     }
 
     private func startMIDI(into sender: AUMIDISender) {
-        let midi = MIDIInput()
+        let midi = MIDIInput(held: sender.held)
         midi.onEventList = { [weak sender] list in sender?.send(eventList: list) }
         midi.onRelease = { [weak sender] in sender?.send(status: $0, d1: $1, d2: $2) }
         midi.onSourcesChanged = { [weak self] names in self?.midiSources = names }
@@ -232,6 +232,8 @@ final class AUMIDISender: PianoNoteSink, @unchecked Sendable {
     private let scratch: UnsafeMutablePointer<MIDIEventList>
 
     let pathDescription: String
+    /// What the keyboards hold, which the panic button lets go of too.
+    let held = HeldBySource()
 
     init(unit: AVAudioUnit) {
         let auAudioUnit = unit.auAudioUnit
@@ -326,9 +328,11 @@ final class AUMIDISender: PianoNoteSink, @unchecked Sendable {
     func allNotesOff() {
         // Standalone panic button: release all held keys (CC 123) and lift all
         // three pedals.
-        send(status: 0xB0, d1: 123, d2: 0)
-        send(status: 0xB0, d1: 64, d2: 0)
-        send(status: 0xB0, d1: 66, d2: 0)
-        send(status: 0xB0, d1: 67, d2: 0)
+        held.releaseAll {
+            send(status: 0xB0, d1: 123, d2: 0)
+            send(status: 0xB0, d1: 64, d2: 0)
+            send(status: 0xB0, d1: 66, d2: 0)
+            send(status: 0xB0, d1: 67, d2: 0)
+        }
     }
 }

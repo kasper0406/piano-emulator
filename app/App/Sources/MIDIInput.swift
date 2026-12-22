@@ -36,11 +36,15 @@ final class MIDIInput: @unchecked Sendable {
     private var client = MIDIClientRef()
     private var port = MIDIPortRef()
     private var virtualDestination = MIDIEndpointRef()
-    private let held = HeldBySource()
+    private let held: HeldBySource
     /// Whatever plays our virtual destination.
     private static let virtualSource = MIDIEndpointRef(0)
 
     private static let log = Logger(subsystem: "dev.pianoemulator.app", category: "MIDIInput")
+
+    init(held: HeldBySource = HeldBySource()) {
+        self.held = held
+    }
 
     func start() {
         var status = MIDIClientCreateWithBlock("Piano Emulator" as CFString, &client) {
@@ -86,7 +90,7 @@ final class MIDIInput: @unchecked Sendable {
     }
 
     func stop() {
-        for source in held.sources { release(source) }
+        release(held.sources)
         if virtualDestination != 0 { MIDIEndpointDispose(virtualDestination) }
         if port != 0 { MIDIPortDispose(port) }
         if client != 0 { MIDIClientDispose(client) }
@@ -95,8 +99,8 @@ final class MIDIInput: @unchecked Sendable {
         client = 0
     }
 
-    private func release(_ source: MIDIEndpointRef) {
-        held.remove(source) { onRelease?($0, $1, $2) }
+    private func release(_ sources: Set<MIDIEndpointRef>) {
+        held.remove(sources) { onRelease?($0, $1, $2) }
     }
 
     private func connectAllSources() {
@@ -104,12 +108,11 @@ final class MIDIInput: @unchecked Sendable {
         var names: [String] = []
         let present = Set((0..<MIDIGetNumberOfSources()).map(MIDIGetSource))
         let connected = held.sources.subtracting([MIDIInput.virtualSource])
-        for source in connected.subtracting(present) {
-            // Usually refused, the source being gone; needed if the same
-            // endpoint comes back.
-            MIDIPortDisconnectSource(port, source)
-            release(source)
-        }
+        let gone = connected.subtracting(present)
+        // Usually refused, the source being gone; needed if the same endpoint
+        // comes back.
+        for source in gone { MIDIPortDisconnectSource(port, source) }
+        release(gone)
         for index in 0..<MIDIGetNumberOfSources() {
             let source = MIDIGetSource(index)
             guard source != 0 else { continue }
@@ -118,7 +121,7 @@ final class MIDIInput: @unchecked Sendable {
                 held.add(source)
                 let refCon = UnsafeMutableRawPointer(bitPattern: UInt(source))
                 if MIDIPortConnectSource(port, source, refCon) != noErr {
-                    held.remove(source) { _, _, _ in }
+                    held.remove([source]) { _, _, _ in }
                 }
             }
         }
@@ -148,11 +151,14 @@ final class HeldBySource: @unchecked Sendable {
     private let lock = NSLock()
     private var held: [MIDIEndpointRef: Held] = [:]
     private var order: UInt64 = 0
+    /// Where each pedal is for the piano, and the source that put it there.
+    private var heard: [UInt8: (position: Float, source: MIDIEndpointRef)] = [:]
 
     private func update(_ source: MIDIEndpointRef, _ event: pe_event_t) {
         func pedal(_ controller: UInt8) {
             order += 1
             held[source]!.pedals[controller] = (event.value, order)
+            heard[controller] = (event.value, source)
         }
         switch event.kind {
         case MIDITranslation.Kind.noteOn: held[source]!.keys.insert(UInt8(event.key))
@@ -192,27 +198,40 @@ final class HeldBySource: @unchecked Sendable {
         forward?(eventList)
     }
 
-    /// Forgets a source and sends the MIDI 1.0 messages that let go of what it
-    /// held, except what another source holds too. Under the lock as well: a
-    /// key pressed on another keyboard meanwhile has to come after them.
+    /// The panic button: nobody holds anything any more. `send` tells the piano,
+    /// under the lock, so that a key pressed meanwhile comes after it.
+    func releaseAll(_ send: () -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        for source in held.keys { held[source] = Held() }
+        heard = [:]
+        send()
+    }
+
+    /// Forgets sources, together, and sends the MIDI 1.0 messages that let go of
+    /// what they held, except what another source holds too. Under the lock as
+    /// well: a key pressed on another keyboard meanwhile has to come after them.
     func remove(
-        _ source: MIDIEndpointRef, release: (_ status: UInt8, _ d1: UInt8, _ d2: UInt8) -> Void
+        _ sources: Set<MIDIEndpointRef>,
+        release: (_ status: UInt8, _ d1: UInt8, _ d2: UInt8) -> Void
     ) {
         lock.lock()
         defer { lock.unlock() }
-        guard let gone = held.removeValue(forKey: source) else { return }
-        let others = held.values
-        for key in gone.keys.sorted() where !others.contains(where: { $0.keys.contains(key) }) {
+        let gone = sources.compactMap { held.removeValue(forKey: $0) }
+        for key in Set(gone.flatMap(\.keys)).sorted()
+        where !held.values.contains(where: { $0.keys.contains(key) }) {
             release(0x80, key, UInt8(MIDITranslation.defaultReleaseVelocity))
         }
-        // The last source to move a pedal is the one that is heard. If that was
-        // this one, with the pedal down, the pedal goes where the last of the
-        // others put it.
-        for (controller, last) in gone.pedals.sorted(by: { $0.key < $1.key })
-        where last.position > 0 {
-            let left = others.compactMap { $0.pedals[controller] }.max { $0.order < $1.order }
-            if let left, left.order > last.order { continue }
-            release(0xB0, controller, UInt8(((left?.position ?? 0) * 127).rounded()))
+        // The last source to move a pedal is the one that is heard. If it has
+        // gone and left the pedal down, the pedal goes where the last of the
+        // others put it. One that is up stays up.
+        for (controller, last) in heard.sorted(by: { $0.key < $1.key })
+        where last.position > 0 && sources.contains(last.source) {
+            let left = held.filter { $0.value.pedals[controller] != nil }
+                .max { $0.value.pedals[controller]!.order < $1.value.pedals[controller]!.order }
+            let position = left?.value.pedals[controller]?.position ?? 0
+            heard[controller] = left.map { (position, $0.key) }
+            release(0xB0, controller, UInt8((position * 127).rounded()))
         }
     }
 }

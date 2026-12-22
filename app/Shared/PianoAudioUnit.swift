@@ -114,7 +114,7 @@ public final class PianoAudioUnit: AUAudioUnit {
     /// Why `selected` (or `unreadState`) is not what is playing.
     private var refusal: String?
 
-    /// A state from a newer version of this plugin, kept whole.
+    /// A state this version cannot read, kept whole.
     private var unreadState: [String: Any]?
 
     /// Counts selections and deallocations. A build that finishes under a
@@ -439,29 +439,37 @@ public final class PianoAudioUnit: AUAudioUnit {
         if let version = saved[StateKey.schemaVersion] as? Int,
             version > PianoAudioUnit.stateSchemaVersion
         {
-            let reason = "it was saved by a newer version of this plugin (schema \(version))"
-            PianoAudioUnit.log.error("state refused: \(reason, privacy: .public)")
-            changingPreset {
-                unreadState = saved
-                refusal = reason
-            }
+            refuse(saved, "it was saved by a newer version of this plugin (schema \(version))")
             return
+        }
+        let number = saved[StateKey.factoryPresetNumber] as? Int
+        var text = saved[StateKey.presetTOML] as? String ?? ""
+        // A state without the text still names its instrument by number.
+        if text.isEmpty, let number {
+            text = PresetLibrary.toml(forPresetNumber: number) ?? ""
+            if text.isEmpty {
+                refuse(saved, "it asks for factory preset \(number), which this version does not have")
+                return
+            }
         }
         // The parameters first, then the instrument: setting the preset
         // rebuilds the engine, and the pedal positions are pushed into
         // whichever engine the render block picks up next.
         super.fullState = saved
-        let number = saved[StateKey.factoryPresetNumber] as? Int
+        guard !text.isEmpty else { return }
         let factory = number.flatMap { number in
             PianoAudioUnit.factoryIDs.first { $0.number == number }
         }
-        // A state without the text still names its instrument by number.
-        var text = saved[StateKey.presetTOML] as? String ?? ""
-        if text.isEmpty, let factory {
-            text = PresetLibrary.toml(forPresetNumber: factory.number) ?? ""
-        }
-        guard !text.isEmpty else { return }
         select((text, userPreset ?? factory, userPreset == nil ? number : nil))
+    }
+
+    /// Keeps a state that cannot be read, whole, and says why.
+    private func refuse(_ saved: [String: Any], _ reason: String) {
+        PianoAudioUnit.log.error("state refused: \(reason, privacy: .public)")
+        changingPreset {
+            unreadState = saved
+            refusal = reason
+        }
     }
 
     /// Makes `choice` the instrument. With render resources allocated this builds
@@ -480,7 +488,7 @@ public final class PianoAudioUnit: AUAudioUnit {
             }
         }
         guard let building else { return }
-        let built = makeEngine(toml: choice.text, rate: building.rate, maxFrames: building.maxFrames)
+        let built = makeEngine(choice, rate: building.rate, maxFrames: building.maxFrames)
         var unused = built?.engine
         changingPreset {
             // A later selection, or a new allocation, has its own build.
@@ -498,47 +506,64 @@ public final class PianoAudioUnit: AUAudioUnit {
     }
 
     /// Puts a finished engine in front of the audio thread. Under `lifecycleLock`.
-    private func publish(_ built: (engine: OpaquePointer, refusal: String?, text: String)) {
+    private func publish(_ built: Built) {
         if let previous = liveEngine { retiredEngines.append(previous) }
         liveEngine = built.engine
         playableText = built.text
         if built.refusal == nil {
             selected.text = built.text
-            // The text is what plays. Earlier versions could save the built-in
-            // piano under the number of a preset they had refused.
-            if let number = selected.preset?.number, number >= 0,
-                !built.text.hasPrefix("name = \"\(PresetLibrary.presets[number].resource)\"\n")
-            {
+            // The text is what plays, and a state's need not be the preset it
+            // is numbered as: earlier versions could save the built-in piano
+            // under the number of a preset they had refused, and a preset can
+            // have been voiced anew since.
+            if let number = selected.preset?.number, number >= 0, !built.isFactoryPreset {
                 (selected.preset, selected.factoryNumber) = (nil, nil)
             }
         }
-        // A newer version's state stays refused whatever is playing meanwhile.
+        // A state we cannot read stays refused whatever is playing meanwhile.
         if unreadState == nil { refusal = built.refusal }
         pe_state_set_engine(state, UnsafeMutableRawPointer(built.engine))
     }
 
-    /// Builds an engine playing `toml`, or `fallback` if `toml` is refused,
-    /// with the reason. `text` is what it plays as the engine itself writes it
-    /// (`pe_save_state`), every default filled in.
+    /// `text` is what the engine plays as it writes it itself (`pe_save_state`),
+    /// every default filled in.
+    private typealias Built = (
+        engine: OpaquePointer, refusal: String?, text: String, isFactoryPreset: Bool
+    )
+
+    /// Builds an engine playing `choice`, or `fallback` if that is refused, with
+    /// the reason.
     ///
     /// `pe_create` has already built the built-in instrument by the time the
     /// preset is loaded, so this costs two builds; the C ABI has no entry point
     /// that takes both.
     private func makeEngine(
-        toml: String, fallback: String = "", rate: Double, maxFrames: UInt32
-    ) -> (engine: OpaquePointer, refusal: String?, text: String)? {
+        _ choice: Choice, fallback: String = "", rate: Double, maxFrames: UInt32
+    ) -> Built? {
         guard let engine = pe_create(rate, maxFrames) else {
             PianoAudioUnit.log.error("pe_create refused \(rate) Hz / \(maxFrames) frames")
             return nil
         }
-        let refusal = load(toml, into: engine)
+        // The factory preset first, to compare with. A state saved from it holds
+        // the same text the engine writes now, and there is nothing more to load.
+        var refusal: String?
+        var factoryText: String?
+        let shipped = choice.preset.flatMap { PresetLibrary.toml(forPresetNumber: $0.number) }
+        if let shipped {
+            refusal = load(shipped, into: engine)
+            if refusal == nil { factoryText = savedState(of: engine) }
+        }
+        if choice.text != shipped, choice.text != factoryText {
+            refusal = load(choice.text, into: engine)
+        }
         if let refusal {
             PianoAudioUnit.log.error("the preset was refused: \(refusal, privacy: .public)")
             // A refused load leaves the engine on the built-in instrument, and
             // so does a refused fallback.
             _ = load(fallback, into: engine)
         }
-        return (engine, refusal, savedState(of: engine))
+        let text = savedState(of: engine)
+        return (engine, refusal, text, text == factoryText)
     }
 
     /// Loads a preset into an engine nobody else has yet; the reason if it is
@@ -598,11 +623,11 @@ public final class PianoAudioUnit: AUAudioUnit {
         var published = false
         while !published {
             lifecycleLock.lock()
-            let (wanted, fallback, started) = (selected.text, playableText, revision)
+            let (wanted, fallback, started) = (selected, playableText, revision)
             lifecycleLock.unlock()
             guard
                 let built = makeEngine(
-                    toml: wanted, fallback: fallback,
+                    wanted, fallback: fallback,
                     rate: outputBus.format.sampleRate, maxFrames: maximumFramesToRender)
             else {
                 super.deallocateRenderResources()
@@ -821,6 +846,8 @@ public final class PianoAudioUnit: AUAudioUnit {
         buffers[0].mDataByteSize = byteCount
         buffers[1].mDataByteSize = byteCount
 
+        // Before the engine and the reset generation: see `post_epoch`.
+        let postEpoch = pe_state_post_epoch(state)
         guard let rawEngine = pe_state_engine(state) else {
             left.update(repeating: 0, count: Int(frameCount))
             right.update(repeating: 0, count: Int(frameCount))
@@ -864,7 +891,7 @@ public final class PianoAudioUnit: AUAudioUnit {
         }
 
         var posted = pe_event_t()
-        while pe_state_take_posted(state, resetGeneration, &posted) {
+        while pe_state_take_posted(state, postEpoch, &posted) {
             pe_event(engine, posted)
         }
 

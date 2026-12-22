@@ -196,6 +196,69 @@ func the_text_outranks_the_preset_number() throws {
     state[Key.factoryPresetNumber] = 2
     unit.fullState = state
     check(unit.currentPreset?.number == 2, "and saved as number 2 it is preset 2")
+
+    // The name in the text is not the instrument either.
+    state[Key.presetTOML] = (state[Key.presetTOML] as! String)
+        .replacingOccurrences(of: "\"name\" = 'felt-intimate' # x", with: "name = \"salamander-c5\"")
+    state[Key.factoryPresetNumber] = 1
+    unit.fullState = state
+    check(
+        presetName(unit.fullState) == "name = \"salamander-c5\"" && unit.currentPreset == nil,
+        "felt-intimate calling itself salamander-c5 is not \(unit.currentPreset?.name ?? "anything")")
+    unit.currentPreset = unit.factoryPresets?[1]
+    let saved = unit.fullState!
+    unit.currentPreset = unit.factoryPresets?[2]
+    unit.fullState = saved
+    check(unit.currentPreset?.number == 1, "the real one, saved and restored, is")
+}
+
+func a_number_without_a_preset_is_kept() throws {
+    for allocated in [false, true] {
+        let unit = try makeUnit()
+        if allocated { try unit.allocateRenderResources() }
+        unit.fullState = [Key.schemaVersion: 1, Key.factoryPresetNumber: 40]
+        if !allocated { try unit.allocateRenderResources() }
+        check(
+            unit.fullState?[Key.factoryPresetNumber] as? Int == 40
+                && unit.fullState?[Key.presetTOML] == nil,
+            "number 40 is still what the state asks for")
+        check(
+            unit.currentPreset == nil && unit.presetError?.contains("40") == true,
+            "and reported: \(unit.presetError ?? "nil")")
+        unit.currentPreset = unit.factoryPresets?[0]
+        check(
+            unit.presetError == nil && unit.fullState?[Key.factoryPresetNumber] as? Int == 0,
+            "choosing another preset replaces it")
+    }
+}
+
+/// A preset is replaced, and a key pressed on the new piano, while a render of
+/// the old one is under way.
+func a_render_leaves_the_next_pianos_notes() throws {
+    let state = UnsafeMutablePointer<pe_render_state>.allocate(capacity: 1)
+    defer { state.deallocate() }
+    pe_state_init(state)
+    let (old, new) = (UnsafeMutableRawPointer(bitPattern: 16), UnsafeMutableRawPointer(bitPattern: 32))
+    var event = pe_event_t()
+    event.kind = MIDITranslation.Kind.noteOn
+    event.key = 60
+    var taken = pe_event_t()
+
+    pe_state_set_engine(state, old)
+    check(pe_state_post(state, event), "a note for the old piano")
+    let epoch = pe_state_post_epoch(state)
+    let engine = pe_state_engine(state)
+    pe_state_set_engine(state, new)
+    event.key = 61
+    check(pe_state_post(state, event), "and one for the new")
+    check(
+        engine == old && pe_state_take_posted(state, epoch, &taken) && taken.key == 60,
+        "the render under way takes the first")
+    check(!pe_state_take_posted(state, epoch, &taken), "and leaves the second")
+    let next = pe_state_post_epoch(state)
+    check(
+        pe_state_engine(state) == new && pe_state_take_posted(state, next, &taken) && taken.key == 61,
+        "which the next render plays on the new piano")
 }
 
 /// `AUAudioUnitPreset` is mutable, and the host has ours.
@@ -516,7 +579,7 @@ func a_source_that_leaves_lets_go() throws {
     }
     func remove(_ source: MIDIEndpointRef) -> [String] {
         var sent: [String] = []
-        held.remove(source) { sent.append("\($0) \($1) \($2)") }
+        held.remove([source]) { sent.append("\($0) \($1) \($2)") }
         return sent
     }
     held.add(1)
@@ -554,6 +617,43 @@ func a_source_that_leaves_lets_go() throws {
     _ = remove(3)
     _ = remove(1)
 
+    // Whatever the order they go in, a pedal that was up stays up.
+    for order: [MIDIEndpointRef] in [[2, 3], [3, 2]] {
+        for source: MIDIEndpointRef in [1, 2, 3] { held.add(source) }
+        send(1, 0xB0, 64, 127)
+        send(2, 0xB0, 64, 32)
+        send(3, 0xB0, 64, 0)
+        let sent = order.flatMap(remove)
+        check(sent == [], "\(order) go, and the pedal does not move: \(sent)")
+        _ = remove(1)
+    }
+    // Gone together, they are not each other's others.
+    for source: MIDIEndpointRef in [1, 2, 3] { held.add(source) }
+    send(1, 0xB0, 64, 20)
+    send(2, 0xB0, 64, 0)
+    send(3, 0xB0, 64, 127)
+    send(2, 0x90, 50, 90)
+    send(3, 0x90, 50, 90)
+    var together: [String] = []
+    held.remove([2, 3]) { together.append("\($0) \($1) \($2)") }
+    check(together == ["128 50 64", "176 64 20"], "two at once: \(together)")
+    _ = remove(1)
+
+    // The panic button lets go for every source.
+    held.add(1)
+    held.add(2)
+    send(1, 0x90, 48, 90)
+    send(1, 0xB0, 64, 127)
+    var panicked = false
+    held.releaseAll { panicked = true }
+    send(2, 0x90, 48, 90)
+    send(2, 0xB0, 64, 64)
+    let afterPanic = remove(2)
+    check(
+        panicked && afterPanic == ["128 48 64", "176 64 0"],
+        "after the panic button nobody else holds anything: \(afterPanic)")
+    _ = remove(1)
+
     // All Sound Off and All Notes Off let go of every source's keys.
     for panic: UInt8 in [120, 123] {
         held.add(1)
@@ -578,7 +678,7 @@ func a_source_that_leaves_lets_go() throws {
         log.unlock()
     }
     let pressed = DispatchSemaphore(value: 0)
-    held.remove(1) { _, _, _ in
+    held.remove([1]) { _, _, _ in
         DispatchQueue.global().async {
             withEventList(0xB0, 64, 127) { held.receive($0, from: 2) { _ in note("down") } }
             pressed.signal()
@@ -733,6 +833,18 @@ func the_app_follows_the_hardware() throws {
     _ = try peak(seconds: 0.1)
     check(sustain() == 1, "a pedal goes down")
 
+    // The panic button, with a key held on a keyboard.
+    let sender = AUMIDISender(unit: units()[0])
+    sender.held.add(1)
+    withEventList(0x90, 48, 90) { sender.held.receive($0, from: 1, forward: sender.send(eventList:)) }
+    sender.allNotesOff()
+    var released: [UInt8] = []
+    sender.held.remove([1]) { _, key, _ in released.append(key) }
+    check(released == [], "the panic button lets go of a keyboard's keys: \(released)")
+    sender.send(status: 0xB0, d1: 64, d2: 127)
+    _ = try peak(seconds: 0.1)
+    check(sustain() == 1, "the pedal is down again")
+
     host.stop()
     check(wait { !engine.isRunning }, "stopped")
     keyboard?.unplug()
@@ -776,6 +888,8 @@ let tests: [(String, () throws -> Void)] = [
     ("released_while_allocated", released_while_allocated),
     ("a_refused_preset_is_kept", a_refused_preset_is_kept),
     ("the_text_outranks_the_preset_number", the_text_outranks_the_preset_number),
+    ("a_number_without_a_preset_is_kept", a_number_without_a_preset_is_kept),
+    ("a_render_leaves_the_next_pianos_notes", a_render_leaves_the_next_pianos_notes),
     ("a_host_cannot_edit_the_presets", a_host_cannot_edit_the_presets),
     (
         "an_observer_can_tear_down_what_it_hears_was_refused",
