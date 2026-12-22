@@ -198,6 +198,12 @@ pub struct Hammer {
     cursor: usize,
     /// Speed of the hardest blow in the pulse, m/s.
     speed: f32,
+    /// What was left of the pulse when the last strike took it over. Kept apart
+    /// from it, because a further strike in the same block replaces that one and
+    /// not the contact both interrupt.
+    outstanding: Vec<f32>,
+    outstanding_len: usize,
+    outstanding_speed: f32,
 }
 
 impl Hammer {
@@ -210,6 +216,9 @@ impl Hammer {
             len: 0,
             cursor: 0,
             speed: 0.0,
+            outstanding: vec![0.0; MAX_PULSE_SAMPLES],
+            outstanding_len: 0,
+            outstanding_speed: 0.0,
         }
     }
 
@@ -243,8 +252,12 @@ impl Hammer {
     /// left of the old pulse runs on under the new one, and the string feels
     /// the larger of the two forces, since there is one hammer.
     pub fn strike(&mut self, velocity: f32) {
-        let (offset, previous) = (self.cursor, self.speed);
-        let tail = if offset > 0 { self.len.saturating_sub(offset) } else { 0 };
+        if self.cursor > 0 {
+            let left = self.cursor.min(self.len)..self.len;
+            self.outstanding_len = left.len();
+            self.outstanding[..left.len()].copy_from_slice(&self.pulse[left]);
+            self.outstanding_speed = self.speed;
+        }
         self.len = 0;
         self.cursor = 0;
         self.speed = 0.0;
@@ -343,22 +356,24 @@ impl Hammer {
                 self.cursor = 0;
                 return;
             }
-            // In place: the tail is read ahead of where the pulse is written.
-            self.pulse[n] = if n < tail {
-                sample.max(self.pulse[offset + n])
-            } else {
-                sample
-            };
+            self.pulse[n] = sample;
             self.len = n + 1;
             if separated {
                 break;
             }
         }
-        if tail > self.len {
-            self.pulse.copy_within(offset + self.len..offset + tail, self.len);
-            self.len = tail;
+        self.speed = velocity;
+        let tail = self.outstanding_len;
+        if tail > 0 {
+            if tail > self.len {
+                self.pulse[self.len..tail].fill(0.0);
+                self.len = tail;
+            }
+            for (f, &old) in self.pulse.iter_mut().zip(&self.outstanding[..tail]) {
+                *f = f.max(old);
+            }
+            self.speed = velocity.max(self.outstanding_speed);
         }
-        self.speed = if tail > 0 { velocity.max(previous) } else { velocity };
     }
 
     /// Speed of the hardest blow whose pulse the string has not had all of, in
@@ -401,6 +416,7 @@ impl Hammer {
 
     /// Abandons any pulse still in flight.
     pub fn reset(&mut self) {
+        self.outstanding_len = 0;
         self.len = 0;
         self.cursor = 0;
         self.una_corda = false;
@@ -571,6 +587,27 @@ mod tests {
                 assert!(want <= ceiling);
             }
         }
+    }
+
+    /// Two harder strikes in one block, both into the same contact: the second
+    /// replaces the first and neither cuts what the string was being given.
+    #[test]
+    fn two_strikes_in_one_block_keep_the_contact_they_interrupt() {
+        const READ: usize = crate::types::BLOCK;
+        let before = struck(28, 80);
+        let alone = struck(28, 100);
+        let mut h = struck(28, 80);
+        h.advance(READ);
+        h.strike_midi(90);
+        h.strike_midi(100);
+        let at = |p: &[f32], n: usize| p.get(n).copied().unwrap_or(0.0);
+        for n in 0..MAX_PULSE_SAMPLES {
+            let want = at(before.pulse(), READ + n).max(at(alone.pulse(), n));
+            assert_eq!(at(h.pulse(), n), want, "sample {n}");
+        }
+        h.advance(MAX_PULSE_SAMPLES);
+        h.strike_midi(100);
+        assert_eq!(h.pulse(), alone.pulse(), "a contact that was over came back");
     }
 
     #[test]

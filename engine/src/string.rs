@@ -102,7 +102,9 @@
 //! [`Voicing`].
 
 use crate::modal::ModalBank;
-use crate::preset::{FalseBeat, StrikeDirection, UnisonField, Voicing, NOMINAL_STRIKE_VELOCITY};
+use crate::preset::{
+    FalseBeat, StrikeDirection, UnisonField, Voicing, MAX_SHARE_TILT, NOMINAL_STRIKE_VELOCITY,
+};
 use crate::resonance::BridgeFilter;
 use crate::types::{
     db_to_amp, velocity_from_midi, BLOCK, MAX_PARTIALS, MAX_PARTIAL_RATIO, MAX_UNISON, SAMPLE_RATE,
@@ -860,11 +862,12 @@ impl PartialSolution {
 /// `d s_j / d tau = s_j - 1` and the mixture is affine in `tau`. The tilt is
 /// taken about the row's mean, which is exactly 1, so the group's total
 /// excitation is the same at every velocity and nothing here is a second
-/// loudness law.
+/// loudness law. A row lopsided enough for the steepest tilt to leave a string
+/// less than nothing tilts by less: a hammer cannot pull.
 ///
-/// The same holds for the strings an una corda blow reaches: they take the
-/// missed string's share, about their own mean, so the hammer's whole force
-/// arrives whichever strings carry it.
+/// The strings an una corda blow reaches take the missed one's share in
+/// proportion to their own, so the hammer's whole force arrives and pushes on
+/// every string it meets — equally where the row gives none of them any.
 fn strike_vector(
     voicing: &Voicing,
     n: usize,
@@ -873,20 +876,28 @@ fn strike_vector(
     out: &mut [Cx; MAX_UNISON],
     tilt: &mut [Cx; MAX_UNISON],
 ) {
-    let missed = struck < n;
     let mean = (0..struck)
         .map(|j| f64::from(voicing.strike_share(j, n)))
         .sum::<f64>()
         / struck as f64;
     let gain_k = gain_k * n as f64 / struck as f64;
+    let share = |j: usize| {
+        let share = f64::from(voicing.strike_share(j, n));
+        match (struck < n, mean > 0.0) {
+            (false, _) => share,
+            (true, true) => share / mean,
+            (true, false) => 1.0,
+        }
+    };
+    let reach = (0..struck)
+        .map(share)
+        .filter(|&s| s < 1.0)
+        .map(|s| s / ((1.0 - s) * f64::from(MAX_SHARE_TILT)))
+        .fold(1.0, f64::min);
     for (j, (slot, dslot)) in out[..n].iter_mut().zip(&mut tilt[..n]).enumerate() {
         if j < struck {
-            let mut share = f64::from(voicing.strike_share(j, n));
-            if missed {
-                share += 1.0 - mean;
-            }
-            *slot = Cx::new(share * gain_k, 0.0);
-            *dslot = Cx::new((share - 1.0) * gain_k, 0.0);
+            *slot = Cx::new(share(j) * gain_k, 0.0);
+            *dslot = Cx::new((share(j) - 1.0) * reach * gain_k, 0.0);
         } else {
             *slot = Cx::ZERO;
             *dslot = Cx::ZERO;
@@ -2672,6 +2683,24 @@ mod tests {
         for (a, b) in full.iter().zip(&s.partial_modes(1)) {
             assert_eq!(a.gain_re, b.gain_re);
             assert_eq!(a.gain_im, b.gain_im);
+        }
+    }
+
+    /// A hammer pushes: whatever valid row the shares come from and however hard
+    /// the tilt leans on it, an una corda blow gives no string less than nothing
+    /// and the strings it meets the whole of its force.
+    #[test]
+    fn a_lopsided_group_is_never_pulled_by_the_hammer() {
+        let mut voicing = preset().voicing;
+        for row in [[0.1, 2.8, 0.1], [0.0, 0.0, 3.0], [2.9, 0.05, 0.05], [1.0, 1.0, 1.0]] {
+            voicing.unison_layout[2].share = row.to_vec();
+            let (mut u, mut d) = ([Cx::ZERO; MAX_UNISON], [Cx::ZERO; MAX_UNISON]);
+            strike_vector(&voicing, 3, 1.0, 2, &mut u, &mut d);
+            for tilt in [-MAX_SHARE_TILT, 0.0, MAX_SHARE_TILT].map(f64::from) {
+                let force = [0, 1, 2].map(|j| u[j].re + tilt * d[j].re);
+                assert!(force.iter().all(|&f| f >= -1.0e-9), "{row:?} at {tilt}: {force:?}");
+                assert!((force.iter().sum::<f64>() - 3.0).abs() < 1.0e-6, "{row:?}: {force:?}");
+            }
         }
     }
 
