@@ -1,0 +1,652 @@
+//  main.swift — regression tests for what a host does to the plugin and what a
+//  machine does to the app: state it cannot read, resets under a render, a
+//  device that changes rate, a keyboard that is unplugged.
+//
+//  `app/test.sh` builds and runs this with `swiftc` alone: no Xcode project, no
+//  registered component, no audio device. Every test runs in a process of its
+//  own, so that one that crashes is one failure.
+//
+//  usage: app-tests [test-name]
+//
+//  SPDX-License-Identifier: MIT
+
+import AVFoundation
+import AudioToolbox
+import CPianoEmulator
+import CoreMIDI
+import Foundation
+
+setvbuf(stdout, nil, _IONBF, 0)
+
+var failures = 0
+func check(_ condition: Bool, _ message: String) {
+    print(condition ? "    ok    \(message)" : "    FAIL  \(message)")
+    if !condition { failures += 1 }
+}
+
+func db(_ x: Float) -> Float { 20 * log10f(max(x, 1e-9)) }
+
+typealias Key = PianoAudioUnit.StateKey
+
+func makeUnit() throws -> PianoAudioUnit {
+    try PianoAudioUnit(componentDescription: PianoIdentity.componentDescription)
+}
+
+/// The plugin's render block, driven the way a host drives it.
+final class Player {
+    let unit: PianoAudioUnit
+    let frames: Int
+    private let block: AUInternalRenderBlock
+    private let buffer: AVAudioPCMBuffer
+    private let events = UnsafeMutablePointer<AURenderEvent>.allocate(capacity: 8)
+    private var pending: [(UInt8, UInt8, UInt8)] = []
+    private var time = 0.0
+
+    init(_ unit: PianoAudioUnit, rate: Double = 48000, frames: Int = 512) throws {
+        self.unit = unit
+        self.frames = frames
+        let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2)!
+        try unit.outputBusses[0].setFormat(format)
+        try unit.allocateRenderResources()
+        block = unit.internalRenderBlock
+        buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames))!
+        buffer.frameLength = AVAudioFrameCount(frames)
+    }
+
+    func midi(_ status: UInt8, _ d1: UInt8, _ d2: UInt8) { pending.append((status, d1, d2)) }
+
+    /// Renders one buffer and returns its peak.
+    @discardableResult
+    func render() -> Float {
+        for (index, data) in pending.enumerated() {
+            var event = AUMIDIEvent()
+            event.eventSampleTime = AUEventSampleTime(time)
+            event.eventType = .MIDI
+            event.length = 3
+            event.data = data
+            events[index].MIDI = event
+            if index > 0 { events[index - 1].head.next = events + index }
+        }
+        var stamp = AudioTimeStamp()
+        stamp.mSampleTime = time
+        stamp.mFlags = .sampleTimeValid
+        var flags = AudioUnitRenderActionFlags()
+        let status = block(
+            &flags, &stamp, AUAudioFrameCount(frames), 0, buffer.mutableAudioBufferList,
+            pending.isEmpty ? nil : UnsafePointer(events), nil)
+        precondition(status == noErr, "the render block returned \(status)")
+        pending = []
+        time += Double(frames)
+        var peak: Float = 0
+        for channel in 0..<2 {
+            for frame in 0..<frames { peak = max(peak, abs(buffer.floatChannelData![channel][frame])) }
+        }
+        return peak
+    }
+
+    /// The peak of the next `seconds`.
+    @discardableResult
+    func render(seconds: Double) -> Float {
+        let buffers = Int(seconds * buffer.format.sampleRate / Double(frames))
+        return (0..<max(buffers, 1)).reduce(0) { peak, _ in max(peak, render()) }
+    }
+}
+
+func presetName(_ state: [String: Any]?) -> String {
+    let text = state?[Key.presetTOML] as? String ?? ""
+    return text.split(separator: "\n").first { $0.hasPrefix("name") }.map(String.init) ?? "none"
+}
+
+/// Turns the main run loop until `condition` holds.
+@discardableResult
+func wait(_ seconds: Double = 60, until condition: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(seconds)
+    while !condition() {
+        guard Date() < deadline else { return false }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    return true
+}
+
+// MARK: - the audio unit
+
+func released_while_allocated() throws {
+    for allocated in [true, false] {
+        try autoreleasepool {
+            let unit = try makeUnit()
+            if allocated {
+                try Player(unit).render()
+                unit.currentPreset = unit.factoryPresets?[2]
+            }
+        }
+    }
+    check(true, "a unit released with its render resources allocated goes away quietly")
+}
+
+func a_refused_preset_is_kept() throws {
+    let saver = try makeUnit()
+    saver.currentPreset = saver.factoryPresets?[1]
+    var saved = saver.fullState!
+    let original = "field_from_the_future = 1.0\n" + (saved[Key.presetTOML] as! String)
+    saved[Key.presetTOML] = original
+    // From a version with more factory presets, too.
+    saved[Key.factoryPresetNumber] = 40
+
+    for live in [true, false] {
+        print("    -- restored \(live ? "while playing" : "before the first allocation")")
+        let unit = try makeUnit()
+        let player: Player
+        if live {
+            player = try Player(unit)
+            unit.currentPreset = unit.factoryPresets?[2]
+            player.midi(0x90, 60, 100)
+            player.render(seconds: 0.1)
+            unit.fullState = saved
+            check(player.render() > 0.001, "the note that was sounding still sounds")
+        } else {
+            unit.fullState = saved
+            player = try Player(unit)
+        }
+        for round in ["restored", "allocated again"] {
+            check(
+                unit.fullState?[Key.presetTOML] as? String == original,
+                "\(round): the state still carries the text it was given")
+            check(
+                unit.fullState?[Key.factoryPresetNumber] as? Int == 40,
+                "\(round): and the preset number")
+            check(unit.currentPreset == nil, "\(round): no preset is named as the one playing")
+            check(
+                unit.presetError?.contains("field_from_the_future") == true,
+                "\(round): the error names the field: \(unit.presetError ?? "nil")")
+            unit.deallocateRenderResources()
+            try unit.allocateRenderResources()
+        }
+        player.midi(0x90, 60, 100)
+        check(player.render(seconds: 0.2) > 0.001, "a piano plays meanwhile")
+
+        unit.currentPreset = unit.factoryPresets?[0]
+        check(
+            unit.presetError == nil && unit.currentPreset?.number == 0
+                && presetName(unit.fullState) == "name = \"default\"",
+            "choosing another preset replaces it")
+    }
+}
+
+func a_newer_state_is_kept() throws {
+    let unit = try makeUnit()
+    let player = try Player(unit)
+    var newer = unit.fullState!
+    newer[Key.schemaVersion] = PianoAudioUnit.stateSchemaVersion + 1
+    newer["pianoEmulator.somethingNew"] = "kept"
+    unit.fullState = newer
+    unit.deallocateRenderResources()
+    try unit.allocateRenderResources()
+    check(
+        NSDictionary(dictionary: unit.fullState ?? [:]).isEqual(to: newer),
+        "a state of a newer schema is returned whole")
+    check(unit.presetError != nil && unit.currentPreset == nil, "and reported")
+    player.midi(0x90, 60, 100)
+    check(player.render(seconds: 0.2) > 0.001, "a piano plays meanwhile")
+    unit.currentPreset = unit.factoryPresets?[2]
+    check(
+        unit.presetError == nil && presetName(unit.fullState) == "name = \"felt-intimate\"",
+        "choosing another preset replaces it")
+}
+
+func the_current_preset_is_the_one_playing() throws {
+    let unit = try makeUnit()
+    unit.fullState = [Key.schemaVersion: 1, Key.factoryPresetNumber: 3]
+    check(
+        unit.currentPreset?.number == 3
+            && presetName(unit.fullState) == "name = \"vintage-honkytonk\"",
+        "a state with only a preset number loads that preset")
+
+    unit.currentPreset = unit.factoryPresets?[2]
+    let mine = AUAudioUnitPreset()
+    mine.number = -1
+    mine.name = "Mine"
+    // The base class's file, without the file.
+    let file = unit.fullState!
+    let read: @convention(block) (AUAudioUnit, AUAudioUnitPreset, UnsafeMutableRawPointer?)
+        -> NSDictionary = { _, _, _ in file as NSDictionary }
+    class_replaceMethod(
+        PianoAudioUnit.self, NSSelectorFromString("presetStateFor:error:"),
+        imp_implementationWithBlock(read), "@@:@^@")
+    unit.currentPreset = unit.factoryPresets?[0]
+    unit.currentPreset = mine
+    check(
+        presetName(unit.fullState) == "name = \"felt-intimate\"", "a user preset brings its text")
+    check(
+        unit.currentPreset?.number == -1 && unit.currentPreset?.name == mine.name,
+        "and is the current preset, not the factory one it was made from "
+            + "(\(unit.currentPreset?.name ?? "nil"))")
+}
+
+/// A host may call `reset()` from any thread while a render is running. When
+/// `pe_reset` ran beside it, this peaked at up to +6 dBFS, past the limiter.
+func a_reset_does_not_race_the_render() throws {
+    let player = try Player(makeUnit(), rate: 44100)
+    let stop = NSLock()
+    stop.lock()
+    let stopped = DispatchSemaphore(value: 0)
+    var resets = 0
+    Thread {
+        while !stop.try() {
+            player.unit.reset()
+            resets += 1
+            usleep(100)
+        }
+        stopped.signal()
+    }.start()
+    var peak: Float = 0
+    for block in 0..<6000 {
+        player.midi(0x90, UInt8(40 + block % 40), 100)
+        peak = max(peak, player.render())
+    }
+    stop.unlock()
+    stopped.wait()
+    check(
+        peak.isFinite && peak < 1,
+        String(format: "peak %+.1f dBFS over %d resets", db(peak), resets))
+    player.unit.deallocateRenderResources()
+}
+
+func a_reset_silences_the_next_render() throws {
+    for rate in [48000.0, 44100.0] {
+        let player = try Player(makeUnit(), rate: rate, frames: 300)
+        player.midi(0xB0, 64, 127)
+        player.midi(0x90, 48, 110)
+        player.render(seconds: 0.3)
+        player.unit.post(MIDITranslation.event(MIDITranslation.Kind.noteOn, key: 72, vel: 110))
+        player.unit.reset()
+        check(player.unit.activeVoices == 0, "\(Int(rate)) Hz: the voice meter drops at once")
+        let peak = player.render(seconds: 0.2)
+        check(peak == 0, "\(Int(rate)) Hz: silence from the first sample, peak \(db(peak)) dBFS")
+        check(player.unit.appliedParameters[0] == 1, "\(Int(rate)) Hz: the held pedal stays down")
+        player.midi(0x90, 48, 110)
+        check(player.render(seconds: 0.2) > 0.001, "\(Int(rate)) Hz: and it plays again")
+    }
+}
+
+/// The plugin's own keyboard posts on the main thread.
+func the_keyboard_is_not_blocked_by_a_preset_build() throws {
+    let unit = try makeUnit()
+    let player = try Player(unit)
+    let preset = unit.factoryPresets![1]
+    let done = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        unit.currentPreset = preset
+        done.signal()
+    }
+    // Every post counted here started *and* returned during the build.
+    var during = 0
+    while done.wait(timeout: .now()) == .timedOut {
+        let building = unit.currentPreset?.number == 1
+        unit.post(MIDITranslation.event(MIDITranslation.Kind.sustain, value: 0.5))
+        player.render()
+        if building { during += 1 }
+    }
+    check(during > 5, "\(during) notes and renders went through while the preset was built")
+    player.render()
+    check(
+        player.unit.appliedParameters[0] == 0.5 && unit.currentPreset?.number == 1,
+        "and the new instrument has their pedal")
+}
+
+func the_last_of_two_selections_wins() throws {
+    let unit = try makeUnit()
+    let player = try Player(unit)
+    let group = DispatchGroup()
+    for number in [5, 6, 1, 4] {
+        DispatchQueue.global().async(group: group) { unit.currentPreset = unit.factoryPresets?[number] }
+        usleep(20_000)
+    }
+    unit.deallocateRenderResources()
+    try unit.allocateRenderResources()
+    group.wait()
+    let number = unit.currentPreset!.number
+    check(
+        presetName(unit.fullState) == "name = \"\(PresetLibrary.presets[number].resource)\"",
+        "the name and the instrument agree (\(number), \(presetName(unit.fullState)))")
+    player.midi(0x90, 60, 100)
+    check(player.render(seconds: 0.2) > 0.001, "and it plays")
+}
+
+func cc121_lifts_the_pedals() throws {
+    let player = try Player(makeUnit())
+    let status: UInt32 = 0xB0
+    let words: [(String, [UInt32])] = [
+        ("MIDI 1.0 UMP", [0x2 << 28 | status << 16 | 121 << 8]),
+        ("MIDI 2.0 UMP", [0x4 << 28 | status << 16 | 121 << 8, 0]),
+    ]
+    for (name, words) in words {
+        var lifted: Set<UInt32> = []
+        MIDITranslation.parseUMP(words, count: words.count) {
+            if $0.value == 0 { lifted.insert($0.kind) }
+        }
+        let pedals: Set = [
+            MIDITranslation.Kind.sustain, MIDITranslation.Kind.sostenuto,
+            MIDITranslation.Kind.unaCorda,
+        ]
+        check(lifted == pedals, "\(name): CC 121 lifts all three pedals")
+    }
+    player.midi(0x90, 60, 100)
+    for pedal: UInt8 in [64, 66, 67] { player.midi(0xB0, pedal, 127) }
+    player.render()
+    let down = player.unit.appliedParameters.prefix(3)
+    player.midi(0xB0, 121, 0)
+    player.render()
+    check(
+        down.allSatisfy { $0 == 1 } && player.unit.appliedParameters.prefix(3).allSatisfy { $0 == 0 },
+        "in the render block: \(Array(down)) → \(player.unit.appliedParameters.prefix(3))")
+    check(player.render(seconds: 0.2) > 0.001, "and leaves the held key sounding")
+}
+
+func the_tail_outlasts_the_strings() throws {
+    for preset in PresetLibrary.presets.indices {
+        let unit = try makeUnit()
+        unit.currentPreset = unit.factoryPresets?[preset]
+        let player = try Player(unit)
+        player.midi(0xB0, 64, 127)
+        for key: UInt8 in [24, 36, 43, 48] { player.midi(0x90, key, 127) }
+        let peak = player.render(seconds: 0.5)
+        var levels: [String] = []
+        var last: Float = 0
+        var elapsed = 0.5
+        while elapsed < max(unit.tailTime, 0.5) {
+            last = player.render(seconds: 1)
+            elapsed += 1
+            if Int(elapsed) % 5 == 0 { levels.append(String(format: "%.0f", db(last))) }
+        }
+        check(
+            db(last) < db(peak) - 50,
+            "\(PresetLibrary.presets[preset].resource): pedalled ff bass peaks at "
+                + String(format: "%.0f dBFS, every 5 s ", db(peak)) + levels.joined(separator: " "))
+    }
+}
+
+func the_factory_presets_are_all_there() throws {
+    // A saved project holds the number.
+    let numbers = [
+        "default", "salamander-c5", "felt-intimate", "vintage-honkytonk", "bright-stage",
+        "concert-grand-d", "upright-parlour",
+    ]
+    check(
+        PresetLibrary.presets.map(\.resource) == numbers, "the numbers mean what they always meant")
+    let attribution = try String(
+        contentsOf: PresetLibrary.bundle.url(forResource: "ATTRIBUTION", withExtension: "md")!,
+        encoding: .utf8)
+    for (number, preset) in PresetLibrary.presets.enumerated() {
+        let unit = try makeUnit()
+        unit.currentPreset = unit.factoryPresets?[number]
+        try unit.allocateRenderResources()
+        check(
+            unit.presetError == nil && unit.currentPreset?.number == number
+                && presetName(unit.fullState) == "name = \"\(preset.resource)\"",
+            "\(number) \(preset.name) loads")
+        let measured = attribution.contains("## `presets/\(preset.resource).toml`")
+        check(measured == (preset.credit != nil), "and is credited if its licence is in ATTRIBUTION.md")
+    }
+}
+
+// MARK: - the app
+
+/// One MIDI 1.0 message in an event list.
+func withEventList(
+    _ status: UInt8, _ d1: UInt8, _ d2: UInt8, _ body: (UnsafePointer<MIDIEventList>) -> Void
+) {
+    var list = MIDIEventList()
+    var word: UInt32 = 0x2 << 28 | UInt32(status) << 16 | UInt32(d1) << 8 | UInt32(d2)
+    let packet = MIDIEventListInit(&list, ._1_0)
+    _ = MIDIEventListAdd(&list, MemoryLayout<MIDIEventList>.size, packet, 0, 1, &word)
+    body(&list)
+}
+
+func a_source_that_leaves_lets_go() throws {
+    let held = HeldBySource()
+    var forwarded = 0
+    func send(_ source: MIDIEndpointRef, _ status: UInt8, _ d1: UInt8, _ d2: UInt8) {
+        withEventList(status, d1, d2) { held.receive($0, from: source) { _ in forwarded += 1 } }
+    }
+    func text(_ messages: [(status: UInt8, d1: UInt8, d2: UInt8)]) -> [String] {
+        messages.map { "\($0.status) \($0.d1) \($0.d2)" }
+    }
+    held.add(1)
+    held.add(2)
+    for (status, d1, d2): (UInt8, UInt8, UInt8) in [
+        (0x90, 60, 90), (0x90, 62, 90), (0x90, 64, 90), (0x80, 64, 64), (0x90, 65, 90),
+        (0x90, 65, 0), (0xB0, 64, 127), (0xB0, 66, 127), (0xB0, 66, 0), (0xB0, 67, 127),
+    ] { send(1, status, d1, d2) }
+    send(2, 0x90, 62, 90)
+    send(2, 0xB0, 67, 127)
+    check(forwarded == 12, "every list goes through (\(forwarded))")
+    let first = text(held.remove(1))
+    check(first == ["128 60 64", "176 64 0"], "only what no other source holds: \(first)")
+    send(1, 0x90, 70, 90)
+    check(forwarded == 12, "and nothing it sent is heard after that")
+    let second = text(held.remove(2))
+    check(second == ["128 62 64", "176 67 0"], "the last source lets go of the rest: \(second)")
+}
+
+/// A MIDI source of our own, as a keyboard would be. `nil` where there is no
+/// Core MIDI server, as in a session without a window server.
+final class Keyboard {
+    private var client = MIDIClientRef()
+    private var source = MIDIEndpointRef()
+
+    init?(_ name: String) {
+        guard MIDIClientCreateWithBlock(name as CFString, &client, nil) == noErr,
+            MIDISourceCreateWithProtocol(client, name as CFString, ._1_0, &source) == noErr
+        else {
+            print("    SKIP  no Core MIDI here: a real source could not be made")
+            return nil
+        }
+    }
+
+    func send(_ status: UInt8, _ d1: UInt8, _ d2: UInt8) {
+        withEventList(status, d1, d2) { _ = MIDIReceivedEventList(source, $0) }
+    }
+
+    func unplug() {
+        MIDIEndpointDispose(source)
+        MIDIClientDispose(client)
+    }
+}
+
+func an_unplugged_keyboard_lets_go() throws {
+    guard let staying = Keyboard("app-tests staying"),
+        let leaving = Keyboard("app-tests leaving")
+    else { return }
+    let input = MIDIInput()
+    var names: [String] = []
+    var received = 0
+    var released: [String] = []
+    input.onSourcesChanged = { names = $0 }
+    input.onEventList = { _ in DispatchQueue.main.async { received += 1 } }
+    input.onRelease = { released.append("\($0) \($1) \($2)") }
+    input.start()
+    check(
+        wait { names.contains("app-tests staying") && names.contains("app-tests leaving") },
+        "both keyboards are found")
+    leaving.send(0x90, 60, 90)
+    leaving.send(0x90, 62, 90)
+    leaving.send(0x90, 64, 90)
+    leaving.send(0x80, 64, 64)
+    leaving.send(0xB0, 64, 127)
+    leaving.send(0xB0, 67, 127)
+    staying.send(0x90, 62, 90)
+    staying.send(0xB0, 67, 127)
+    check(wait { received == 8 }, "and heard (\(received) lists)")
+    leaving.unplug()
+    check(wait { !names.contains("app-tests leaving") }, "one goes away")
+    check(
+        released == ["128 60 64", "176 64 0"],
+        "what only it held is released: \(released)")
+    released = []
+    input.stop()
+    check(
+        Set(released) == ["128 62 64", "176 67 0"], "and the rest when MIDI stops: \(released)")
+
+    received = 0
+    input.start()
+    staying.send(0x90, 70, 90)
+    check(wait { received == 1 }, "started again, it hears the keyboard again")
+    input.stop()
+    staying.unplug()
+}
+
+@MainActor
+func the_app_follows_the_hardware() throws {
+    // A component of our own, so that an installed appex is not what answers.
+    var description = PianoIdentity.componentDescription
+    description.componentSubType = 0x5465_7374
+    let engine = AVAudioEngine()
+    func output(_ rate: Double) throws {
+        engine.stop()
+        try engine.enableManualRenderingMode(
+            .offline, format: AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2)!,
+            maximumFrameCount: 512)
+    }
+    func peak(seconds: Double) throws -> Float {
+        let format = engine.manualRenderingFormat
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 512)!
+        var peak: Float = 0
+        for _ in 0..<Int(seconds * format.sampleRate / 512) {
+            _ = try engine.renderOffline(512, to: buffer)
+            for frame in 0..<512 { peak = max(peak, abs(buffer.floatChannelData![0][frame])) }
+        }
+        return peak
+    }
+    func units() -> [AVAudioUnit] {
+        engine.attachedNodes.compactMap { $0 as? AVAudioUnit }
+            .filter { $0.auAudioUnit is PianoAudioUnit }
+    }
+    func rates() -> String {
+        let unit = units().first?.auAudioUnit as? PianoAudioUnit
+        return "bus \(unit?.outputBusses[0].format.sampleRate ?? 0), "
+            + "engine \(unit?.engineHostSampleRate ?? 0)"
+    }
+
+    try output(44100)
+    let host = AudioHost(engine: engine, description: description)
+    host.start()
+    host.start()  // a second window
+    check(wait { host.controller != nil }, "the app starts: \(host.statusLine)")
+    wait(2) { false }
+    check(units().count == 1, "started twice, it has one piano (\(units().count))")
+    check(rates() == "bus 44100.0, engine 44100.0", "at the hardware's rate: \(rates())")
+    check(host.statusLine.hasPrefix("44100 Hz — boundary-resampled"), host.statusLine)
+
+    for rate in [96000.0, 48000.0] {
+        try output(rate)
+        // Twice, as a device change does.
+        for _ in 0..<2 {
+            NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: engine)
+        }
+        let expected = "bus \(rate), engine \(rate)"
+        check(
+            wait(20) { engine.isRunning && rates() == expected },
+            "the output changes to \(Int(rate)) Hz: \(rates()), running \(engine.isRunning)")
+        guard engine.isRunning else { return }
+        wait(1) { host.statusLine.hasPrefix("\(Int(rate)) Hz") }
+        check(host.statusLine.hasPrefix("\(Int(rate)) Hz"), host.statusLine)
+        host.controller?.noteOn(key: 60, velocity: 100)
+        let level = try peak(seconds: 0.3)
+        check(level > 0.001, String(format: "and a key still sounds (%.0f dBFS)", db(level)))
+        check(units().count == 1, "still one piano")
+    }
+
+    let keyboard = Keyboard("app-tests pedal")
+    if let keyboard {
+        check(wait { host.midiSources.contains("app-tests pedal") }, "a keyboard is plugged in")
+        keyboard.send(0xB0, 64, 127)
+        wait(1) { false }
+        _ = try peak(seconds: 0.1)
+        host.controller?.readParameters()
+        check(host.controller?.sustain == 1, "its pedal goes down")
+    }
+
+    host.stop()
+    check(wait { !engine.isRunning }, "stopped")
+    keyboard?.unplug()
+    host.start()
+    check(wait(20) { engine.isRunning }, "and started again")
+    wait(1) { false }
+    _ = try peak(seconds: 0.1)
+    host.controller?.readParameters()
+    check(host.controller?.sustain == 0, "with the pedal up")
+    host.controller?.noteOn(key: 60, velocity: 100)
+    check(try peak(seconds: 0.3) > 0.001 && units().count == 1, "the same piano plays")
+    host.stop()
+    wait(1) { false }
+}
+
+/// The view model follows a state restored under it.
+@MainActor
+func the_window_shows_a_refused_state() throws {
+    let unit = try makeUnit()
+    let controller = PianoController(audioUnit: unit)
+    check(controller.presetNumber == 0 && controller.presetError == nil, "the default is shown")
+    var state = unit.fullState!
+    state[Key.factoryPresetNumber] = 1
+    state[Key.presetTOML] = "nonsense = 1\n"
+    unit.fullState = state
+    try unit.allocateRenderResources()
+    check(
+        wait(5) { controller.presetError != nil } && controller.presetNumber == nil,
+        "a refused state: \(controller.presetError ?? "nil")")
+    check(unit.fullState?[Key.presetTOML] as? String == "nonsense = 1\n", "showing it changed nothing")
+    controller.presetNumber = 0
+    check(
+        wait(20) { unit.currentPreset?.number == 0 && controller.presetError == nil },
+        "choosing the default again clears it")
+}
+
+// MARK: - running them
+
+let tests: [(String, () throws -> Void)] = [
+    ("released_while_allocated", released_while_allocated),
+    ("a_refused_preset_is_kept", a_refused_preset_is_kept),
+    ("a_newer_state_is_kept", a_newer_state_is_kept),
+    ("the_current_preset_is_the_one_playing", the_current_preset_is_the_one_playing),
+    ("a_reset_does_not_race_the_render", a_reset_does_not_race_the_render),
+    ("a_reset_silences_the_next_render", a_reset_silences_the_next_render),
+    ("the_keyboard_is_not_blocked_by_a_preset_build", the_keyboard_is_not_blocked_by_a_preset_build),
+    ("the_last_of_two_selections_wins", the_last_of_two_selections_wins),
+    ("cc121_lifts_the_pedals", cc121_lifts_the_pedals),
+    ("the_tail_outlasts_the_strings", the_tail_outlasts_the_strings),
+    ("the_factory_presets_are_all_there", the_factory_presets_are_all_there),
+    ("a_source_that_leaves_lets_go", a_source_that_leaves_lets_go),
+    ("an_unplugged_keyboard_lets_go", an_unplugged_keyboard_lets_go),
+    ("the_app_follows_the_hardware", { try MainActor.assumeIsolated(the_app_follows_the_hardware) }),
+    (
+        "the_window_shows_a_refused_state",
+        { try MainActor.assumeIsolated(the_window_shows_a_refused_state) }
+    ),
+]
+
+if let name = CommandLine.arguments.dropFirst().first {
+    guard let test = tests.first(where: { $0.0 == name }) else {
+        print("no test \(name); there are \(tests.map(\.0))")
+        exit(2)
+    }
+    do { try test.1() } catch { check(false, "threw \(error)") }
+    exit(failures == 0 ? 0 : 1)
+}
+var failed: [String] = []
+for (name, _) in tests {
+    print("  \(name)")
+    let child = Process()
+    child.executableURL = Bundle.main.executableURL
+    child.arguments = [name]
+    try child.run()
+    child.waitUntilExit()
+    if child.terminationStatus != 0 || child.terminationReason != .exit {
+        if child.terminationReason != .exit {
+            print("    FAIL  killed by signal \(child.terminationStatus)")
+        }
+        failed.append(name)
+    }
+}
+print(failed.isEmpty ? "all \(tests.count) passed" : "\(failed.count) failed: \(failed)")
+exit(failed.isEmpty ? 0 : 1)

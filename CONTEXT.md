@@ -55,7 +55,8 @@ instrument. MIT, free, open source; App Store via AUv3 planned
   on-screen keyboard and a meter. Both link `target/dist/libpiano_emulator_ffi.a`
   through a module map over the committed header. `app/Shared/` is the code both
   use; `app/ParityHarness/` renders the benchmark phrase through the AU's own
-  render block with no GUI and hashes it. `app/build.sh` is the whole build
+  render block with no GUI and hashes it, `app/test.sh` runs the Swift tests with
+  `swiftc` alone. `app/build.sh` is the whole build
   (cargo → XcodeGen → xcodebuild → harness); `app/PianoEmulator.xcodeproj`,
   `app/.build/` and `app/build/` are generated and gitignored. D426-432.
 - `presets/`, `data/` (gitignored, fetch scripts checked in), `renders/`
@@ -672,9 +673,8 @@ hardware.
 AUv3 and the standalone both build headlessly from `app/build.sh`; `auval -v
 aumu Pemu KsNi` is green with **no warnings**, out of process, 11 kHz to
 192 kHz; and the AU renders the benchmark phrase **sample for sample** with the
-C harness of D383 — md5 `f0fcb07999c00ca60110cd537de8f09e` on
-`presets/default.toml`, `e13cd0ac9d367126ca7bf2b64b147e04` on the measured one,
-at every host buffer that is a multiple of the engine's 128-frame block. Still
+C harness of D383 (`app/parity.sh` compares the two in one run) at every host
+buffer that is a multiple of the engine's 128-frame block. Still
 open: **sub-block note-on offsets in `engine/`**, which is the other half of
 M2's own scope and the reason a DAW's grid still meets D55's 2.7 ms
 quantisation; the four host smoke tests (Logic, GarageBand, Live, Reaper) that
