@@ -58,6 +58,18 @@ final class Player {
     /// Renders one buffer and returns its peak.
     @discardableResult
     func render() -> Float {
+        var stamp = self.stamp
+        return render(at: &stamp)
+    }
+
+    var stamp: AudioTimeStamp {
+        var stamp = AudioTimeStamp()
+        stamp.mSampleTime = time
+        stamp.mFlags = .sampleTimeValid
+        return stamp
+    }
+
+    func render(at stamp: UnsafePointer<AudioTimeStamp>) -> Float {
         for (index, data) in pending.enumerated() {
             var event = AUMIDIEvent()
             event.eventSampleTime = AUEventSampleTime(time)
@@ -67,12 +79,9 @@ final class Player {
             events[index].MIDI = event
             if index > 0 { events[index - 1].head.next = events + index }
         }
-        var stamp = AudioTimeStamp()
-        stamp.mSampleTime = time
-        stamp.mFlags = .sampleTimeValid
         var flags = AudioUnitRenderActionFlags()
         let status = block(
-            &flags, &stamp, AUAudioFrameCount(frames), 0, buffer.mutableAudioBufferList,
+            &flags, stamp, AUAudioFrameCount(frames), 0, buffer.mutableAudioBufferList,
             pending.isEmpty ? nil : UnsafePointer(events), nil)
         precondition(status == noErr, "the render block returned \(status)")
         pending = []
@@ -232,33 +241,130 @@ func a_number_without_a_preset_is_kept() throws {
     }
 }
 
-/// A preset is replaced, and a key pressed on the new piano, while a render of
-/// the old one is under way.
-func a_render_leaves_the_next_pianos_notes() throws {
-    let state = UnsafeMutablePointer<pe_render_state>.allocate(capacity: 1)
-    defer { state.deallocate() }
-    pe_state_init(state)
-    let (old, new) = (UnsafeMutableRawPointer(bitPattern: 16), UnsafeMutableRawPointer(bitPattern: 32))
-    var event = pe_event_t()
-    event.kind = MIDITranslation.Kind.noteOn
-    event.key = 60
-    var taken = pe_event_t()
+/// What was posted to the piano that was replaced goes with it.
+func the_new_piano_starts_with_an_empty_queue() throws {
+    let unit = try makeUnit()
+    let player = try Player(unit)
+    let press = MIDITranslation.event(MIDITranslation.Kind.noteOn, key: 60, vel: 100)
+    let release = MIDITranslation.event(MIDITranslation.Kind.noteOff, key: 60, vel: 64)
+    unit.post(press)
+    unit.currentPreset = unit.factoryPresets?[2]
+    let old = player.render(seconds: 0.5)
+    check(old == 0, "a key pressed on the old piano is not heard on the new: \(db(old)) dBFS")
 
-    pe_state_set_engine(state, old)
-    check(pe_state_post(state, event), "a note for the old piano")
-    let epoch = pe_state_post_epoch(state)
-    let engine = pe_state_engine(state)
-    pe_state_set_engine(state, new)
-    event.key = 61
-    check(pe_state_post(state, event), "and one for the new")
+    var queued = 0
+    while queued < 1023, unit.post(press) { queued += 1 }
+    unit.currentPreset = unit.factoryPresets?[0]
     check(
-        engine == old && pe_state_take_posted(state, epoch, &taken) && taken.key == 60,
-        "the render under way takes the first")
-    check(!pe_state_take_posted(state, epoch, &taken), "and leaves the second")
-    let next = pe_state_post_epoch(state)
-    check(
-        pe_state_engine(state) == new && pe_state_take_posted(state, next, &taken) && taken.key == 61,
-        "which the next render plays on the new piano")
+        queued == 1023 && unit.post(press) && unit.post(release),
+        "a key pressed on the new piano is let go of, however many waited for the old")
+    check(player.render(seconds: 0.2) > 0.001, "it sounds")
+    player.render(seconds: 1.4)
+    let late = player.render(seconds: 0.2)
+    check(late < 0.001, "and is damped: \(db(late)) dBFS")
+}
+
+/// Stops a render in the middle: the time stamp it is given is in a page that
+/// cannot be read until `during` has run. The render block reads the time after
+/// it has its engine and before it plays what was posted.
+var renderStopped = DispatchSemaphore(value: 0)
+var renderMayGoOn = DispatchSemaphore(value: 0)
+func interrupt(_ player: Player, during: () -> Void) -> Float {
+    let size = Int(getpagesize())
+    let page = mmap(nil, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)!
+    defer { munmap(page, size) }
+    let stamp = page.bindMemory(to: AudioTimeStamp.self, capacity: 1)
+    stamp.pointee = player.stamp
+    let handler: @convention(c) (Int32) -> Void = { _ in
+        renderStopped.signal()
+        renderMayGoOn.wait()
+    }
+    let previous = [SIGBUS, SIGSEGV].map { ($0, signal($0, handler)) }
+    defer { for (number, action) in previous { signal(number, action) } }
+    mprotect(page, size, PROT_NONE)
+    var peak: Float = 0
+    let done = DispatchSemaphore(value: 0)
+    Thread {
+        peak = player.render(at: stamp)
+        done.signal()
+    }.start()
+    renderStopped.wait()
+    during()
+    mprotect(page, size, PROT_READ)
+    renderMayGoOn.signal()
+    done.wait()
+    return peak
+}
+
+/// A preset is replaced, or the piano reset, and a key pressed, while a render
+/// is under way.
+func a_render_leaves_what_comes_after_it() throws {
+    let unit = try makeUnit()
+    let player = try Player(unit)
+    player.render()
+    let press = MIDITranslation.event(MIDITranslation.Kind.noteOn, key: 60, vel: 100)
+    let changes: [(String, () -> Void)] = [
+        ("a new preset", { unit.currentPreset = unit.factoryPresets?[2] }),
+        ("a reset", { unit.reset() }),
+        ("a reset of a full queue", {
+            while unit.post(press) {}
+            unit.reset()
+        }),
+    ]
+    for (name, change) in changes {
+        unit.reset()
+        player.render()
+        let under = interrupt(player) {
+            change()
+            check(unit.post(press), "\(name): the key is taken")
+        }
+        check(under == 0, "\(name): the render under way does not play it: \(db(under)) dBFS")
+        let next = player.render(seconds: 0.3)
+        check(next > 0.001, "\(name): the next one does: \(db(next)) dBFS")
+    }
+}
+
+/// A state that cannot be read arrives while a preset is being built.
+func a_refused_state_stops_the_build_before_it() throws {
+    let unreadable: [(String, [String: Any])] = [
+        ("a newer schema", [Key.schemaVersion: 2]),
+        ("a number without a preset", [Key.schemaVersion: 1, Key.factoryPresetNumber: 40]),
+        ("a text no engine takes", [Key.schemaVersion: 1, Key.presetTOML: "nonsense = 1\n"]),
+    ]
+    for (name, state) in unreadable {
+        let unit = try makeUnit()
+        let player = try Player(unit)
+        unit.currentPreset = unit.factoryPresets?[4]
+        player.midi(0x90, 48, 110)
+        player.render(seconds: 0.2)
+        // The first notification comes before the build it announces.
+        var nested = false
+        let observation = unit.observe(\.presetError) { unit, _ in
+            guard !nested else { return }
+            nested = true
+            unit.fullState = state
+        }
+        unit.currentPreset = unit.factoryPresets?[2]
+        observation.invalidate()
+        let peak = player.render()
+        check(nested && peak > 0.001, "\(name): the note sounding is not cut: \(db(peak)) dBFS")
+        check(
+            unit.presetError != nil && unit.currentPreset == nil
+                && NSDictionary(dictionary: state).allSatisfy {
+                    (unit.fullState?[$0.key as! String] as? NSObject) == ($0.value as! NSObject)
+                }, "\(name): the state is kept and reported")
+
+        // The same piano after a new allocation: felt-intimate would differ.
+        unit.deallocateRenderResources()
+        try unit.allocateRenderResources()
+        player.midi(0x90, 48, 110)
+        let again = player.render(seconds: 0.2)
+        let reference = try makeUnit()
+        reference.currentPreset = reference.factoryPresets?[4]
+        let bright = try Player(reference)
+        bright.midi(0x90, 48, 110)
+        check(again == bright.render(seconds: 0.2), "\(name): bright-stage is what plays on")
+    }
 }
 
 /// `AUAudioUnitPreset` is mutable, and the host has ours.
@@ -639,6 +745,23 @@ func a_source_that_leaves_lets_go() throws {
     check(together == ["128 50 64", "176 64 20"], "two at once: \(together)")
     _ = remove(1)
 
+    // The pedal on screen is a source too: moved last, it stays where it is.
+    held.add(1)
+    held.add(2)
+    send(1, 0xB0, 64, 127)
+    send(2, 0xB0, 64, 32)
+    held.panelMoves(64, to: 0)
+    let screen = remove(2)
+    check(screen == [], "the pedal lifted on screen stays up: \(screen)")
+    held.add(2)
+    held.panelMoves(64, to: 0.5)
+    send(2, 0xB0, 64, 127)
+    let back = remove(2)
+    check(back == ["176 64 64"], "or goes back to where it was put: \(back)")
+    check(held.sources == [1], "and it is no keyboard: \(held.sources)")
+    held.releaseAll {}
+    _ = remove(1)
+
     // The panic button lets go for every source.
     held.add(1)
     held.add(2)
@@ -841,6 +964,23 @@ func the_app_follows_the_hardware() throws {
     var released: [UInt8] = []
     sender.held.remove([1]) { _, key, _ in released.append(key) }
     check(released == [], "the panic button lets go of a keyboard's keys: \(released)")
+
+    // The pedal on screen, moved after two keyboards' pedals; one is unplugged.
+    let held = (host.controller!.noteSink as! AUMIDISender).held
+    for (source, position): (MIDIEndpointRef, UInt8) in [(1, 127), (2, 32)] {
+        held.add(source)
+        withEventList(0xB0, 64, position) {
+            held.receive($0, from: source, forward: sender.send(eventList:))
+        }
+    }
+    _ = try peak(seconds: 0.1)
+    host.controller!.readParameters()
+    host.controller!.sustain = 0
+    held.remove([2], release: sender.send)
+    _ = try peak(seconds: 0.1)
+    check(sustain() == 0, "the pedal lifted on screen stays up when a keyboard leaves")
+    held.remove([1], release: sender.send)
+
     sender.send(status: 0xB0, d1: 64, d2: 127)
     _ = try peak(seconds: 0.1)
     check(sustain() == 1, "the pedal is down again")
@@ -889,7 +1029,9 @@ let tests: [(String, () throws -> Void)] = [
     ("a_refused_preset_is_kept", a_refused_preset_is_kept),
     ("the_text_outranks_the_preset_number", the_text_outranks_the_preset_number),
     ("a_number_without_a_preset_is_kept", a_number_without_a_preset_is_kept),
-    ("a_render_leaves_the_next_pianos_notes", a_render_leaves_the_next_pianos_notes),
+    ("the_new_piano_starts_with_an_empty_queue", the_new_piano_starts_with_an_empty_queue),
+    ("a_render_leaves_what_comes_after_it", a_render_leaves_what_comes_after_it),
+    ("a_refused_state_stops_the_build_before_it", a_refused_state_stops_the_build_before_it),
     ("a_host_cannot_edit_the_presets", a_host_cannot_edit_the_presets),
     (
         "an_observer_can_tear_down_what_it_hears_was_refused",

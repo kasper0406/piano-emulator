@@ -150,7 +150,9 @@ enum SMFReader {
                     d2 = bytes[cursor]
                     cursor += 1
                 }
-                // `midi.rs::translate`, byte for byte with `render.c`'s copy.
+                // `midi.rs::translate`. `render.c`'s copy differs in one message:
+                // it ignores CC 121, which here lifts the three pedals, so a
+                // file with one has no parity.
                 MIDITranslation.fromMIDI1(statusByte: status, d1: d1, d2: d2) {
                     events.append(TimedEvent(tick: tick, order: 0, event: $0))
                 }

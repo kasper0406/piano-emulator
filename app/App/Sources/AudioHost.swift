@@ -325,6 +325,10 @@ final class AUMIDISender: PianoNoteSink, @unchecked Sendable {
         send(status: 0x80, d1: key, d2: velocity)
     }
 
+    func pedalWillMove(_ controller: UInt8, to position: Float) {
+        held.panelMoves(controller, to: position)
+    }
+
     func allNotesOff() {
         // Standalone panic button: release all held keys (CC 123) and lift all
         // three pedals.

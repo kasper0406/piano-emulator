@@ -25,6 +25,13 @@ public protocol PianoNoteSink: AnyObject {
     func noteOn(key: UInt8, velocity: UInt8)
     func noteOff(key: UInt8, velocity: UInt8)
     func allNotesOff()
+    /// A pedal (CC 64, 66 or 67) is about to be moved on screen, through its
+    /// parameter.
+    func pedalWillMove(_ controller: UInt8, to position: Float)
+}
+
+extension PianoNoteSink {
+    public func pedalWillMove(_ controller: UInt8, to position: Float) {}
 }
 
 public enum PianoParameter {
@@ -66,12 +73,14 @@ public final class PianoController: ObservableObject {
     public let audioUnit: AUAudioUnit
     public weak var noteSink: PianoNoteSink?
 
-    @Published public var sustain: Float = 0 { didSet { push(PianoParameter.sustain, sustain) } }
+    @Published public var sustain: Float = 0 {
+        didSet { push(PianoParameter.sustain, sustain, pedal: MIDITranslation.ccSustain) }
+    }
     @Published public var sostenuto = false {
-        didSet { push(PianoParameter.sostenuto, sostenuto ? 1 : 0) }
+        didSet { push(PianoParameter.sostenuto, sostenuto ? 1 : 0, pedal: MIDITranslation.ccSostenuto) }
     }
     @Published public var unaCorda = false {
-        didSet { push(PianoParameter.unaCorda, unaCorda ? 1 : 0) }
+        didSet { push(PianoParameter.unaCorda, unaCorda ? 1 : 0, pedal: MIDITranslation.ccUnaCorda) }
     }
     @Published public var outputTrim: Float = 0 {
         didSet { push(PianoParameter.outputTrim, outputTrim) }
@@ -156,8 +165,9 @@ public final class PianoController: ObservableObject {
         audioUnit.parameterTree?.parameter(withAddress: address)
     }
 
-    private func push(_ address: AUParameterAddress, _ value: Float) {
+    private func push(_ address: AUParameterAddress, _ value: Float, pedal: UInt8? = nil) {
         guard !pushing else { return }
+        if let pedal { noteSink?.pedalWillMove(pedal, to: value) }
         parameter(address)?.setValue(value, originator: nil)
     }
 

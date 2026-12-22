@@ -73,15 +73,19 @@ public final class PianoAudioUnit: AUAudioUnit {
     /// `deallocateRenderResources` begins teardown.
     private var resourcesActive = false
 
-    /// The engine the render block is currently using, as the main thread sees
-    /// it. `nil` between `deallocateRenderResources` and the next allocate.
-    /// Guarded by `lifecycleLock`.
-    private var liveEngine: OpaquePointer?
+    private typealias LiveEngine = UnsafeMutablePointer<pe_live_engine>
+
+    /// The engine the render block is currently using, with the events `post`ed
+    /// to it, as the main thread sees it. `nil` between
+    /// `deallocateRenderResources` and the next allocate. Guarded by
+    /// `lifecycleLock`.
+    private var live: LiveEngine?
+    private var liveEngine: OpaquePointer? { live?.pointee.engine }
 
     /// Engines a preset change replaced. They are still reachable by a render
     /// that was in flight at the moment of the swap, so they are freed at
     /// `deallocateRenderResources` and not before. Guarded by `lifecycleLock`.
-    private var retiredEngines: [OpaquePointer] = []
+    private var retiredEngines: [LiveEngine] = []
 
     private var scratchLeft: UnsafeMutablePointer<Float>?
     private var scratchRight: UnsafeMutablePointer<Float>?
@@ -107,9 +111,9 @@ public final class PianoAudioUnit: AUAudioUnit {
     }
     private typealias Choice = (text: String, preset: PresetID?, factoryNumber: Int?)
 
-    /// The last text the engine accepted, which is what plays while `selected`
-    /// is refused.
-    private var playableText: String
+    /// The last choice an engine accepted, which is what plays while the one
+    /// asked for is refused.
+    private var playable: Choice
 
     /// Why `selected` (or `unreadState`) is not what is playing.
     private var refusal: String?
@@ -117,8 +121,8 @@ public final class PianoAudioUnit: AUAudioUnit {
     /// A state this version cannot read, kept whole.
     private var unreadState: [String: Any]?
 
-    /// Counts selections and deallocations. A build that finishes under a
-    /// different count than it started under is thrown away.
+    /// Counts selections, refused ones too, and deallocations. A build that
+    /// finishes under a different count than it started under is thrown away.
     private var revision: UInt64 = 0
 
     /// Held through the whole of an allocation or a deallocation, so that one
@@ -185,8 +189,10 @@ public final class PianoAudioUnit: AUAudioUnit {
         // the library's own built-in default, which `presets/default.toml`
         // round-trips to float for float (`DECISIONS.md` 383) — so the fallback
         // is an empty string meaning "leave the built-in alone".
-        playableText = PresetLibrary.toml(forPresetNumber: 0) ?? ""
-        selected = (playableText, PianoAudioUnit.factoryIDs.first, 0)
+        playable = (
+            PresetLibrary.toml(forPresetNumber: 0) ?? "", PianoAudioUnit.factoryIDs.first, 0
+        )
+        selected = playable
 
         try super.init(componentDescription: componentDescription, options: options)
 
@@ -463,12 +469,15 @@ public final class PianoAudioUnit: AUAudioUnit {
         select((text, userPreset ?? factory, userPreset == nil ? number : nil))
     }
 
-    /// Keeps a state that cannot be read, whole, and says why.
+    /// Keeps a state that cannot be read, whole, and says why. A selection still
+    /// being built is dropped for it: what has been playing plays on.
     private func refuse(_ saved: [String: Any], _ reason: String) {
         PianoAudioUnit.log.error("state refused: \(reason, privacy: .public)")
         changingPreset {
             unreadState = saved
             refusal = reason
+            selected = playable
+            revision += 1
         }
     }
 
@@ -507,9 +516,10 @@ public final class PianoAudioUnit: AUAudioUnit {
 
     /// Puts a finished engine in front of the audio thread. Under `lifecycleLock`.
     private func publish(_ built: Built) {
-        if let previous = liveEngine { retiredEngines.append(previous) }
-        liveEngine = built.engine
-        playableText = built.text
+        if let live { retiredEngines.append(live) }
+        let next = LiveEngine.allocate(capacity: 1)
+        pe_live_init(next, built.engine)
+        live = next
         if built.refusal == nil {
             selected.text = built.text
             // The text is what plays, and a state's need not be the preset it
@@ -519,10 +529,11 @@ public final class PianoAudioUnit: AUAudioUnit {
             if let number = selected.preset?.number, number >= 0, !built.isFactoryPreset {
                 (selected.preset, selected.factoryNumber) = (nil, nil)
             }
+            playable = selected
         }
         // A state we cannot read stays refused whatever is playing meanwhile.
         if unreadState == nil { refusal = built.refusal }
-        pe_state_set_engine(state, UnsafeMutableRawPointer(built.engine))
+        pe_state_set_live(state, next)
     }
 
     /// `text` is what the engine plays as it writes it itself (`pe_save_state`),
@@ -623,7 +634,7 @@ public final class PianoAudioUnit: AUAudioUnit {
         var published = false
         while !published {
             lifecycleLock.lock()
-            let (wanted, fallback, started) = (selected, playableText, revision)
+            let (wanted, fallback, started) = (selected, playable.text, revision)
             lifecycleLock.unlock()
             guard
                 let built = makeEngine(
@@ -666,12 +677,12 @@ public final class PianoAudioUnit: AUAudioUnit {
         // Flip `resourcesActive = false` and clear the published engine under
         // `lifecycleLock` BEFORE calling `super.deallocateRenderResources()` so
         // a concurrent `select` cannot publish a new engine after
-        // teardown begins (which would otherwise leave `state->engine` pointing
+        // teardown begins (which would otherwise leave `state->live` pointing
         // to destroyed memory).
         lifecycleLock.lock()
         resourcesActive = false
         revision += 1
-        pe_state_set_engine(state, nil)
+        pe_state_set_live(state, nil)
         lifecycleLock.unlock()
 
         super.deallocateRenderResources()
@@ -679,17 +690,12 @@ public final class PianoAudioUnit: AUAudioUnit {
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
         // Safe: render resources are deallocated and no render is in flight.
-        // Clearing `applied_engine` prevents pointer-reuse aliasing if a later
-        // `pe_create` allocates at the same address as a destroyed engine, and
-        // a reset nobody rendered after has nothing left to reset.
-        pe_state_set_applied_engine(state, nil)
-        pe_state_set_applied_reset_generation(state, pe_state_reset_generation(state))
-        pe_state_drop_posted(state)
-        if let engine = liveEngine {
-            pe_destroy(engine)
-            liveEngine = nil
+        if let live { retiredEngines.append(live) }
+        live = nil
+        for retired in retiredEngines {
+            pe_destroy(retired.pointee.engine)
+            retired.deallocate()
         }
-        for engine in retiredEngines { pe_destroy(engine) }
         retiredEngines.removeAll()
         pe_state_set_scratch(state, nil, nil, 0)
         scratchLeft?.deallocate()
@@ -705,8 +711,8 @@ public final class PianoAudioUnit: AUAudioUnit {
         // The next render resets the engine, before its own events and before
         // anything `post`ed from here on, and restores the current parameter
         // values silently: `reset()` clears DSP state, not AU parameters.
-        guard liveEngine != nil else { return }
-        pe_state_request_reset(state)
+        guard let live else { return }
+        pe_live_request_reset(live)
         pe_state_publish_meter(state, 0, 0, 0)
     }
 
@@ -724,8 +730,8 @@ public final class PianoAudioUnit: AUAudioUnit {
     public func post(_ event: pe_event_t) -> Bool {
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
-        guard liveEngine != nil, PianoAudioUnit.isPlayable(event) else { return false }
-        let posted = pe_state_post(state, event)
+        guard let live, PianoAudioUnit.isPlayable(event) else { return false }
+        let posted = pe_live_post(live, event)
         if posted {
             PianoAudioUnit.recordMidiPedalState(event, state: state)
         }
@@ -846,31 +852,21 @@ public final class PianoAudioUnit: AUAudioUnit {
         buffers[0].mDataByteSize = byteCount
         buffers[1].mDataByteSize = byteCount
 
-        // Before the engine and the reset generation: see `post_epoch`.
-        let postEpoch = pe_state_post_epoch(state)
-        guard let rawEngine = pe_state_engine(state) else {
+        guard let live = pe_state_live(state), let engine = live.pointee.engine else {
             left.update(repeating: 0, count: Int(frameCount))
             right.update(repeating: 0, count: Int(frameCount))
             return noErr
         }
-        let engine = OpaquePointer(rawEngine)
         guard let scratch = pe_state_event_scratch(state) else {
             return kAudioUnitErr_FailedInitialization
         }
 
-        // Bind the audio thread's applied-parameter cache to both the live
-        // engine pointer (detecting a new engine) and the reset generation
-        // (detecting `reset`, which is carried out here: `pe_reset` neither
-        // allocates nor locks, and must not run beside a render).
-        // Restore held pedals silently (`pe_set_pedals_silent`) rather than
-        // synthesizing a spurious pedal-down thump when the pedal was already
-        // held across a reset or preset change.
-        let resetGeneration = pe_state_reset_generation(state)
-        let resetRequested = resetGeneration != pe_state_applied_reset_generation(state)
-        if resetRequested { pe_reset(engine) }
-        if resetRequested || rawEngine != pe_state_applied_engine(state) {
-            pe_state_set_applied_engine(state, rawEngine)
-            pe_state_set_applied_reset_generation(state, resetGeneration)
+        // A reset is carried out here: `pe_reset` neither allocates nor locks,
+        // and must not run beside a render. After it, and on a new engine, held
+        // pedals are restored silently (`pe_set_pedals_silent`) rather than by
+        // synthesizing a spurious pedal-down thump.
+        var postedEnd: UInt32 = 0
+        if pe_live_begin(live, &postedEnd) {
             let rawSustain = pe_state_param(state, PE_PARAM_SUSTAIN)
             let rawSostenuto = pe_state_param(state, PE_PARAM_SOSTENUTO)
             let rawUnaCorda = pe_state_param(state, PE_PARAM_UNA_CORDA)
@@ -890,8 +886,10 @@ public final class PianoAudioUnit: AUAudioUnit {
             }
         }
 
+        let now = AUEventSampleTime(timestamp.pointee.mSampleTime)
+
         var posted = pe_event_t()
-        while pe_state_take_posted(state, postEpoch, &posted) {
+        while pe_live_take(live, postedEnd, &posted) {
             pe_event(engine, posted)
         }
 
@@ -901,7 +899,6 @@ public final class PianoAudioUnit: AUAudioUnit {
         applyParameterChanges(
             state: state, engine: engine, scratch: scratch, eventCount: &eventCount)
 
-        let now = AUEventSampleTime(timestamp.pointee.mSampleTime)
         var rendered: AUAudioFrameCount = 0
         var maxQueuedOffset: AUAudioFrameCount = 0
         var cursor: UnsafePointer<AURenderEvent>? = events
