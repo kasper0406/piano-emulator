@@ -12,7 +12,7 @@ use crate::hammer::Hammer;
 use crate::longitudinal::LongitudinalBank;
 use crate::noise::{self, Burst, EventModel, NoiseShapes};
 use crate::pedal::PedalState;
-use crate::preset::Preset;
+use crate::preset::{Preset, NOMINAL_STRIKE_VELOCITY};
 use crate::resonance::ResonanceBus;
 use crate::soundboard::{pan_for_key, Soundboard};
 use crate::string::PianoString;
@@ -312,9 +312,6 @@ pub struct Voice {
     /// damper has moved to, so the waveshaper is continuous across the block
     /// boundary instead of stepping at it.
     felt_engage: f32,
-    /// How much of `felt_engage` the string no longer meets, because the damper
-    /// has come to rest part-way and the interaction is over ([`FELT_REST`]).
-    felt_relief: f32,
     /// How far the damper's encounter with the string has got. A strike, or the
     /// damper leaving the string again, starts the cycle over.
     felt_phase: FeltPhase,
@@ -441,7 +438,6 @@ impl Voice {
             damper_step: damper_step(DEFAULT_RELEASE_VELOCITY),
             felt_reference: 0.0,
             felt_engage: 0.0,
-            felt_relief: 0.0,
             felt_phase: FeltPhase::Resting,
             strike_pending: false,
             noise: Burst::new(),
@@ -698,7 +694,6 @@ impl Voice {
         self.damper_current = self.damper_target;
         self.felt_reference = 0.0;
         self.felt_engage = 0.0;
-        self.felt_relief = 0.0;
         self.felt_phase = FeltPhase::Resting;
         self.string.snap_damper(self.damper_current);
     }
@@ -730,7 +725,13 @@ impl Voice {
         debug_assert_eq!(out.len(), BLOCK);
         // The strings run while they are ringing, while a hammer is in flight,
         // and whenever the bus can reach them.
-        let strings_live = !self.strings_idle() || (bus.is_active() && self.damper_target < 1.0);
+        let strings_idle = self.strings_idle();
+        if strings_idle {
+            // The last blow is over in every sense: what the bus wakes these
+            // strings with next is not to depend on it.
+            self.string.set_strike(false, u16::from(NOMINAL_STRIKE_VELOCITY));
+        }
+        let strings_live = !strings_idle || (bus.is_active() && self.damper_target < 1.0);
         let damper = if strings_live {
             Some(self.transition_damper())
         } else {
@@ -795,11 +796,6 @@ impl Voice {
             // the gain table the note-on selected.
             self.hammer.add_pulse(self.string.excitation_mut(), 0, 1.0);
             self.hammer.advance(BLOCK);
-            // What the bus drives the strings with from here on reaches all of
-            // them, whichever the hammer met.
-            if !self.hammer.is_active() {
-                self.string.set_una_corda(false);
-            }
         }
 
         // One drive buffer, read by the strings and by the segments both: there
@@ -1111,7 +1107,6 @@ impl Voice {
         }
         // Nothing is ringing, so there is nothing to limit nor to remember.
         self.felt_engage = 0.0;
-        self.felt_relief = 0.0;
         self.felt_reference = 0.0;
         self.felt_phase = FeltPhase::Resting;
         if self.strike_pending {
@@ -1158,8 +1153,8 @@ impl Voice {
 
     /// Where the felt travels during the block about to be rendered: how deep the
     /// limiter bites at its first sample and at its last. Advances
-    /// [`Voice::felt_engage`] and [`Voice::felt_relief`], so it is called exactly
-    /// once per rendered block, after the damper has moved.
+    /// [`Voice::felt_engage`], so it is called exactly once per rendered block,
+    /// after the damper has moved.
     ///
     /// Five properties, each of which is the answer to something measured:
     ///
@@ -1221,66 +1216,58 @@ impl Voice {
             // before the hammer arrives, so a freshly struck attack block is
             // never limited against a stale pre-strike `felt_reference`. A
             // damper that is on the string all the same arrives after it.
-            self.felt_phase = if new_pos > 0.0 && new_pos >= old_pos {
+            self.felt_phase = if self.damper_target > 0.0 {
                 FeltPhase::Arriving
             } else {
                 FeltPhase::Resting
             };
             self.felt_engage = 0.0;
-            self.felt_relief = 0.0;
             return FeltTravel { from: 0.0, to: 0.0, held: false };
         }
-        let from = self.felt_engage - self.felt_relief;
+        let from = self.felt_engage;
         let retreat = old_pos - new_pos;
+        // What the felt keeps of its depth where the damper is now: nothing on
+        // the seat, nothing clear of the string.
+        let rest = FELT_REST * new_pos * (1.0 - new_pos);
         if retreat > 0.0 {
             self.felt_phase = FeltPhase::Resting;
         } else if new_pos != self.damper_target {
             self.felt_phase = FeltPhase::Arriving;
         }
-        let arriving = self.felt_phase == FeltPhase::Arriving;
+        let held = self.felt_phase != FeltPhase::Resting;
         self.felt_engage = if retreat > 0.0 {
             // Damper retreating (pedal pressing down / lifting dampers, or
             // finishing a post-strike lift): never deepen the felt, and release
             // engagement continuously by the damper's travel rather than
             // snapping straight to zero when the target exceeds one block step.
-            (self.felt_engage - retreat).max(0.0).min(new_pos)
-        } else if new_pos < 1.0 || arriving {
-            // The felt chases the damper at `FELT_DEEPEN_STEP` per block.
-            new_pos.min(self.felt_engage + FELT_DEEPEN_STEP)
-        } else {
-            // Seated, and the interaction is over: engagement retires at the
-            // damper's own ramp rate so release velocity controls the tail.
-            (self.felt_engage - self.damper_step).max(0.0)
-        };
-        self.felt_relief = self.felt_relief.min(self.felt_engage);
-        if arriving {
-            // The block it lands in is the last of the arrival.
+            from + (rest - from).clamp(-retreat, 0.0)
+        } else if self.felt_phase == FeltPhase::Arriving {
+            // The felt chases the damper at `FELT_DEEPEN_STEP` per block, up to
+            // and including the block it lands in.
             if new_pos == self.damper_target {
-                self.felt_phase = FeltPhase::Retiring;
+                self.felt_phase = FeltPhase::Settling;
             }
-        } else if new_pos == self.damper_target {
-            // The damper is where the pedal wants it: what is left of the depth
-            // is `FELT_REST`, reached at the rates of the seated damper.
-            let rest = FELT_REST * new_pos * (1.0 - new_pos);
-            let deepen = if retreat > 0.0 { 0.0 } else { FELT_DEEPEN_STEP };
-            let depth = from + (rest - from).clamp(-self.damper_step, deepen);
-            self.felt_relief = (self.felt_engage - depth).max(0.0);
-            if from <= rest {
+            new_pos.min(from + FELT_DEEPEN_STEP)
+        } else {
+            // On its target, and the interaction is over: the depth goes to what
+            // the felt keeps there, down at the damper's own ramp rate so
+            // release velocity controls the tail.
+            let left = rest - from;
+            if (-self.damper_step..=FELT_DEEPEN_STEP).contains(&left) {
                 self.felt_phase = FeltPhase::Resting;
+                rest
+            } else {
+                from + left.clamp(-self.damper_step, FELT_DEEPEN_STEP)
             }
-        }
-        FeltTravel {
-            from,
-            to: self.felt_engage - self.felt_relief,
-            held: self.felt_phase != FeltPhase::Resting,
-        }
+        };
+        FeltTravel { from, to: self.felt_engage, held }
     }
 
     /// This block's limiter threshold, given the block's own unlimited `peak` —
     /// or `None` when the felt cannot reach it.
     ///
     /// Also the follower that remembers how loud the string is. It holds from
-    /// the moment the felt arrives until its limit has retired, which is what
+    /// the moment the felt arrives until its limit has settled, which is what
     /// "the level the note had when the damper arrived" means.
     /// Everywhere else it follows, and it reads the string *before* the limit:
     /// off its own output it would chase the threshold down and squeeze a note
@@ -1336,7 +1323,6 @@ impl Voice {
         self.rad_buf.fill(0.0);
         self.felt_reference = 0.0;
         self.felt_engage = 0.0;
-        self.felt_relief = 0.0;
         self.felt_phase = FeltPhase::Resting;
         self.strike_pending = false;
         self.damper_step = damper_step(DEFAULT_RELEASE_VELOCITY);
@@ -1378,8 +1364,8 @@ struct FeltTravel {
 enum FeltPhase {
     /// Falling onto the string, up to and including the block it lands in.
     Arriving,
-    /// Landed: the depth it arrived with goes back to what the felt keeps there.
-    Retiring,
+    /// Landed: the depth it arrived with goes to what the felt keeps there.
+    Settling,
     /// At that depth, following a pedal, or off the string.
     Resting,
 }
@@ -2354,14 +2340,14 @@ mod tests {
         for _ in 0..20 {
             v.process(&mut out, &quiet, &mut board);
         }
-        assert!(v.felt_engage > 0.40, "expected engaged half-pedal felt, got {}", v.felt_engage);
+        assert!(v.felt_engage > 0.15, "expected engaged half-pedal felt, got {}", v.felt_engage);
 
         // Small +3 LSB pedal jitter (CC64 = 69 -> 72): felt_engage must step smoothly
-        // to the new damper position (~0.433), NOT snap to 0.0.
+        // to what the felt keeps at the new damper position (~0.433), NOT snap to 0.0.
         pedals.set_sustain(72.0 / 127.0);
         v.update_dampers(&pedals);
         v.process(&mut out, &quiet, &mut board);
-        let expected = 1.0 - 72.0 / 127.0;
+        let expected = FELT_REST * (1.0 - 72.0 / 127.0) * (72.0 / 127.0);
         assert!(
             (v.felt_engage - expected).abs() < 1e-4,
             "small pedal jitter snapped felt_engage to {} instead of {expected}",
@@ -2375,64 +2361,66 @@ mod tests {
     /// snapping 103 straight to zero.
     #[test]
     fn half_pedal_release_is_continuous_across_the_one_block_step_boundary() {
-        let setup = || {
-            let mut pedals = PedalState::new();
-            pedals.set_sustain(1.0);
-            let mut v = voice(36);
-            v.update_dampers(&pedals);
-            v.note_on(100, &pedals, 0);
+        for (key, settle) in [(28, 16), (30, 20), (36, 20), (60, 16)] {
+            let setup = || {
+                let mut pedals = PedalState::new();
+                pedals.set_sustain(1.0);
+                let mut v = voice(key);
+                v.update_dampers(&pedals);
+                v.note_on(100, &pedals, 0);
+                let quiet = bus();
+                let mut board = board();
+                let mut out = [0.0f32; BLOCK];
+                for _ in 0..20 {
+                    v.process(&mut out, &quiet, &mut board);
+                }
+                v.note_off(DEFAULT_RELEASE_VELOCITY, &pedals, 20 * BLOCK as u64);
+                pedals.set_sustain(69.0 / 127.0);
+                v.update_dampers(&pedals);
+                for _ in 0..settle {
+                    v.process(&mut out, &quiet, &mut board);
+                }
+                assert!(v.felt_engage > 0.15);
+                (v, pedals, board)
+            };
+
             let quiet = bus();
-            let mut board = board();
-            let mut out = [0.0f32; BLOCK];
-            for _ in 0..20 {
-                v.process(&mut out, &quiet, &mut board);
-            }
-            v.note_off(DEFAULT_RELEASE_VELOCITY, &pedals, 20 * BLOCK as u64);
-            pedals.set_sustain(69.0 / 127.0);
-            v.update_dampers(&pedals);
-            for _ in 0..20 {
-                v.process(&mut out, &quiet, &mut board);
-            }
-            assert!(v.felt_engage > 0.40);
-            (v, pedals, board)
-        };
+            let (mut v102, mut p102, mut b102) = setup();
+            p102.set_sustain(102.0 / 127.0);
+            v102.update_dampers(&p102);
+            let mut out102 = [0.0f32; BLOCK];
+            v102.process(&mut out102, &quiet, &mut b102);
 
-        let quiet = bus();
-        let (mut v102, mut p102, mut b102) = setup();
-        p102.set_sustain(102.0 / 127.0);
-        v102.update_dampers(&p102);
-        let mut out102 = [0.0f32; BLOCK];
-        v102.process(&mut out102, &quiet, &mut b102);
+            let (mut v103, mut p103, mut b103) = setup();
+            p103.set_sustain(103.0 / 127.0);
+            v103.update_dampers(&p103);
+            let mut out103 = [0.0f32; BLOCK];
+            v103.process(&mut out103, &quiet, &mut b103);
 
-        let (mut v103, mut p103, mut b103) = setup();
-        p103.set_sustain(103.0 / 127.0);
-        v103.update_dampers(&p103);
-        let mut out103 = [0.0f32; BLOCK];
-        v103.process(&mut out103, &quiet, &mut b103);
-
-        // Neither may snap to zero; their post-block engagements must differ
-        // only by the small ~0.007 travel difference (~1 LSB of CC64).
-        assert!(
-            v103.felt_engage > 0.15,
-            "CC64 69 -> 103 snapped felt_engage to {}",
-            v103.felt_engage
-        );
-        let engage_diff = (v102.felt_engage - v103.felt_engage).abs();
-        assert!(
-            engage_diff < 0.02,
-            "one-count cliff between CC64 102 ({}) and 103 ({})",
-            v102.felt_engage,
-            v103.felt_engage
-        );
-        let peak102 = out102.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
-        let max_sample_diff = out102
-            .iter()
-            .zip(&out103)
-            .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
-        assert!(
-            max_sample_diff < peak102 * 0.05,
-            "CC64 69 -> 102 vs 103 waveform cliff: max_diff={max_sample_diff:e} vs peak={peak102:e}"
-        );
+            // Neither may snap to zero; their post-block engagements must differ
+            // only by the small ~0.007 travel difference (~1 LSB of CC64).
+            assert!(
+                v103.felt_engage > 0.10,
+                "CC64 69 -> 103 snapped felt_engage to {}",
+                v103.felt_engage
+            );
+            let engage_diff = (v102.felt_engage - v103.felt_engage).abs();
+            assert!(
+                engage_diff < 0.02,
+                "one-count cliff between CC64 102 ({}) and 103 ({})",
+                v102.felt_engage,
+                v103.felt_engage
+            );
+            let peak102 = out102.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+            let max_sample_diff = out102
+                .iter()
+                .zip(&out103)
+                .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+            assert!(
+                max_sample_diff < peak102 * 0.05,
+                "key {key}, CC64 69 -> 102 vs 103 waveform cliff: max_diff={max_sample_diff:e} vs peak={peak102:e}"
+            );
+        }
     }
 
     #[test]

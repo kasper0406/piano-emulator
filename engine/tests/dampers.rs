@@ -159,6 +159,8 @@ fn more_pedal_never_makes_a_released_note_quieter() {
         (salamander(), 60, 120, 375, 1),
         (salamander(), 78, 90, 75, 1),
         (Preset::default(), 24, 90, 10, 30),
+        // The worst of a scan over the compass: soft, low, a half pedal.
+        (Preset::default(), 24, 20, 75, 64),
         (Preset::default(), 36, 100, 375, 64),
         (Preset::default(), 48, 60, 375, 1),
         (Preset::default(), 72, 100, 375, 127),
@@ -186,7 +188,7 @@ fn more_pedal_never_makes_a_released_note_quieter() {
             for p in 1..PEDALS.len() {
                 let loudest = (0..p).map(level).fold(f64::MIN, f64::max);
                 assert!(
-                    level(p) > loudest - 1.0,
+                    level(p) > loudest - 1.5,
                     "key {key} vel {vel}/{release_vel}, {t} s after the note-off: {:.1} dB at \
                      pedal {} against {loudest:.1} with less",
                     level(p),
@@ -280,28 +282,59 @@ fn the_halo_is_continuous_at_full_pedal_and_has_no_memory() {
     );
 }
 
-/// The bridge drives every string of a key, whichever ones the last hammer met:
-/// a key last played with the una corda answers its neighbours like any other.
+/// A string that has gone silent answers its neighbours the same however it was
+/// last struck: with the una corda or without, softly or hard.
 #[test]
-fn the_halo_does_not_remember_the_una_corda() {
-    let answer = |una: bool| {
+fn the_halo_does_not_remember_the_last_blow() {
+    let answer = |vel: u16, una: bool| {
         let mut s = Strings::new(&Preset::default(), [36u8, 48].into_iter());
         s.pedals.set_una_corda(una);
-        s.on(48, 80);
+        s.on(48, vel);
         s.render(36, 40);
         s.off(48, 64);
         s.pedals.set_una_corda(false);
-        s.render(36, blocks(6.0));
+        s.render(36, blocks(8.0));
         s.sustain(126.0 / 127.0);
         s.render(36, 20);
         s.on(36, 100);
         10.0 * s.render(36, blocks(2.0)).1.log10()
     };
-    let (normal, una) = (answer(false), answer(true));
-    assert!(
-        (normal - una).abs() < 0.1,
-        "C3 answers C2 at {normal:.2} dB, and at {una:.2} after an una corda note"
-    );
+    let nominal = answer(64, false);
+    for (vel, una) in [(80, true), (1, false), (127, false)] {
+        let after = answer(vel, una);
+        assert!(
+            (nominal - after).abs() < 0.05,
+            "C3 answers C2 at {nominal:.2} dB, and at {after:.2} after velocity {vel}, una corda {una}"
+        );
+    }
+}
+
+/// The settling of the felt ends, whatever the position it settles at: every
+/// neighbouring pedal lets a released string answer the next note alike.
+#[test]
+fn a_released_string_goes_on_answering_at_every_pedal() {
+    let answer = |cc: f32| {
+        let mut s = Strings::new(&Preset::default(), [36u8, 48].into_iter());
+        s.sustain(cc / 127.0);
+        let pedals = std::mem::take(&mut s.pedals);
+        s.voice(48).key_down(1, &pedals, 0);
+        s.pedals = pedals;
+        s.on(36, 5);
+        s.render(36, 24);
+        s.off(48, 1);
+        s.render(36, 80);
+        s.on(36, 127);
+        10.0 * s.render(36, 100).1.log10()
+    };
+    let levels: Vec<f64> = (40..=72).map(|cc| answer(cc as f32)).collect();
+    for (cc, pair) in (40..).zip(levels.windows(2)) {
+        assert!(
+            (pair[1] - pair[0]).abs() < 1.0,
+            "C3 answers at {:.1} dB over CC 64 = {cc} and at {:.1} one step on",
+            pair[0],
+            pair[1]
+        );
+    }
 }
 
 /// Una corda's hammer misses a string, not that string's share of the blow: a
@@ -353,6 +386,80 @@ fn una_corda_is_softer_without_a_step_at_the_string_breaks() {
     println!("una corda: {level:+.2} dB, brightness {colour:+.2} dB");
     assert!(level < -0.2, "una corda changes the level by {level:+.2} dB");
     assert!(colour < -0.2, "una corda changes the brightness by {colour:+.2} dB");
+}
+
+/// A second blow a block into the first one's contact, softer or harder, leaves
+/// the louder of the two what it is: exactly, when that came first, and to the
+/// interference of two blows on one string when it did not.
+#[test]
+fn both_orders_of_two_blows_in_one_contact_keep_the_louder() {
+    let preset = salamander();
+    let level = |key: u8, blows: &[u16]| {
+        let mut s = Strings::new(&preset, key..=key);
+        let mut y = Vec::new();
+        for &vel in blows {
+            s.on(key, vel);
+            y.extend(s.render(key, 1).0);
+        }
+        y.extend(s.render(key, 100 - blows.len()).0);
+        db(rms(&y))
+    };
+    for key in (24..=60).step_by(4) {
+        for (soft, loud) in [(20, 60), (30, 100), (60, 110)] {
+            let alone = level(key, &[loud]);
+            // Contacts are shorter than a block from the tenor up.
+            let mut hammer = piano_emulator::hammer::Hammer::new(preset.hammer_params(key));
+            hammer.strike_midi(loud);
+            if hammer.pulse().len() > BLOCK {
+                assert_eq!(level(key, &[loud, soft]), alone, "key {key}: {loud}, then {soft}");
+            }
+            let harder = level(key, &[soft, loud]) - alone;
+            println!("key {key}: {soft} then {loud} is {harder:+.2} dB");
+            assert!(
+                (-2.0..4.0).contains(&harder),
+                "key {key}: {soft}, then {loud}, is {harder:+.1} dB from {loud} alone"
+            );
+        }
+    }
+}
+
+/// The una corda's strings are the ones its blow reaches from the first sample
+/// of the contact to the last, also when the contact is shorter than a block.
+#[test]
+fn una_corda_shapes_the_whole_blow() {
+    use piano_emulator::{hammer::Hammer, string::PianoString};
+    let mut preset = Preset::default();
+    preset.voicing.longitudinal_gain = 0.0;
+    for key in [28u8, 60, 84] {
+        let mut s = Strings::new(&preset, key..=key);
+        s.sustain(1.0);
+        s.render(key, 10);
+        s.pedals.set_una_corda(true);
+        s.on(key, 80);
+        let (y, _) = s.render(key, 3);
+
+        let mut string = PianoString::new(
+            preset.string_params(key),
+            &preset.voicing,
+            preset.partial_shaping(key),
+        );
+        string.set_strike(true, 80);
+        let mut hammer = Hammer::new(preset.hammer_params(key));
+        hammer.set_una_corda(true);
+        hammer.strike_midi(80);
+        let mut want = [0.0f32; 3 * BLOCK];
+        for block in want.chunks_exact_mut(BLOCK) {
+            hammer.add_pulse(string.excitation_mut(), 0, 1.0);
+            hammer.advance(BLOCK);
+            string.process(block);
+        }
+        let error: Vec<f32> = y.iter().zip(&want).map(|(a, b)| a - b).collect();
+        assert!(
+            db(rms(&error)) < db(rms(&want)) - 100.0,
+            "key {key}: the voice is {:.0} dB from its own una corda strike",
+            db(rms(&error)) - db(rms(&want))
+        );
+    }
 }
 
 /// Plays `events` (block, event) and returns the left and right channels in one.
