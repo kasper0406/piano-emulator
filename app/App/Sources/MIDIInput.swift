@@ -141,18 +141,24 @@ final class MIDIInput: @unchecked Sendable {
 final class HeldBySource: @unchecked Sendable {
     private struct Held {
         var keys: Set<UInt8> = []
-        /// CC 64, 66 and 67.
-        var pedals: Set<UInt8> = []
+        /// CC 64, 0…1.
+        var sustain: Float = 0
+        /// CC 66 and 67.
+        var switches: Set<UInt8> = []
 
         mutating func update(_ event: pe_event_t) {
             func set(_ controller: UInt8) {
-                if event.value > 0 { pedals.insert(controller) } else { pedals.remove(controller) }
+                if event.value > 0 {
+                    switches.insert(controller)
+                } else {
+                    switches.remove(controller)
+                }
             }
             switch event.kind {
             case MIDITranslation.Kind.noteOn: keys.insert(UInt8(event.key))
             case MIDITranslation.Kind.noteOff: keys.remove(UInt8(event.key))
             case MIDITranslation.Kind.allNotesOff: keys.removeAll()
-            case MIDITranslation.Kind.sustain: set(MIDITranslation.ccSustain)
+            case MIDITranslation.Kind.sustain: sustain = event.value
             case MIDITranslation.Kind.sostenuto: set(MIDITranslation.ccSostenuto)
             case MIDITranslation.Kind.unaCorda: set(MIDITranslation.ccUnaCorda)
             default: break
@@ -201,8 +207,13 @@ final class HeldBySource: @unchecked Sendable {
         for key in gone.keys.sorted() where !others.contains(where: { $0.keys.contains(key) }) {
             release(0x80, key, UInt8(MIDITranslation.defaultReleaseVelocity))
         }
-        for pedal in gone.pedals.sorted()
-        where !others.contains(where: { $0.pedals.contains(pedal) }) {
+        if gone.sustain > 0 {
+            // Back to where the other sources' pedals are.
+            let left = others.map(\.sustain).max() ?? 0
+            release(0xB0, MIDITranslation.ccSustain, UInt8((left * 127).rounded()))
+        }
+        for pedal in gone.switches.sorted()
+        where !others.contains(where: { $0.switches.contains(pedal) }) {
             release(0xB0, pedal, 0)
         }
     }

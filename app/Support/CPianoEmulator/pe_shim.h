@@ -50,12 +50,15 @@
  * of two; the same capacity as the engine's own queue. */
 #define PE_POSTED_EVENTS 1024
 
-/* One of them, with the reset generation it was posted under: a reset is
- * carried out by the next render and must silence what was posted before it
- * and nothing after. */
+/* One of them, with the reset generation it was posted under. Atomic, because a
+ * reset frees slots the audio thread may be reading: it then finds the tail
+ * moved and discards what it read. */
 typedef struct {
-    uint64_t generation;
-    pe_event_t event;
+    _Atomic uint64_t generation;
+    _Atomic uint32_t kind;
+    _Atomic uint32_t key;
+    _Atomic uint32_t vel;
+    _Atomic uint32_t value;
 } pe_posted_event;
 
 /* Everything the render block reads or writes.
@@ -77,7 +80,9 @@ typedef struct {
  *                     tree's value observer, which a host may call from any
  *                     thread.
  *   posted*           UI -> audio. A single-producer ring: `posted_head` is
- *                     the producer's, `posted_tail` the audio thread's.
+ *                     the producer's; `posted_tail` is moved by the audio
+ *                     thread as it takes events and by a reset as it drops
+ *                     them.
  *   voices,
  *   peak_*            audio -> any. Metering, read by a UI at its own leisure;
  *                     a stale read is a wrong pixel and nothing else, so these
@@ -160,47 +165,61 @@ static inline uint64_t pe_state_reset_generation(const pe_render_state *s) {
     return atomic_load_explicit(&s->reset_generation, memory_order_acquire);
 }
 
-static inline void pe_state_bump_reset_generation(pe_render_state *s) {
-    atomic_fetch_add_explicit(&s->reset_generation, 1, memory_order_release);
-}
-
-/* One producer at a time, and never beside `pe_state_bump_reset_generation`.
- * False if the ring is full. */
+/* One producer at a time, and never beside `pe_state_request_reset`. False if
+ * the ring is full. */
 static inline bool pe_state_post(pe_render_state *s, pe_event_t event) {
     uint32_t head = atomic_load_explicit(&s->posted_head, memory_order_relaxed);
     uint32_t tail = atomic_load_explicit(&s->posted_tail, memory_order_acquire);
     if (head - tail == PE_POSTED_EVENTS) return false;
     pe_posted_event *slot = &s->posted[head % PE_POSTED_EVENTS];
-    slot->generation = pe_state_reset_generation(s);
-    slot->event = event;
+    atomic_store_explicit(&slot->generation, pe_state_reset_generation(s),
+                          memory_order_relaxed);
+    atomic_store_explicit(&slot->kind, event.kind, memory_order_relaxed);
+    atomic_store_explicit(&slot->key, event.key, memory_order_relaxed);
+    atomic_store_explicit(&slot->vel, event.vel, memory_order_relaxed);
+    atomic_store_explicit(&slot->value, pe_float_to_bits(event.value),
+                          memory_order_relaxed);
     atomic_store_explicit(&s->posted_head, head + 1, memory_order_release);
     return true;
 }
 
-/* Audio thread: the next event posted under `generation`. Older ones are
- * dropped, newer ones wait for the render that carries out their reset. */
+/* Audio thread: the next posted event. One posted after a reset this render
+ * has not seen waits for the render that carries that reset out. */
 static inline bool pe_state_take_posted(pe_render_state *s, uint64_t generation,
                                         pe_event_t *event) {
-    uint32_t tail = atomic_load_explicit(&s->posted_tail, memory_order_relaxed);
-    uint32_t head = atomic_load_explicit(&s->posted_head, memory_order_acquire);
-    bool found = false;
-    while (!found && tail != head) {
+    uint32_t tail = atomic_load_explicit(&s->posted_tail, memory_order_acquire);
+    for (;;) {
+        if (tail == atomic_load_explicit(&s->posted_head, memory_order_acquire))
+            return false;
         const pe_posted_event *slot = &s->posted[tail % PE_POSTED_EVENTS];
-        if (slot->generation > generation) break;
-        found = slot->generation == generation;
-        *event = slot->event;
-        tail++;
+        uint64_t posted_under =
+            atomic_load_explicit(&slot->generation, memory_order_relaxed);
+        event->kind = atomic_load_explicit(&slot->kind, memory_order_relaxed);
+        event->key = atomic_load_explicit(&slot->key, memory_order_relaxed);
+        event->vel = atomic_load_explicit(&slot->vel, memory_order_relaxed);
+        event->value = pe_bits_to_float(
+            atomic_load_explicit(&slot->value, memory_order_relaxed));
+        if (posted_under > generation) return false;
+        /* Fails, and reloads `tail`, only if a reset dropped the slot. */
+        if (atomic_compare_exchange_strong_explicit(
+                &s->posted_tail, &tail, tail + 1, memory_order_acq_rel,
+                memory_order_acquire))
+            return true;
     }
-    atomic_store_explicit(&s->posted_tail, tail, memory_order_release);
-    return found;
 }
 
-/* With no render in flight. */
+/* Drops what is posted and not yet taken. Never beside `pe_state_post`. */
 static inline void pe_state_drop_posted(pe_render_state *s) {
     atomic_store_explicit(
         &s->posted_tail,
-        atomic_load_explicit(&s->posted_head, memory_order_acquire),
+        atomic_load_explicit(&s->posted_head, memory_order_relaxed),
         memory_order_release);
+}
+
+/* Asks the next render to reset the engine. */
+static inline void pe_state_request_reset(pe_render_state *s) {
+    pe_state_drop_posted(s);
+    atomic_fetch_add_explicit(&s->reset_generation, 1, memory_order_release);
 }
 
 static inline void *pe_state_applied_engine(const pe_render_state *s) {

@@ -79,7 +79,12 @@ final class Player {
         time += Double(frames)
         var peak: Float = 0
         for channel in 0..<2 {
-            for frame in 0..<frames { peak = max(peak, abs(buffer.floatChannelData![channel][frame])) }
+            for frame in 0..<frames {
+                let sample = buffer.floatChannelData![channel][frame]
+                // `max` would drop a NaN.
+                peak = sample.isFinite ? max(peak, abs(sample)) : .infinity
+                if peak == .infinity { return peak }
+            }
         }
         return peak
     }
@@ -183,9 +188,27 @@ func the_text_outranks_the_preset_number() throws {
         presetName(unit.fullState) == "name = \"felt-intimate\"" && unit.currentPreset == nil
             && unit.fullState?[Key.factoryPresetNumber] == nil,
         "felt-intimate saved as number 1 is not called \(unit.currentPreset?.name ?? "anything")")
+    // Any spelling of the name the engine takes.
+    state[Key.presetTOML] = (state[Key.presetTOML] as! String)
+        .replacingOccurrences(of: "name = \"felt-intimate\"", with: "\"name\" = 'felt-intimate' # x")
+    unit.fullState = state
+    check(unit.currentPreset == nil, "however the text spells it")
     state[Key.factoryPresetNumber] = 2
     unit.fullState = state
     check(unit.currentPreset?.number == 2, "and saved as number 2 it is preset 2")
+}
+
+/// `AUAudioUnitPreset` is mutable, and the host has ours.
+func a_host_cannot_edit_the_presets() throws {
+    let unit = try makeUnit()
+    let state = unit.fullState!
+    unit.currentPreset!.number = -1
+    unit.factoryPresets![0].number = 99
+    unit.fullState = state
+    try unit.allocateRenderResources()
+    check(
+        unit.currentPreset?.number == 0 && unit.factoryPresets?.map(\.number) == Array(0..<7),
+        "the numbers are what they were")
 }
 
 func a_newer_state_is_kept() throws {
@@ -262,7 +285,7 @@ func a_reset_does_not_race_the_render() throws {
     stop.unlock()
     stopped.wait()
     check(
-        peak.isFinite && peak < 1,
+        resets > 100 && peak < 1,
         String(format: "peak %+.1f dBFS over %d resets", db(peak), resets))
     player.unit.deallocateRenderResources()
 }
@@ -286,6 +309,13 @@ func a_reset_silences_the_next_render() throws {
         check(
             player.render(seconds: 0.2) > 0.001,
             "\(Int(rate)) Hz: a key pressed after the reset, before the next render, sounds")
+        let press = MIDITranslation.event(MIDITranslation.Kind.noteOn, key: 60, vel: 60)
+        let release = MIDITranslation.event(MIDITranslation.Kind.noteOff, key: 60, vel: 64)
+        while player.unit.post(press) {}
+        player.unit.reset()
+        check(
+            player.unit.post(press) && player.unit.post(release),
+            "\(Int(rate)) Hz: a reset makes room for new events")
     }
 }
 
@@ -317,22 +347,26 @@ func the_keyboard_is_not_blocked_by_a_preset_build() throws {
 func the_last_of_two_selections_wins() throws {
     let unit = try makeUnit()
     let player = try Player(unit)
-    let first = DispatchSemaphore(value: 0)
-    DispatchQueue.global().async {
-        unit.currentPreset = unit.factoryPresets?[1]
-        first.signal()
+    // The first notification comes before the build it announces. Choosing
+    // another preset there makes the earlier choice finish last.
+    var nested = false
+    let observation = unit.observe(\.presetError) { unit, _ in
+        guard !nested else { return }
+        nested = true
+        unit.currentPreset = unit.factoryPresets?[4]
+        check(presetName(unit.fullState) == "name = \"bright-stage\"", "the later choice is built first")
     }
-    check(wait { unit.currentPreset?.number == 1 }, "one selection is being built")
-    unit.currentPreset = unit.factoryPresets?[4]
-    first.wait()
+    unit.currentPreset = unit.factoryPresets?[1]
+    observation.invalidate()
     check(
-        unit.currentPreset?.number == 4 && presetName(unit.fullState) == "name = \"bright-stage\"",
-        "the one made during it wins: \(presetName(unit.fullState))")
+        nested && unit.currentPreset?.number == 4
+            && presetName(unit.fullState) == "name = \"bright-stage\"",
+        "and is still there when the earlier one is: \(presetName(unit.fullState))")
     player.midi(0x90, 60, 100)
     check(player.render(seconds: 0.2) > 0.001, "and it plays")
 }
 
-func a_deallocation_ends_the_allocation_it_overtakes() throws {
+func a_deallocation_waits_for_the_allocation() throws {
     let unit = try makeUnit()
     let allocated = DispatchSemaphore(value: 0)
     DispatchQueue.global().async {
@@ -468,6 +502,14 @@ func a_source_that_leaves_lets_go() throws {
     check(forwarded == 12, "and nothing it sent is heard after that")
     let second = remove(2)
     check(second == ["128 62 64", "176 67 0"], "the last source lets go of the rest: \(second)")
+
+    // Half a pedal, with another keyboard's fully down on top of it.
+    held.add(1)
+    held.add(2)
+    send(2, 0xB0, 64, 40)
+    send(1, 0xB0, 64, 127)
+    let half = remove(1)
+    check(half == ["176 64 40"], "sustain goes back to where the other pedal is: \(half)")
 
     // Another keyboard's pedal goes down while the first one's is being let go.
     held.add(1)
@@ -675,6 +717,7 @@ let tests: [(String, () throws -> Void)] = [
     ("released_while_allocated", released_while_allocated),
     ("a_refused_preset_is_kept", a_refused_preset_is_kept),
     ("the_text_outranks_the_preset_number", the_text_outranks_the_preset_number),
+    ("a_host_cannot_edit_the_presets", a_host_cannot_edit_the_presets),
     ("a_newer_state_is_kept", a_newer_state_is_kept),
     ("the_current_preset_is_the_one_playing", the_current_preset_is_the_one_playing),
     ("a_reset_does_not_race_the_render", a_reset_does_not_race_the_render),
@@ -682,8 +725,8 @@ let tests: [(String, () throws -> Void)] = [
     ("the_keyboard_is_not_blocked_by_a_preset_build", the_keyboard_is_not_blocked_by_a_preset_build),
     ("the_last_of_two_selections_wins", the_last_of_two_selections_wins),
     (
-        "a_deallocation_ends_the_allocation_it_overtakes",
-        a_deallocation_ends_the_allocation_it_overtakes
+        "a_deallocation_waits_for_the_allocation",
+        a_deallocation_waits_for_the_allocation
     ),
     ("cc121_lifts_the_pedals", cc121_lifts_the_pedals),
     ("the_tail_outlasts_the_strings", the_tail_outlasts_the_strings),

@@ -91,7 +91,21 @@ public final class PianoAudioUnit: AUAudioUnit {
     /// carry the number of a factory preset this version does not have. The AU
     /// has an instrument from the moment it exists. Guarded by `lifecycleLock`,
     /// as are the four below.
-    private var selected: (text: String, preset: AUAudioUnitPreset?, factoryNumber: Int?)
+    private var selected: Choice
+
+    /// `AUAudioUnitPreset` is mutable and a host can hold the ones it is given,
+    /// so only the number and the name are kept.
+    private struct PresetID {
+        let number: Int
+        let name: String
+        var object: AUAudioUnitPreset {
+            let preset = AUAudioUnitPreset()
+            preset.number = number
+            preset.name = name
+            return preset
+        }
+    }
+    private typealias Choice = (text: String, preset: PresetID?, factoryNumber: Int?)
 
     /// The last text the engine accepted, which is what plays while `selected`
     /// is refused.
@@ -107,11 +121,14 @@ public final class PianoAudioUnit: AUAudioUnit {
     /// different count than it started under is thrown away.
     private var revision: UInt64 = 0
 
-    /// Counts allocations and deallocations, so that an allocation overtaken by
-    /// a deallocation publishes nothing.
-    private var allocation: UInt64 = 0
+    /// Held through the whole of an allocation or a deallocation, so that one
+    /// waits for the other. Taken before `lifecycleLock`, and by nothing the UI
+    /// calls: it is held while an engine is built.
+    private let renderResourcesLock = NSLock()
 
-    private let _factoryPresets: [AUAudioUnitPreset]
+    private static let factoryIDs = PresetLibrary.presets.enumerated().map {
+        PresetID(number: $0, name: $1.name)
+    }
     private let outputBus: AUAudioUnitBus
     private var _inputBusses: AUAudioUnitBusArray!
     private var _outputBusses: AUAudioUnitBusArray!
@@ -163,19 +180,13 @@ public final class PianoAudioUnit: AUAudioUnit {
         outputBus = try AUAudioUnitBus(format: format)
         outputBus.maximumChannelCount = 2
 
-        _factoryPresets = PresetLibrary.presets.enumerated().map { index, preset in
-            let factory = AUAudioUnitPreset()
-            factory.number = index
-            factory.name = preset.name
-            return factory
-        }
         // The bundle is the source of the instrument. If a build has somehow
         // shipped without its presets the AU still works — `pe_create` starts on
         // the library's own built-in default, which `presets/default.toml`
         // round-trips to float for float (`DECISIONS.md` 383) — so the fallback
         // is an empty string meaning "leave the built-in alone".
         playableText = PresetLibrary.toml(forPresetNumber: 0) ?? ""
-        selected = (playableText, _factoryPresets.first, 0)
+        selected = (playableText, PianoAudioUnit.factoryIDs.first, 0)
 
         try super.init(componentDescription: componentDescription, options: options)
 
@@ -324,7 +335,9 @@ public final class PianoAudioUnit: AUAudioUnit {
 
     // MARK: - presets
 
-    public override var factoryPresets: [AUAudioUnitPreset]? { _factoryPresets }
+    public override var factoryPresets: [AUAudioUnitPreset]? {
+        PianoAudioUnit.factoryIDs.map(\.object)
+    }
 
     /// The preset that is playing, or being built. `nil` when the instrument
     /// came from a state that names none, and when the one that was asked for
@@ -334,7 +347,7 @@ public final class PianoAudioUnit: AUAudioUnit {
         get {
             lifecycleLock.lock()
             defer { lifecycleLock.unlock() }
-            return refusal == nil ? selected.preset : nil
+            return refusal == nil ? selected.preset?.object : nil
         }
         set {
             guard let newValue else {
@@ -344,21 +357,22 @@ public final class PianoAudioUnit: AUAudioUnit {
                 }
                 return
             }
-            if newValue.number >= 0 {
-                guard let toml = PresetLibrary.toml(forPresetNumber: newValue.number) else {
+            let preset = PresetID(number: newValue.number, name: newValue.name)
+            if preset.number >= 0 {
+                guard let toml = PresetLibrary.toml(forPresetNumber: preset.number) else {
                     PianoAudioUnit.log.error(
-                        "factory preset \(newValue.number) is not in the bundle")
+                        "factory preset \(preset.number) is not in the bundle")
                     return
                 }
-                select((toml, newValue, newValue.number))
+                select((toml, preset, preset.number))
             } else {
                 // A user preset: the base class hands its saved `fullState`
                 // back through `presetState`.
                 do {
-                    restore(try presetState(for: newValue), as: newValue)
+                    restore(try presetState(for: newValue), as: preset)
                 } catch {
                     PianoAudioUnit.log.error(
-                        "user preset \(newValue.name) is unreadable: \(error.localizedDescription)")
+                        "user preset \(preset.name) is unreadable: \(error.localizedDescription)")
                 }
             }
         }
@@ -411,7 +425,7 @@ public final class PianoAudioUnit: AUAudioUnit {
         set { fullState = newValue }
     }
 
-    private func restore(_ saved: [String: Any], as userPreset: AUAudioUnitPreset?) {
+    private func restore(_ saved: [String: Any], as userPreset: PresetID?) {
         if let version = saved[StateKey.schemaVersion] as? Int,
             version > PianoAudioUnit.stateSchemaVersion
         {
@@ -427,22 +441,14 @@ public final class PianoAudioUnit: AUAudioUnit {
         // rebuilds the engine, and the pedal positions are pushed into
         // whichever engine the render block picks up next.
         super.fullState = saved
-        var number = saved[StateKey.factoryPresetNumber] as? Int
-        var factory = number.flatMap {
-            _factoryPresets.indices.contains($0) ? _factoryPresets[$0] : nil
+        let number = saved[StateKey.factoryPresetNumber] as? Int
+        let factory = number.flatMap { number in
+            PianoAudioUnit.factoryIDs.first { $0.number == number }
         }
+        // A state without the text still names its instrument by number.
         var text = saved[StateKey.presetTOML] as? String ?? ""
-        if let known = factory?.number {
-            if text.isEmpty {
-                // A state without the text still names its instrument by number.
-                text = PresetLibrary.toml(forPresetNumber: known) ?? ""
-            } else if let name = PresetLibrary.name(inTOML: text),
-                name != PresetLibrary.presets[known].resource
-            {
-                // The text is what plays. Earlier versions could save the
-                // built-in piano under the number of a preset they had refused.
-                (number, factory) = (nil, nil)
-            }
+        if text.isEmpty, let factory {
+            text = PresetLibrary.toml(forPresetNumber: factory.number) ?? ""
         }
         guard !text.isEmpty else { return }
         select((text, userPreset ?? factory, userPreset == nil ? number : nil))
@@ -452,7 +458,7 @@ public final class PianoAudioUnit: AUAudioUnit {
     /// its engine here, on the caller's thread and holding no lock, and
     /// publishes it; the replaced engine is retired, never freed here (see the
     /// file comment). Without them `allocateRenderResources` builds it.
-    private func select(_ choice: (text: String, preset: AUAudioUnitPreset?, factoryNumber: Int?)) {
+    private func select(_ choice: Choice) {
         var building: (revision: UInt64, rate: Double, maxFrames: UInt32)?
         changingPreset {
             selected = choice
@@ -486,7 +492,16 @@ public final class PianoAudioUnit: AUAudioUnit {
         if let previous = liveEngine { retiredEngines.append(previous) }
         liveEngine = built.engine
         playableText = built.text
-        if built.refusal == nil { selected.text = built.text }
+        if built.refusal == nil {
+            selected.text = built.text
+            // The text is what plays. Earlier versions could save the built-in
+            // piano under the number of a preset they had refused.
+            if let number = selected.preset?.number, number >= 0,
+                !built.text.hasPrefix("name = \"\(PresetLibrary.presets[number].resource)\"\n")
+            {
+                (selected.preset, selected.factoryNumber) = (nil, nil)
+            }
+        }
         // A newer version's state stays refused whatever is playing meanwhile.
         if unreadState == nil { refusal = built.refusal }
         pe_state_set_engine(state, UnsafeMutableRawPointer(built.engine))
@@ -561,17 +576,15 @@ public final class PianoAudioUnit: AUAudioUnit {
                     NSLocalizedDescriptionKey: "the piano's output is a stereo microphone pair"
                 ])
         }
+        renderResourcesLock.lock()
+        defer { renderResourcesLock.unlock() }
         try super.allocateRenderResources()
 
         let frames = Int(maximumFramesToRender)
-        lifecycleLock.lock()
-        allocation += 1
-        let mine = allocation
-        lifecycleLock.unlock()
-        // Built without the lock; a selection made meanwhile starts it again,
-        // and a deallocation ends it.
-        var done = false
-        while !done {
+        // Built without `lifecycleLock`; a selection made meanwhile starts it
+        // again.
+        var published = false
+        while !published {
             lifecycleLock.lock()
             let (wanted, fallback, started) = (selected.text, playableText, revision)
             lifecycleLock.unlock()
@@ -585,21 +598,15 @@ public final class PianoAudioUnit: AUAudioUnit {
                     domain: NSOSStatusErrorDomain, code: Int(kAudioUnitErr_FailedInitialization),
                     userInfo: [NSLocalizedDescriptionKey: "the piano engine could not be built"])
             }
-            var unused: OpaquePointer? = built.engine
             changingPreset {
-                guard allocation == mine else {
-                    done = true
-                    return
-                }
                 guard revision == started else { return }
-                unused = nil
                 allocateScratch(frames: frames)
                 pe_state_publish_meter(state, 0, 0, 0)
                 publish(built)
                 resourcesActive = true
-                done = true
+                published = true
             }
-            if let unused { pe_destroy(unused) }
+            if !published { pe_destroy(built.engine) }
         }
     }
 
@@ -616,6 +623,8 @@ public final class PianoAudioUnit: AUAudioUnit {
     }
 
     public override func deallocateRenderResources() {
+        renderResourcesLock.lock()
+        defer { renderResourcesLock.unlock() }
         // Flip `resourcesActive = false` and clear the published engine under
         // `lifecycleLock` BEFORE calling `super.deallocateRenderResources()` so
         // a concurrent `select` cannot publish a new engine after
@@ -624,7 +633,6 @@ public final class PianoAudioUnit: AUAudioUnit {
         lifecycleLock.lock()
         resourcesActive = false
         revision += 1
-        allocation += 1
         pe_state_set_engine(state, nil)
         lifecycleLock.unlock()
 
@@ -632,7 +640,6 @@ public final class PianoAudioUnit: AUAudioUnit {
 
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
-        guard !resourcesActive else { return }
         // Safe: render resources are deallocated and no render is in flight.
         // Clearing `applied_engine` prevents pointer-reuse aliasing if a later
         // `pe_create` allocates at the same address as a destroyed engine, and
@@ -661,7 +668,7 @@ public final class PianoAudioUnit: AUAudioUnit {
         // anything `post`ed from here on, and restores the current parameter
         // values silently: `reset()` clears DSP state, not AU parameters.
         guard liveEngine != nil else { return }
-        pe_state_bump_reset_generation(state)
+        pe_state_request_reset(state)
         pe_state_publish_meter(state, 0, 0, 0)
     }
 

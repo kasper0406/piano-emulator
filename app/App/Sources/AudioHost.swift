@@ -155,7 +155,8 @@ public final class AudioHost: ObservableObject {
         _ engine: AVAudioEngine, _ unit: AVAudioUnit
     ) throws -> Double {
         let output = engine.outputNode.outputFormat(forBus: 0)
-        guard output.channelCount > 0,
+        // Zero of either is how the output says there is no device.
+        guard output.channelCount > 0, output.sampleRate > 0,
             let format = AVAudioFormat(
                 standardFormatWithSampleRate: output.sampleRate, channels: 2)
         else {
