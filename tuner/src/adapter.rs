@@ -1114,9 +1114,10 @@ mod tests {
     /// Salamander from its [`LibrarySpec`] and check it against the file the
     /// library actually ships.
     ///
-    /// Skips itself when the tree is not in this checkout — it is 707 MiB and
+    /// Ignored when the tree is not in this checkout — it is 707 MiB and
     /// gitignored — exactly as the other corpus tests do.
     #[test]
+    #[cfg_attr(not(salamander), ignore = "needs data/salamander")]
     fn the_salamander_description_agrees_with_the_shipped_sfz() {
         let root = repo().join("data/salamander");
         let Source::Shipped(name) = LibrarySpec::find("salamander").unwrap().source else {
@@ -1124,8 +1125,7 @@ mod tests {
         };
         let sfz = root.join(name);
         if !sfz.is_file() {
-            eprintln!("no data/salamander in this tree; skipping the description check");
-            return;
+            panic!("data/salamander is missing: run data/fetch_salamander.sh");
         }
         let spec = LibrarySpec::find("salamander").unwrap();
         let shipped = SampleLibrary::from_sfz(&sfz).unwrap();

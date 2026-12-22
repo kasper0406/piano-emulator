@@ -1,5 +1,5 @@
 name = "felt-intimate"
-description = "Soft felt chamber piano: warm soft-voiced felt hammers (elevated hysteresis, cushioned contact width), gentle soundboard roll-off with audible felt overtone detail, close-miked intimate stereo image, and short softly damped open-plate spruce soundboard response."
+description = "Hand-voiced soft felt chamber piano: warm soft-voiced felt hammers (elevated hysteresis, cushioned contact width), gentle soundboard roll-off with audible felt overtone detail, close-miked intimate stereo image, and short softly damped open-plate spruce soundboard response."
 
 [voicing]
 excitation_scale = 0.5
