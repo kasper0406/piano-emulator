@@ -245,8 +245,11 @@ impl Engine {
                 self.tray_noise();
             }
             PedalEvent::Sostenuto(on) => {
-                let held = self.held;
-                self.pedals.set_sostenuto(on, &held);
+                let mut raised = self.held;
+                for (r, v) in raised.iter_mut().zip(&self.voices) {
+                    *r |= v.damper_lift() >= DAMPERS_RAISED;
+                }
+                self.pedals.set_sostenuto(on, &raised);
             }
             PedalEvent::UnaCorda(on) => self.pedals.set_una_corda(on),
         }
@@ -262,12 +265,11 @@ impl Engine {
     /// sustain pedal is already held down does not synthesize a spurious
     /// pedal-down thump or damper-lift delay on the first render.
     pub fn set_pedals_silent(&mut self, sustain: f32, sostenuto: bool, una_corda: bool) {
-        // Sostenuto on its own first: which pedal went down first is not known
-        // here, and restoring both must not catch the whole instrument's dampers.
-        let held = self.held;
-        self.pedals.set_sustain(0.0);
-        self.pedals.set_sostenuto(sostenuto, &held);
         self.pedals.set_sustain(sustain);
+        // The held keys only: which pedal went down first is not known here, and
+        // restoring both must not catch the whole instrument's dampers.
+        let held = self.held;
+        self.pedals.set_sostenuto(sostenuto, &held);
         self.tray_down = self.pedals.sustain() >= DAMPERS_RAISED;
         if !self.tray_down {
             self.pedal_down.1.damp(&self.pedal_up.0);

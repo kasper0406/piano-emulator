@@ -12,8 +12,9 @@ pub fn has_damper(key: u8) -> bool {
     key < FIRST_UNDAMPED_KEY
 }
 
-/// Sustain-pedal position from which the dampers count as raised: where the
-/// felt leaves the strings in earnest.
+/// How far up a damper counts as raised, 0 on the string and 1 clear of it:
+/// where the felt leaves the strings in earnest. What the tray's noise and the
+/// sostenuto rail both go by.
 pub const DAMPERS_RAISED: f32 = 0.5;
 
 pub struct PedalState {
@@ -45,20 +46,15 @@ impl PedalState {
         self.sostenuto
     }
 
-    /// Engaging sostenuto captures every damper raised at that instant — by a
-    /// held key, or all of them by a sustain pedal at [`DAMPERS_RAISED`] or
-    /// beyond. The pedal's tab rail can only catch damper levers that are
-    /// already up, so keys pressed afterwards are not held. Only the rising edge
-    /// (`false -> true`) captures: repeated or continuous `true` messages while
-    /// the pedal is already down keep the originally captured set. Releasing it
-    /// drops the whole captured set at once.
-    pub fn set_sostenuto(&mut self, on: bool, held: &[bool; NUM_KEYS]) {
+    /// Engaging sostenuto captures every damper `raised` at that instant, by its
+    /// key or by the sustain pedal. The pedal's tab rail can only catch damper
+    /// levers that are already up, so keys pressed afterwards are not held. Only
+    /// the rising edge (`false -> true`) captures: repeated or continuous `true`
+    /// messages while the pedal is already down keep the originally captured
+    /// set. Releasing it drops the whole captured set at once.
+    pub fn set_sostenuto(&mut self, on: bool, raised: &[bool; NUM_KEYS]) {
         if on && !self.sostenuto {
-            self.captured = if self.sustain >= DAMPERS_RAISED {
-                [true; NUM_KEYS]
-            } else {
-                *held
-            };
+            self.captured = *raised;
         } else if !on {
             self.captured = [false; NUM_KEYS];
         }

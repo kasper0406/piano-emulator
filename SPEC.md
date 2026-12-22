@@ -117,7 +117,7 @@ Una corda: multiply K by ~0.7 and reduce struck-string count by one → softer, 
 - Damper = extra damping added to a string's modes: `sigma_damped_k = sigma_k + D * damper_weight(f_k)` where D gives release T60 ≈ 0.1–0.3 s (faster in treble), and `damper_weight` decreases for very high partials (dampers grip fundamentals better than very high partials — brief metallic "zing" on release is realistic).
 - Keys from G6 (MIDI 91) up have **no dampers** — always resonating.
 - **Sustain pedal:** continuous value 0..1. Effective damping multiplier `(1 - pedal)` on D (so 0.5 = half-pedal = partial damping). Applies to all keys not currently held.
-- **Sostenuto:** captures the set of dampers raised at pedal-down — those of the keys physically held, and all of them if the sustain pedal is down (0.5 or more); they stay lifted until pedal-up.
+- **Sostenuto:** captures the set of dampers raised at pedal-down — those of the keys physically held, and every other damper at least half-way off its string at that moment, as the sustain pedal holds them; they stay lifted until pedal-up.
 - **Una corda:** boolean; affects hammer as above.
 - Note-off with pedal up: engage damper (smoothly, over ~10 ms). Re-strike of a ringing string must NOT reset the banks — the new hammer pulse adds into the still-ringing state (this is physically what happens and audibly matters with the pedal down).
 
