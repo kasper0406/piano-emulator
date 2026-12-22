@@ -79,7 +79,7 @@ pub struct HammerParams {
     /// driving-point impedance and stiffness it works against are this many
     /// times a single string's, and each string receives this fraction of the
     /// force. It is the main reason a bass note's contact lasts three times a
-    /// treble note's.
+    /// treble note's. Under una corda the hammer meets one string fewer.
     pub strings: f32,
     /// Round trip from the strike point to the agraffe and back, in seconds.
     /// Sets where the string stops looking resistive and starts looking stiff.
@@ -196,6 +196,8 @@ pub struct Hammer {
     history: Vec<f32>,
     len: usize,
     cursor: usize,
+    /// Speed of the hardest blow in the pulse, m/s.
+    speed: f32,
 }
 
 impl Hammer {
@@ -207,6 +209,7 @@ impl Hammer {
             params,
             len: 0,
             cursor: 0,
+            speed: 0.0,
         }
     }
 
@@ -235,9 +238,16 @@ impl Hammer {
 
     /// Integrates a strike at `velocity` m/s into the pulse buffer and rewinds
     /// the read cursor. Allocation-free: both buffers are sized at construction.
+    ///
+    /// A strike during contact does not cut the blow it interrupts: what is
+    /// left of the old pulse runs on under the new one, and the string feels
+    /// the larger of the two forces, since there is one hammer.
     pub fn strike(&mut self, velocity: f32) {
+        let (offset, previous) = (self.cursor, self.speed);
+        let tail = if offset > 0 { self.len.saturating_sub(offset) } else { 0 };
         self.len = 0;
         self.cursor = 0;
+        self.speed = 0.0;
         if !velocity.is_finite() || velocity <= 0.0 {
             return;
         }
@@ -248,7 +258,12 @@ impl Hammer {
         };
         let m = self.params.mass;
         let p = self.params.exponent;
-        let two_z = 2.0 * self.params.impedance * self.params.strings;
+        let met = if self.una_corda {
+            (self.params.strings - 1.0).max(1.0)
+        } else {
+            self.params.strings
+        };
+        let two_z = 2.0 * self.params.impedance * met;
         let dt = 1.0 / (SAMPLE_RATE * OVERSAMPLE as f32);
 
         // How much of the reflection the model can carry as a delay: estimate
@@ -319,18 +334,40 @@ impl Hammer {
                 }
                 separated |= touched && x - y <= 0.0;
             }
-            // The banks are driven per string, so the force is shared out.
+            // The banks are driven per string, so the force is shared out: over
+            // the whole group, because una corda's redistribution of it over
+            // the strings the hammer meets is `string::strike_vector`'s.
             let sample = acc / (OVERSAMPLE as f32 * self.params.strings);
             if !sample.is_finite() {
                 self.len = 0;
                 self.cursor = 0;
                 return;
             }
-            self.pulse[n] = sample;
+            // In place: the tail is read ahead of where the pulse is written.
+            self.pulse[n] = if n < tail {
+                sample.max(self.pulse[offset + n])
+            } else {
+                sample
+            };
             self.len = n + 1;
             if separated {
                 break;
             }
+        }
+        if tail > self.len {
+            self.pulse.copy_within(offset + self.len..offset + tail, self.len);
+            self.len = tail;
+        }
+        self.speed = if tail > 0 { velocity.max(previous) } else { velocity };
+    }
+
+    /// Speed of the hardest blow whose pulse the string has not had all of, in
+    /// m/s; zero once the contact is over.
+    pub fn contact_speed(&self) -> f32 {
+        if self.cursor < self.len {
+            self.speed
+        } else {
+            0.0
         }
     }
 
@@ -513,6 +550,27 @@ mod tests {
             high_energy_fraction(&hard, 1000.0),
         );
         assert!(b_hard > b_soft * 1.2, "brightness {b_soft} -> {b_hard}");
+    }
+
+    /// A strike during contact runs on over what is left of the one before it:
+    /// the force is never under either, nor over the harder one's peak.
+    #[test]
+    fn a_strike_during_contact_does_not_cut_the_blow_it_interrupts() {
+        const READ: usize = crate::types::BLOCK;
+        for (first, second) in [(10u16, 30u16), (100, 20), (60, 64)] {
+            let (before, alone) = (struck(28, first), struck(28, second));
+            let mut h = struck(28, first);
+            h.advance(READ);
+            h.strike_midi(second);
+            let at = |p: &[f32], n: usize| p.get(n).copied().unwrap_or(0.0);
+            let (left, ceiling) = (&before.pulse()[READ..], peak(&before).max(peak(&alone)));
+            assert!(left.iter().any(|&f| f > 0.0), "the contact was already over");
+            for n in 0..MAX_PULSE_SAMPLES {
+                let want = at(left, n).max(at(alone.pulse(), n));
+                assert_eq!(at(h.pulse(), n), want, "{first} then {second}, sample {n}");
+                assert!(want <= ceiling);
+            }
+        }
     }
 
     #[test]

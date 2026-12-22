@@ -861,6 +861,10 @@ impl PartialSolution {
 /// taken about the row's mean, which is exactly 1, so the group's total
 /// excitation is the same at every velocity and nothing here is a second
 /// loudness law.
+///
+/// The same holds for the strings an una corda blow reaches: they take the
+/// missed string's share, about their own mean, so the hammer's whole force
+/// arrives whichever strings carry it.
 fn strike_vector(
     voicing: &Voicing,
     n: usize,
@@ -869,9 +873,18 @@ fn strike_vector(
     out: &mut [Cx; MAX_UNISON],
     tilt: &mut [Cx; MAX_UNISON],
 ) {
+    let missed = struck < n;
+    let mean = (0..struck)
+        .map(|j| f64::from(voicing.strike_share(j, n)))
+        .sum::<f64>()
+        / struck as f64;
+    let gain_k = gain_k * n as f64 / struck as f64;
     for (j, (slot, dslot)) in out[..n].iter_mut().zip(&mut tilt[..n]).enumerate() {
         if j < struck {
-            let share = f64::from(voicing.strike_share(j, n));
+            let mut share = f64::from(voicing.strike_share(j, n));
+            if missed {
+                share += 1.0 - mean;
+            }
             *slot = Cx::new(share * gain_k, 0.0);
             *dslot = Cx::new((share - 1.0) * gain_k, 0.0);
         } else {
@@ -2641,18 +2654,21 @@ mod tests {
             assert_eq!(a.hz, b.hz, "una corda moved a mode's frequency");
             assert_eq!(a.sigma, b.sigma, "una corda moved a mode's decay");
         }
-        // One string fewer under the hammer is a quieter note ...
-        assert!(s.partial_gain(1) < 0.8 * {
-            let mut plain = PianoString::new(
-                preset.string_params(60),
-                &preset.voicing,
-                PartialShaping::default(),
-            );
-            plain.set_una_corda(false);
-            plain.partial_gain(1)
-        });
-        // ... and putting the pedal back restores the mixture exactly.
+        // One string fewer under the hammer does not lose that string's share
+        // of the blow: the two it meets carry all of it, in another mixture.
+        let una_gain = s.partial_gain(1);
         s.set_una_corda(false);
+        assert!(
+            (una_gain / s.partial_gain(1) - 1.0).abs() < 0.01,
+            "una corda puts {una_gain} into the partial against {}",
+            s.partial_gain(1)
+        );
+        let moved = full
+            .iter()
+            .zip(&soft)
+            .fold(0.0f32, |m, (a, b)| m.max((a.gain_re - b.gain_re).abs()));
+        assert!(moved > 0.1 * una_gain, "una corda left the mixture alone");
+        // ... and putting the pedal back restores the mixture exactly.
         for (a, b) in full.iter().zip(&s.partial_modes(1)) {
             assert_eq!(a.gain_re, b.gain_re);
             assert_eq!(a.gain_im, b.gain_im);
