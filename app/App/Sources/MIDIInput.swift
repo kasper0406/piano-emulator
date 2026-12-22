@@ -7,10 +7,11 @@
 //  sixteen bits — the engine's fine velocity lane is reachable from a
 //  controller that has one (`SHIPPING.md` §4, the SL88 MK2).
 //
-//  No parsing happens here. The `MIDIEventList` goes to the audio unit whole,
-//  through `AUMIDIEventListBlock`, and is parsed once — in the render block, by
+//  Nothing is translated here. The `MIDIEventList` goes to the audio unit whole,
+//  through `AUMIDIEventListBlock`, and is parsed in the render block, by
 //  `MIDITranslation`, which is the same code the plugin uses when a DAW is the
-//  one sending. One parser, one set of rules.
+//  one sending. The same parser is run here only to know what each source is
+//  holding down, so that a keyboard whose cable is pulled lets go of it.
 //
 //  The block-based Core MIDI API is used throughout (`MIDIClientCreateWithBlock`,
 //  `MIDIInputPortCreateWithProtocol` with a receive block), so there is no
@@ -18,6 +19,7 @@
 //
 //  SPDX-License-Identifier: MIT
 
+import CPianoEmulator
 import CoreMIDI
 import Foundation
 import os
@@ -25,13 +27,18 @@ import os
 final class MIDIInput: @unchecked Sendable {
     /// Called on Core MIDI's receive thread, once per arriving list.
     var onEventList: ((UnsafePointer<MIDIEventList>) -> Void)?
-    /// Called whenever the set of connected sources changes.
+    /// Called on the main thread with MIDI 1.0 messages that let go of what a
+    /// source was holding when it went away.
+    var onRelease: ((_ status: UInt8, _ d1: UInt8, _ d2: UInt8) -> Void)?
+    /// Called on the main thread whenever the set of connected sources changes.
     var onSourcesChanged: (([String]) -> Void)?
 
     private var client = MIDIClientRef()
     private var port = MIDIPortRef()
     private var virtualDestination = MIDIEndpointRef()
-    private var connected: Set<MIDIEndpointRef> = []
+    private let held = HeldBySource()
+    /// Whatever plays our virtual destination.
+    private static let virtualSource = MIDIEndpointRef(0)
 
     private static let log = Logger(subsystem: "dev.pianoemulator.app", category: "MIDIInput")
 
@@ -40,8 +47,9 @@ final class MIDIInput: @unchecked Sendable {
             [weak self] notification in
             // `kMIDIMsgSetupChanged` covers a keyboard being plugged in or
             // pulled out; rescanning is cheap and idempotent.
+            // Core MIDI picks the thread this arrives on.
             if notification.pointee.messageID == .msgSetupChanged {
-                self?.connectAllSources()
+                DispatchQueue.main.async { self?.connectAllSources() }
             }
         }
         guard status == noErr else {
@@ -51,19 +59,24 @@ final class MIDIInput: @unchecked Sendable {
 
         status = MIDIInputPortCreateWithProtocol(
             client, "Input" as CFString, ._2_0, &port
-        ) { [weak self] eventList, _ in
-            self?.onEventList?(eventList)
+        ) { [weak self] eventList, source in
+            // The connection's refCon is the source's own number.
+            guard let self else { return }
+            self.held.receive(
+                eventList, from: MIDIEndpointRef(UInt(bitPattern: source)), forward: self.onEventList)
         }
         if status != noErr {
             MIDIInput.log.error("MIDIInputPortCreateWithProtocol failed: \(status)")
         }
 
+        held.add(MIDIInput.virtualSource)
         // A virtual destination, so any other app on the machine can play this
         // piano without a cable.
         status = MIDIDestinationCreateWithProtocol(
             client, "Piano Emulator" as CFString, ._2_0, &virtualDestination
         ) { [weak self] eventList, _ in
-            self?.onEventList?(eventList)
+            guard let self else { return }
+            self.held.receive(eventList, from: MIDIInput.virtualSource, forward: self.onEventList)
         }
         if status != noErr {
             MIDIInput.log.error("MIDIDestinationCreateWithProtocol failed: \(status)")
@@ -73,6 +86,7 @@ final class MIDIInput: @unchecked Sendable {
     }
 
     func stop() {
+        for source in held.sources { release(source) }
         if virtualDestination != 0 { MIDIEndpointDispose(virtualDestination) }
         if port != 0 { MIDIPortDispose(port) }
         if client != 0 { MIDIClientDispose(client) }
@@ -81,16 +95,30 @@ final class MIDIInput: @unchecked Sendable {
         client = 0
     }
 
+    private func release(_ source: MIDIEndpointRef) {
+        for message in held.remove(source) { onRelease?(message.status, message.d1, message.d2) }
+    }
+
     private func connectAllSources() {
         guard port != 0 else { return }
         var names: [String] = []
+        let present = Set((0..<MIDIGetNumberOfSources()).map(MIDIGetSource))
+        let connected = held.sources.subtracting([MIDIInput.virtualSource])
+        for source in connected.subtracting(present) {
+            // Usually refused, the source being gone; needed if the same
+            // endpoint comes back.
+            MIDIPortDisconnectSource(port, source)
+            release(source)
+        }
         for index in 0..<MIDIGetNumberOfSources() {
             let source = MIDIGetSource(index)
             guard source != 0 else { continue }
             names.append(MIDIInput.name(of: source))
             if !connected.contains(source) {
-                if MIDIPortConnectSource(port, source, nil) == noErr {
-                    connected.insert(source)
+                held.add(source)
+                let refCon = UnsafeMutableRawPointer(bitPattern: UInt(source))
+                if MIDIPortConnectSource(port, source, refCon) != noErr {
+                    _ = held.remove(source)
                 }
             }
         }
@@ -105,5 +133,71 @@ final class MIDIInput: @unchecked Sendable {
             return "unnamed source"
         }
         return value as String
+    }
+}
+
+/// What each connected source is holding down. Written on Core MIDI's receive
+/// thread and the main one.
+final class HeldBySource: @unchecked Sendable {
+    private struct Held {
+        var keys: Set<UInt8> = []
+        /// CC 64, 66 and 67.
+        var pedals: Set<UInt8> = []
+
+        mutating func update(_ event: pe_event_t) {
+            func set(_ controller: UInt8) {
+                if event.value > 0 { pedals.insert(controller) } else { pedals.remove(controller) }
+            }
+            switch event.kind {
+            case MIDITranslation.Kind.noteOn: keys.insert(UInt8(event.key))
+            case MIDITranslation.Kind.noteOff: keys.remove(UInt8(event.key))
+            case MIDITranslation.Kind.allNotesOff: keys.removeAll()
+            case MIDITranslation.Kind.sustain: set(MIDITranslation.ccSustain)
+            case MIDITranslation.Kind.sostenuto: set(MIDITranslation.ccSostenuto)
+            case MIDITranslation.Kind.unaCorda: set(MIDITranslation.ccUnaCorda)
+            default: break
+            }
+        }
+    }
+
+    private let lock = NSLock()
+    private var held: [MIDIEndpointRef: Held] = [:]
+
+    var sources: Set<MIDIEndpointRef> {
+        lock.lock()
+        defer { lock.unlock() }
+        return Set(held.keys)
+    }
+
+    func add(_ source: MIDIEndpointRef) {
+        lock.lock()
+        defer { lock.unlock() }
+        held[source] = Held()
+    }
+
+    /// Notes what a list does and passes it on, under the lock, so that nothing
+    /// a source sent can land after its release.
+    func receive(
+        _ eventList: UnsafePointer<MIDIEventList>, from source: MIDIEndpointRef,
+        forward: ((UnsafePointer<MIDIEventList>) -> Void)?
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard held[source] != nil else { return }
+        MIDITranslation.parse(eventList) { held[source]!.update($0) }
+        forward?(eventList)
+    }
+
+    /// Forgets a source and returns the MIDI 1.0 messages that let go of what
+    /// it held, except what another source holds too.
+    func remove(_ source: MIDIEndpointRef) -> [(status: UInt8, d1: UInt8, d2: UInt8)] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let gone = held.removeValue(forKey: source) else { return [] }
+        let others = held.values
+        let keys = gone.keys.filter { key in !others.contains { $0.keys.contains(key) } }
+        let pedals = gone.pedals.filter { pedal in !others.contains { $0.pedals.contains(pedal) } }
+        return keys.sorted().map { (0x80, $0, UInt8(MIDITranslation.defaultReleaseVelocity)) }
+            + pedals.sorted().map { (0xB0, $0, 0) }
     }
 }

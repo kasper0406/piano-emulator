@@ -49,17 +49,64 @@ public final class AudioHost: ObservableObject {
     @Published public private(set) var failure: String?
     @Published public private(set) var midiSources: [String] = []
 
-    private let engine = AVAudioEngine()
+    private let engine: AVAudioEngine
+    private let description: AudioComponentDescription
+    /// Everything that changes the engine runs here, in order. Starting it
+    /// builds the piano — hundreds of milliseconds — so not on the main thread,
+    /// or the window is frozen while the piano is strung.
+    private let graphQueue = DispatchQueue(label: "dev.pianoemulator.graph", qos: .userInitiated)
+    /// Between `start` and `stop`, whether or not the engine has got there yet.
+    private var wanted = false
+    private var instantiating = false
     private var audioUnit: AVAudioUnit?
+    private var configurationObserver: NSObjectProtocol?
     private var sender: AUMIDISender?
     private var midi: MIDIInput?
 
     private static let log = Logger(subsystem: "dev.pianoemulator.app", category: "AudioHost")
 
-    public init() {}
+    public init(
+        engine: AVAudioEngine = AVAudioEngine(),
+        description: AudioComponentDescription = PianoIdentity.componentDescription
+    ) {
+        self.engine = engine
+        self.description = description
+    }
 
+    /// Starts the instrument, or does nothing if it is already started. The
+    /// audio unit is made once and kept across `stop`.
     public func start() {
-        let description = PianoIdentity.componentDescription
+        guard !wanted else { return }
+        wanted = true
+        failure = nil
+        // The engine stops itself when the output device changes, or changes
+        // its rate, and says so on a thread of its own.
+        configurationObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+        ) { [weak self] _ in
+            DispatchQueue.main.async { self?.run() }
+        }
+        if audioUnit != nil {
+            run()
+        } else if !instantiating {
+            instantiate()
+        }
+    }
+
+    public func stop() {
+        guard wanted else { return }
+        wanted = false
+        if let configurationObserver {
+            NotificationCenter.default.removeObserver(configurationObserver)
+        }
+        configurationObserver = nil
+        midi?.stop()
+        midi = nil
+        let engine = self.engine
+        graphQueue.async { engine.stop() }
+    }
+
+    private func instantiate() {
         let existing = AVAudioUnitComponentManager.shared().components(matching: description)
         if existing.isEmpty {
             AUAudioUnit.registerSubclass(
@@ -71,79 +118,94 @@ public final class AudioHost: ObservableObject {
         }
         statusLine = "loading the instrument…"
 
+        instantiating = true
         AVAudioUnit.instantiate(with: description, options: []) { [weak self] unit, error in
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.instantiating = false
                 guard let unit else {
+                    self.stop()
                     self.failure =
                         error?.localizedDescription ?? "the audio unit could not be instantiated"
                     self.statusLine = "no instrument"
                     return
                 }
-                self.attach(unit)
+                self.audioUnit = unit
+                self.run()
             }
         }
     }
 
-    private func attach(_ unit: AVAudioUnit) {
-        audioUnit = unit
-        engine.attach(unit)
-        engine.connect(unit, to: engine.mainMixerNode, format: nil)
-        engine.prepare()
-
-        // `pe_create` builds 88 voices and every coefficient — hundreds of
-        // milliseconds — and it happens inside `engine.start()`, through
-        // `allocateRenderResources`. Off the main thread, or the window is
-        // frozen while the piano is strung.
-        statusLine = "stringing the piano…"
+    /// Brings the engine up at the hardware's present rate, if it is not
+    /// already.
+    private func run() {
+        guard wanted, let unit = audioUnit else { return }
+        if controller == nil { statusLine = "stringing the piano…" }
         let engine = self.engine
-        DispatchQueue.global(qos: .userInitiated).async {
-            var startError: Error?
-            do {
-                try engine.start()
-            } catch {
-                startError = error
-            }
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                if let startError {
-                    self.failure = startError.localizedDescription
-                    self.statusLine = "the audio engine did not start"
-                    return
-                }
-                self.engineDidStart(unit)
-            }
+        graphQueue.async { [weak self] in
+            let outcome = Result { try AudioHost.connectAndStart(engine, unit) }
+            DispatchQueue.main.async { self?.didRun(unit, outcome) }
         }
     }
 
-    private func engineDidStart(_ unit: AVAudioUnit) {
-        let sender = AUMIDISender(unit: unit)
-        self.sender = sender
-        let controller = PianoController(audioUnit: unit.auAudioUnit)
-        controller.noteSink = sender
-        self.controller = controller
+    /// Connects the instrument at the output's own rate, so that the only
+    /// resampler in the path is the one behind the C ABI, and starts the
+    /// engine. Returns the rate the instrument runs at.
+    private nonisolated static func connectAndStart(
+        _ engine: AVAudioEngine, _ unit: AVAudioUnit
+    ) throws -> Double {
+        let output = engine.outputNode.outputFormat(forBus: 0)
+        guard output.channelCount > 0,
+            let format = AVAudioFormat(
+                standardFormatWithSampleRate: output.sampleRate, channels: 2)
+        else {
+            throw NSError(
+                domain: NSOSStatusErrorDomain, code: Int(kAudioUnitErr_FormatNotSupported),
+                userInfo: [NSLocalizedDescriptionKey: "there is no audio output device"])
+        }
+        if engine.isRunning, unit.outputFormat(forBus: 0) == format { return format.sampleRate }
+        engine.stop()
+        if unit.engine == nil { engine.attach(unit) }
+        engine.connect(unit, to: engine.mainMixerNode, format: format)
+        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: output)
+        engine.prepare()
+        try engine.start()
+        return unit.auAudioUnit.outputBusses[0].format.sampleRate
+    }
 
-        let rate = engine.outputNode.outputFormat(forBus: 0).sampleRate
-        let bypassed = rate == Double(PE_ENGINE_SAMPLE_RATE)
-        statusLine = String(
-            format: "%.0f Hz — %@", rate,
-            bypassed
-                ? "the boundary resampler is bypassed: this is the offline render, sample for sample"
-                : "boundary-resampled from the engine's own 48 kHz")
-        midiPath = sender.pathDescription
+    private func didRun(_ unit: AVAudioUnit, _ outcome: Result<Double, Error>) {
+        guard wanted else { return }
+        switch outcome {
+        case .failure(let error):
+            failure = error.localizedDescription
+            statusLine = "the audio engine did not start"
+            return
+        case .success(let rate):
+            failure = nil
+            statusLine = String(
+                format: "%.0f Hz — %@", rate,
+                rate == Double(PE_ENGINE_SAMPLE_RATE)
+                    ? "the boundary resampler is bypassed: this is the offline render, sample for sample"
+                    : "boundary-resampled from the engine's own 48 kHz")
+        }
+        if controller == nil {
+            let sender = AUMIDISender(unit: unit)
+            self.sender = sender
+            let controller = PianoController(audioUnit: unit.auAudioUnit)
+            controller.noteSink = sender
+            self.controller = controller
+            midiPath = sender.pathDescription
+        }
+        if midi == nil, let sender { startMIDI(into: sender) }
+    }
 
+    private func startMIDI(into sender: AUMIDISender) {
         let midi = MIDIInput()
         midi.onEventList = { [weak sender] list in sender?.send(eventList: list) }
-        midi.onSourcesChanged = { names in
-            DispatchQueue.main.async { [weak self] in self?.midiSources = names }
-        }
+        midi.onRelease = { [weak sender] in sender?.send(status: $0, d1: $1, d2: $2) }
+        midi.onSourcesChanged = { [weak self] names in self?.midiSources = names }
         midi.start()
         self.midi = midi
-    }
-
-    public func stop() {
-        midi?.stop()
-        engine.stop()
     }
 }
 
@@ -199,14 +261,7 @@ final class AUMIDISender: PianoNoteSink, @unchecked Sendable {
         }
         // No event-list block: unpack the UMP into MIDI 1.0 bytes, which is the
         // only shape the older routes take.
-        for packet in eventList.unsafeSequence() {
-            let words = UnsafeRawPointer(packet)
-                .advanced(by: MemoryLayout<MIDIEventPacket>.offset(of: \.words)!)
-                .assumingMemoryBound(to: UInt32.self)
-            MIDITranslation.parseUMP(words, count: Int(packet.pointee.wordCount)) { event in
-                sendTranslated(event)
-            }
-        }
+        MIDITranslation.parse(eventList) { sendTranslated($0) }
     }
 
     /// A `pe_event_t` that has already been translated, put back onto the wire
