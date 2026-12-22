@@ -985,13 +985,13 @@ public final class PianoAudioUnit: AUAudioUnit {
         case .MIDI:
             let midi = event.pointee.MIDI
             guard midi.length >= 2 else { return }
-            if let translated = MIDITranslation.fromMIDI1(
+            MIDITranslation.fromMIDI1(
                 statusByte: midi.data.0, d1: midi.data.1,
-                d2: midi.length >= 3 ? midi.data.2 : 0)
-            {
-                recordMidiPedalState(translated, state: state)
+                d2: midi.length >= 3 ? midi.data.2 : 0
+            ) {
+                recordMidiPedalState($0, state: state)
                 appendEvent(
-                    translated, offset: offset, rendered: &rendered,
+                    $0, offset: offset, rendered: &rendered,
                     maxQueuedOffset: &maxQueuedOffset, engine: engine, left: left, right: right,
                     scratch: scratch, eventCount: &eventCount)
             }
