@@ -227,12 +227,9 @@ final class AUMIDISender: PianoNoteSink, @unchecked Sendable {
     private let instrument: AVAudioUnitMIDIInstrument?
     private let eventListBlock: AUMIDIEventListBlock?
     private let eventBlock: AUScheduleMIDIEventBlock?
-    /// One `MIDIEventList` of scratch, allocated once, so that building a
-    /// one-message list does not allocate on the MIDI thread.
-    private let scratch: UnsafeMutablePointer<MIDIEventList>
 
     let pathDescription: String
-    /// What the keyboards hold, which the panic button lets go of too.
+    /// What the keyboards and the screen hold, which the panic button lets go of.
     let held = HeldBySource()
 
     init(unit: AVAudioUnit) {
@@ -240,8 +237,6 @@ final class AUMIDISender: PianoNoteSink, @unchecked Sendable {
         instrument = unit as? AVAudioUnitMIDIInstrument
         eventListBlock = auAudioUnit.scheduleMIDIEventListBlock
         eventBlock = auAudioUnit.scheduleMIDIEventBlock
-        scratch = UnsafeMutablePointer<MIDIEventList>.allocate(capacity: 1)
-        scratch.initialize(to: MIDIEventList())
         if eventListBlock != nil {
             pathDescription = "MIDI 2.0 event lists"
         } else if eventBlock != nil {
@@ -251,10 +246,6 @@ final class AUMIDISender: PianoNoteSink, @unchecked Sendable {
         } else {
             pathDescription = "no MIDI path — this is a bug"
         }
-    }
-
-    deinit {
-        scratch.deallocate()
     }
 
     /// A whole `MIDIEventList` straight from Core MIDI, unopened where it can
@@ -295,14 +286,9 @@ final class AUMIDISender: PianoNoteSink, @unchecked Sendable {
 
     func send(status: UInt8, d1: UInt8, d2: UInt8) {
         if let eventListBlock {
-            // One MIDI 1.0 channel-voice message as a single-word UMP on group
-            // 0: `[mt=2][group=0][status|channel][d1][d2]`.
-            var word: UInt32 = (0x2 << 28) | (UInt32(status) << 16) | (UInt32(d1) << 8) | UInt32(d2)
-            var packet = MIDIEventListInit(scratch, ._1_0)
-            packet = MIDIEventListAdd(
-                scratch, MemoryLayout<MIDIEventList>.size, packet, 0, 1, &word)
-            _ = eventListBlock(AUEventSampleTimeImmediate, 0, UnsafePointer(scratch))
-            _ = packet
+            AUMIDISender.withEventList(status, d1, d2) {
+                _ = eventListBlock(AUEventSampleTimeImmediate, 0, $0)
+            }
             return
         }
         if let eventBlock {
@@ -317,16 +303,37 @@ final class AUMIDISender: PianoNoteSink, @unchecked Sendable {
         instrument?.sendMIDIEvent(status, data1: d1, data2: d2)
     }
 
-    func noteOn(key: UInt8, velocity: UInt8) {
-        send(status: 0x90, d1: key, d2: velocity)
+    /// One MIDI 1.0 channel-voice message as a single-word UMP on group 0:
+    /// `[mt=2][group=0][status|channel][d1][d2]`.
+    private static func withEventList(
+        _ status: UInt8, _ d1: UInt8, _ d2: UInt8, _ body: (UnsafePointer<MIDIEventList>) -> Void
+    ) {
+        var list = MIDIEventList()
+        var word: UInt32 = (0x2 << 28) | (UInt32(status) << 16) | (UInt32(d1) << 8) | UInt32(d2)
+        let packet = MIDIEventListInit(&list, ._1_0)
+        _ = MIDIEventListAdd(&list, MemoryLayout<MIDIEventList>.size, packet, 0, 1, &word)
+        body(&list)
     }
 
-    func noteOff(key: UInt8, velocity: UInt8) {
-        send(status: 0x80, d1: key, d2: velocity)
+    /// What is played on screen goes the way of a keyboard's MIDI, so that the
+    /// piano hears it in the order `held` has it. The pedals too: a parameter
+    /// moved in the same render as a MIDI pedal is applied before it, whichever
+    /// came last.
+    private func playOnScreen(_ status: UInt8, _ d1: UInt8, _ d2: UInt8) {
+        AUMIDISender.withEventList(status, d1, d2) {
+            held.receive($0, from: HeldBySource.panel, forward: send(eventList:))
+        }
     }
 
-    func pedalWillMove(_ controller: UInt8, to position: Float) {
-        held.panelMoves(controller, to: position)
+    func noteOn(key: UInt8, velocity: UInt8) { playOnScreen(0x90, key, velocity) }
+
+    func noteOff(key: UInt8, velocity: UInt8) { playOnScreen(0x80, key, velocity) }
+
+    func movePedal(_ controller: UInt8, to position: Float) -> Bool {
+        if position.isFinite {
+            playOnScreen(0xB0, controller, UInt8((min(max(position, 0), 1) * 127).rounded()))
+        }
+        return true
     }
 
     func allNotesOff() {

@@ -25,13 +25,13 @@ public protocol PianoNoteSink: AnyObject {
     func noteOn(key: UInt8, velocity: UInt8)
     func noteOff(key: UInt8, velocity: UInt8)
     func allNotesOff()
-    /// A pedal (CC 64, 66 or 67) is about to be moved on screen, through its
-    /// parameter.
-    func pedalWillMove(_ controller: UInt8, to position: Float)
+    /// Moves a pedal (CC 64, 66 or 67), if this sink does that. False leaves it
+    /// to the pedal's parameter, which is what a host can automate.
+    func movePedal(_ controller: UInt8, to position: Float) -> Bool
 }
 
 extension PianoNoteSink {
-    public func pedalWillMove(_ controller: UInt8, to position: Float) {}
+    public func movePedal(_ controller: UInt8, to position: Float) -> Bool { false }
 }
 
 public enum PianoParameter {
@@ -167,7 +167,7 @@ public final class PianoController: ObservableObject {
 
     private func push(_ address: AUParameterAddress, _ value: Float, pedal: UInt8? = nil) {
         guard !pushing else { return }
-        if let pedal { noteSink?.pedalWillMove(pedal, to: value) }
+        if let pedal, noteSink?.movePedal(pedal, to: value) == true { return }
         parameter(address)?.setValue(value, originator: nil)
     }
 

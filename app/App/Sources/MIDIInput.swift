@@ -148,8 +148,8 @@ final class HeldBySource: @unchecked Sendable {
         var pedals: [UInt8: (position: Float, order: UInt64)] = [:]
     }
 
-    /// The pedals on screen are one more source, which never leaves.
-    private static let panel = MIDIEndpointRef.max
+    /// The keys and pedals on screen are one more source, which never leaves.
+    static let panel = MIDIEndpointRef.max
 
     private let lock = NSLock()
     private var held = [panel: Held()]
@@ -158,7 +158,11 @@ final class HeldBySource: @unchecked Sendable {
     private var heard: [UInt8: (position: Float, source: MIDIEndpointRef)] = [:]
 
     private func update(_ source: MIDIEndpointRef, _ event: pe_event_t) {
-        func pedal(_ controller: UInt8) { move(controller, to: event.value, by: source) }
+        func pedal(_ controller: UInt8) {
+            order += 1
+            held[source]!.pedals[controller] = (event.value, order)
+            heard[controller] = (event.value, source)
+        }
         switch event.kind {
         case MIDITranslation.Kind.noteOn: held[source]!.keys.insert(UInt8(event.key))
         case MIDITranslation.Kind.noteOff: held[source]!.keys.remove(UInt8(event.key))
@@ -170,18 +174,6 @@ final class HeldBySource: @unchecked Sendable {
         case MIDITranslation.Kind.unaCorda: pedal(MIDITranslation.ccUnaCorda)
         default: break
         }
-    }
-
-    private func move(_ controller: UInt8, to position: Float, by source: MIDIEndpointRef) {
-        order += 1
-        held[source]!.pedals[controller] = (position, order)
-        heard[controller] = (position, source)
-    }
-
-    func panelMoves(_ controller: UInt8, to position: Float) {
-        lock.lock()
-        defer { lock.unlock() }
-        move(controller, to: position, by: HeldBySource.panel)
     }
 
     var sources: Set<MIDIEndpointRef> {

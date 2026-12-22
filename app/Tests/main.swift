@@ -750,11 +750,11 @@ func a_source_that_leaves_lets_go() throws {
     held.add(2)
     send(1, 0xB0, 64, 127)
     send(2, 0xB0, 64, 32)
-    held.panelMoves(64, to: 0)
+    send(HeldBySource.panel, 0xB0, 64, 0)
     let screen = remove(2)
     check(screen == [], "the pedal lifted on screen stays up: \(screen)")
     held.add(2)
-    held.panelMoves(64, to: 0.5)
+    send(HeldBySource.panel, 0xB0, 64, 64)
     send(2, 0xB0, 64, 127)
     let back = remove(2)
     check(back == ["176 64 64"], "or goes back to where it was put: \(back)")
@@ -965,21 +965,59 @@ func the_app_follows_the_hardware() throws {
     sender.held.remove([1]) { _, key, _ in released.append(key) }
     check(released == [], "the panic button lets go of a keyboard's keys: \(released)")
 
-    // The pedal on screen, moved after two keyboards' pedals; one is unplugged.
-    let held = (host.controller!.noteSink as! AUMIDISender).held
-    for (source, position): (MIDIEndpointRef, UInt8) in [(1, 127), (2, 32)] {
-        held.add(source)
-        withEventList(0xB0, 64, position) {
+    // The pedal on screen against two keyboards' pedals, one of which leaves.
+    let controller = host.controller!
+    let held = (controller.noteSink as! AUMIDISender).held
+    func play(_ source: MIDIEndpointRef, _ status: UInt8, _ d1: UInt8, _ d2: UInt8) {
+        withEventList(status, d1, d2) {
             held.receive($0, from: source, forward: sender.send(eventList:))
         }
     }
+    for renderBetween in [true, false] {
+        let when = renderBetween ? "in a later render" : "in the same render"
+        held.add(1)
+        held.add(2)
+        controller.sustain = 0.3
+        play(1, 0xB0, 64, 127)
+        play(2, 0xB0, 64, 32)
+        if renderBetween { _ = try peak(seconds: 0.1) }
+        controller.sustain = 0
+        _ = try peak(seconds: 0.1)
+        check(sustain() == 0, "\(when): the pedal lifted on screen is up")
+        held.remove([2], release: sender.send)
+        _ = try peak(seconds: 0.1)
+        check(sustain() == 0, "\(when): and stays up when a keyboard leaves")
+        held.remove([1], release: sender.send)
+    }
+    controller.sustain = 2
+    controller.sustain = .nan
     _ = try peak(seconds: 0.1)
-    host.controller!.readParameters()
-    host.controller!.sustain = 0
-    held.remove([2], release: sender.send)
+    check(sustain() == 1, "a pedal goes no further than down: \(sustain())")
+    controller.sustain = 0
+    controller.sostenuto = true
+    controller.unaCorda = true
     _ = try peak(seconds: 0.1)
-    check(sustain() == 0, "the pedal lifted on screen stays up when a keyboard leaves")
+    check(
+        (units()[0].auAudioUnit as! PianoAudioUnit).appliedParameters[0..<3] == [0, 1, 1],
+        "the other two pedals work from the screen")
+    controller.sostenuto = false
+    controller.unaCorda = false
+
+    // A key held on screen and on a keyboard that leaves.
+    held.add(1)
+    play(1, 0x90, 48, 90)
+    controller.noteOn(key: 48, velocity: 90)
+    _ = try peak(seconds: 0.1)
     held.remove([1], release: sender.send)
+    _ = try peak(seconds: 1.5)
+    let stillHeld = try peak(seconds: 0.1)
+    controller.noteOff(key: 48)
+    _ = try peak(seconds: 1.5)
+    let letGo = try peak(seconds: 0.1)
+    check(
+        stillHeld > 0.001 && letGo < 0.001,
+        "a key held on screen sounds until it is let go of there: "
+            + "\(db(stillHeld)), then \(db(letGo)) dBFS")
 
     sender.send(status: 0xB0, d1: 64, d2: 127)
     _ = try peak(seconds: 0.1)
