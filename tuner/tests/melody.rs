@@ -359,8 +359,7 @@ fn column<'a>(columns: &'a [Column], metric: &str, window: Window) -> &'a Column
 /// off theirs — and never under the distance between two takes of one key.
 fn gate(metric: &str, window: Window) {
     let Some(columns) = shipped() else {
-        eprintln!("no data/salamander in this tree; skipping the melody gate");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let c = column(columns, metric, window);
     if c.gated_on_balance {
@@ -516,6 +515,7 @@ fn gate(metric: &str, window: Window) {
 
 /// The drawn `notes.partial_gains` rows, heard as a tune.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn no_note_of_the_line_is_rougher_than_the_rest() {
     gate("roughness", Window::Head);
 }
@@ -531,23 +531,27 @@ fn no_note_of_the_line_is_rougher_than_the_rest() {
 /// own scatter is 0.88 dB and the bar 1.10, and the engine's 0.44 is inside
 /// it. The engine did not move: the yardstick was wrong.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn no_note_of_the_line_wobbles_unlike_the_rest() {
     gate("wobble", Window::Head);
 }
 
 /// Brilliance at absolute frequency, heard as a tune.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn no_note_of_the_line_is_brighter_than_the_rest() {
     gate("hf", Window::Head);
 }
 
 /// The tail of the note, which is where `notes.partial_sigma_scale` lives.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn no_note_of_the_lines_tail_is_rougher_than_the_rest() {
     gate("roughness", Window::Tail);
 }
 
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn no_note_of_the_lines_tail_wobbles_unlike_the_rest() {
     gate("wobble", Window::Tail);
 }
@@ -562,6 +566,7 @@ fn no_note_of_the_lines_tail_wobbles_unlike_the_rest() {
 /// keys nobody recorded it reads **3.76 at D4**, and C4's own departure is
 /// **1.88**.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn no_note_of_the_lines_tail_is_brighter_than_the_rest() {
     gate("hf", Window::Tail);
 }
@@ -613,6 +618,7 @@ fn the_two_loudspeakers_play_this_line_as_the_recording_does() {
 /// uniform lean the line's own trend cannot see, and the line's own spread
 /// convicts note-to-note jumps a median cannot see because they cancel in it.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn the_lines_pitches_come_out_of_the_loudspeaker_the_recordings_do() {
     gate("balance", Window::Head);
 }
@@ -646,6 +652,7 @@ fn the_lines_pitches_come_out_of_the_loudspeaker_the_recordings_do() {
 /// successor for "a statistic scored on the tune's own register rather than on
 /// the whole recorded ladder"; this is it.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn no_note_of_the_line_arrives_from_two_places_at_once() {
     gate("splitting", Window::Head);
 }
@@ -663,10 +670,10 @@ fn no_note_of_the_line_arrives_from_two_places_at_once() {
 /// `R = m(1 − B)`, and over 174-456 Hz `Re B > 0`, so it is not a widener but a
 /// pan, and it pans left.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn the_balance_gate_fails_on_the_band_the_milestone_started_from() {
     let Some(sfz) = sfz() else {
-        eprintln!("no data/salamander in this tree; skipping the balance falsification");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let before = with_the_lobe_before_the_refit(shipped_preset());
     let (columns, _, _) = score(&before, &sfz);
@@ -714,10 +721,10 @@ against a bar of {:.2}, {}",
 /// sits **21.8 dB** away from its own second, third and fourth partials, where
 /// the recording's F4 sits 1.4 dB from its own.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn the_splitting_gate_fails_on_the_band_the_milestone_started_from() {
     let Some(sfz) = sfz() else {
-        eprintln!("no data/salamander in this tree; skipping the splitting falsification");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let before = with_the_lobe_before_the_refit(shipped_preset());
     let (columns, _, _) = score(&before, &sfz);
@@ -783,6 +790,7 @@ fn the_splitting_gate_fails_on_the_band_the_milestone_started_from() {
 /// factor and touches neither channel's amplitude, so a transposed note's
 /// `E_L/E_R` at its `k`-th partial *is* the donor take's.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn the_tunes_overtones_stay_where_the_recordings_do() {
     gate("comb", Window::Head);
 }
@@ -814,6 +822,7 @@ fn the_tunes_overtones_stay_where_the_recordings_do() {
 /// reports that: `balance` is the level and this column's other half is the
 /// time, and it is only their *product* that is wrong.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn the_lines_two_localisation_cues_agree_as_the_recordings_do() {
     gate("cue", Window::Head);
 }
@@ -832,10 +841,10 @@ fn the_lines_two_localisation_cues_agree_as_the_recordings_do() {
 /// **and** to move the interchannel time of the line's own notes, which is the
 /// attribution.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn the_cue_gate_fails_on_the_band_the_milestone_started_from() {
     let Some(sfz) = sfz() else {
-        eprintln!("no data/salamander in this tree; skipping the cue falsification");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let before = with_the_lobe_before_the_refit(shipped_preset());
     let (columns, _, _) = score(&before, &sfz);
@@ -895,10 +904,10 @@ fn the_cue_gate_fails_on_the_band_the_milestone_started_from() {
 /// A/B the moment the mechanism is replaced by the per-polarization gain trim
 /// item 467 names.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn the_comb_gate_fails_on_an_instrument_whose_polarization_spread_alternates_in_pan() {
     let Some(sfz) = sfz() else {
-        eprintln!("no data/salamander in this tree; skipping the pan-spread falsification");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     // **The A/B runs the other way round since `DECISIONS.md` 487**, and that
     // is the mechanism landing rather than the test changing its mind. Item 467
@@ -1072,6 +1081,7 @@ fn the_comb_gate_fails_on_an_instrument_whose_polarization_spread_alternates_in_
 /// band-shaped mechanism the preset has at that pitch. `melody::NoteTexture::lean_db`
 /// carries the six-point ladder that refused it.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn the_compass_does_not_walk_across_the_loudspeakers_with_pitch() {
     gate("gradient", Window::Head);
 }
@@ -1093,10 +1103,10 @@ fn the_compass_does_not_walk_across_the_loudspeakers_with_pitch() {
 /// `Preset::validate` gives has to name item 485 — otherwise the next person to
 /// meet a pre-485 preset reads a bare range and has nowhere to go.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn the_gradient_gate_fails_on_the_width_that_shipped() {
     let Some(sfz) = sfz() else {
-        eprintln!("no data/salamander in this tree; skipping the gradient falsification");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let mut wide = shipped_preset();
     let shipped_width = {
@@ -1165,10 +1175,10 @@ fn the_gradient_gate_fails_on_the_width_that_shipped() {
 /// cancels. An instrument the scored column calls fine and the new column
 /// convicts is exactly what "unscored dimension" means, and this test is it.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn the_comb_gate_fails_on_a_pair_that_stands_twice_as_wide() {
     let Some(sfz) = sfz() else {
-        eprintln!("no data/salamander in this tree; skipping the comb falsification");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let mut wide = shipped_preset();
     let shipped_spacing = {
@@ -1274,10 +1284,10 @@ its own median magnitude reads {:+.2} of the same bar",
 /// what it excluded and how large it was; this asserts that it is still there,
 /// still that large, and still the C4 both other items named.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn the_recordings_own_line_is_the_image_the_neutral_policy_excludes() {
     let Some(sfz) = sfz() else {
-        eprintln!("no data/salamander in this tree; skipping the balance control");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let preset = shipped_preset();
     let library = SampleLibrary::from_sfz(&sfz).expect("the library reads");
@@ -1482,10 +1492,10 @@ tilts {:+.3}/semitone, and its worst note carries {:.0} µs at {} against the he
 ///    compound, putting C4 as the line's worst tail `hf` outlier (> 2 dB above
 ///    shipped) and worsening the recorded-ladder tail `hf` seam (> 2 dB).
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn the_tail_gate_fails_when_the_low_band_carries_the_whole_rows_normaliser() {
     let Some(sfz) = sfz() else {
-        eprintln!("no data/salamander in this tree; skipping the tail falsification");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let shipped_col = shipped()
         .map(|cs| column(cs, "hf", Window::Tail))
@@ -1590,6 +1600,7 @@ fn the_tail_gate_fails_when_the_low_band_carries_the_whole_rows_normaliser() {
 /// piano's, on material where both words mean the same note — and at **-1.60**
 /// after `DECISIONS.md` 340 refit the event's level and its velocity law.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn the_hammer_is_no_louder_against_the_note_than_the_pianos_is() {
     gate("strike", Window::Head);
 }
@@ -1602,10 +1613,10 @@ fn the_hammer_is_no_louder_against_the_note_than_the_pianos_is() {
 /// its decay and every other table in the preset are untouched, so a column
 /// that moves here moves for one reason.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn the_strike_gate_fails_at_the_level_the_milestone_started_from() {
     let Some(sfz) = sfz() else {
-        eprintln!("no data/salamander in this tree; skipping the strike falsification");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let before = with_the_mechanism_before_the_refit(shipped_preset());
     let (columns, _, _) = score(&before, &sfz);
@@ -1647,10 +1658,10 @@ fn the_strike_gate_fails_at_the_level_the_milestone_started_from() {
 /// drawn decay row, so the population every bar above is measured on is the
 /// same population it was measured on before.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn the_drawn_decay_rows_are_all_keys_the_library_never_recorded() {
     let Some(sfz) = sfz() else {
-        eprintln!("no data/salamander in this tree; skipping the provenance control");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let library = SampleLibrary::from_sfz(&sfz).expect("the library loads");
     let recorded = RecordedKeys::from_library(&library).expect("the library records keys");
@@ -1683,10 +1694,10 @@ fn the_drawn_decay_rows_are_all_keys_the_library_never_recorded() {
 /// fail there — `DECISIONS.md` 331 quotes that as a finding rather than hiding
 /// it.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn the_gate_fails_on_the_preset_this_milestone_started_from() {
     let Some(sfz) = sfz() else {
-        eprintln!("no data/salamander in this tree; skipping the melody falsification");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let before = without_drawn_texture(shipped_preset());
     let (columns, _, _) = score(&before, &sfz);
@@ -1702,10 +1713,10 @@ fn the_gate_fails_on_the_preset_this_milestone_started_from() {
 /// The two lines are the same music, so a note measurable on one is measurable
 /// on the other, and the gate is never comparing 28 notes with 12.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn both_lines_measure_the_same_notes() {
     let Some(sfz) = sfz() else {
-        eprintln!("no data/salamander in this tree; skipping");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let (_, engine, reference) = score(&shipped_preset(), &sfz);
     assert_eq!(engine.len(), 28);
@@ -1727,10 +1738,10 @@ fn both_lines_measure_the_same_notes() {
 /// than on a hand-made one: four of the line's five pitches carry no per-note
 /// score, they are named, and the bar does not come from them.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn only_c4_of_the_melody_is_a_recording() {
     let Some(sfz) = sfz() else {
-        eprintln!("no data/salamander in this tree; skipping");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let library = SampleLibrary::from_sfz(&sfz).expect("the library reads");
     let recorded = RecordedKeys::from_library(&library).expect("recorded keys");
@@ -1879,6 +1890,7 @@ fn a_low_note_struck_into_a_tail(sample_rate: f64, strike_s: f64) -> Vec<f32> {
 /// **8.87 dB at C4 against a bar of 5.21**; after item 457's per-key level it
 /// reads **1.89 at A3**.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn every_note_of_the_line_is_as_loud_as_the_pianos_own() {
     gate("loudness", Window::Head);
 }
@@ -1899,10 +1911,10 @@ fn every_note_of_the_line_is_as_loud_as_the_pianos_own() {
 /// It asserts the key as well as the failure, because the listener named the
 /// key.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn the_loudness_gate_fails_on_the_policy_that_wrote_no_level_at_all() {
     let Some(sfz) = sfz() else {
-        eprintln!("no data/salamander in this tree; skipping the loudness falsification");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let mut before = shipped_preset();
     let shaping = ShapingConfig::default();

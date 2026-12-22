@@ -2013,11 +2013,11 @@ mod tests {
     /// that the file the benchmark will actually read parses whole and asks for
     /// nothing this player does not implement.
     #[test]
+    #[cfg_attr(not(salamander), ignore = "needs data/salamander")]
     fn the_salamander_instrument_asks_for_nothing_this_player_ignores() {
         let path = Path::new("../data/salamander/SalamanderGrandPiano-V3+20200602.sfz");
         if !path.exists() {
-            eprintln!("skipped: {} not fetched", path.display());
-            return;
+            panic!("data/salamander is missing: run data/fetch_salamander.sh");
         }
         let instrument = Instrument::from_sfz(path).unwrap();
         assert!(
@@ -2110,13 +2110,13 @@ mod tests {
 
     /// The one test that plays the recordings themselves: a pedalled phrase
     /// over a sampled key, its transposed neighbour and a key from another
-    /// register. Skipped, loudly, when the library has not been fetched.
+    /// register. Ignored when the library has not been fetched.
     #[test]
+    #[cfg_attr(not(salamander), ignore = "needs data/salamander")]
     fn the_salamander_library_renders_a_pedalled_phrase() {
         let sfz = Path::new("../data/salamander/SalamanderGrandPiano-V3+20200602.sfz");
         if !sfz.exists() {
-            eprintln!("skipped: {} not fetched", sfz.display());
-            return;
+            panic!("data/salamander is missing: run data/fetch_salamander.sh");
         }
         let mut sampler = Sampler::new(sfz).unwrap();
         let mut events = vec![TimedEvent::new(0.0, SamplerEvent::Sustain(1.0))];
