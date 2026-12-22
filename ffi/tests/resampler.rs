@@ -344,8 +344,11 @@ fn the_unity_ratio_filter_is_transparent_but_not_identical() {
 /// 31-40 % (`DECISIONS.md` 25b, 37) neither is a number worth designing around,
 /// which is what the claim was really saying. The gate is set at 2 % so that it
 /// fails on a filter that has grown rather than on a machine that is busy.
-#[cfg(not(debug_assertions))]
 #[test]
+#[cfg_attr(
+    any(debug_assertions, skip_perf_gates),
+    ignore = "wall clock: only meaningful in --release on an idle machine"
+)]
 fn the_boundary_costs_a_fraction_of_a_percent_of_a_core() {
     use std::time::Instant;
 
