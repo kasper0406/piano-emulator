@@ -118,11 +118,15 @@ sandbox_safe=$(plist_value sandboxSafe)
 [ "$sandbox_safe" = "true" ] || { echo "sandboxSafe is not true" >&2; exit 1; }
 echo "  sandboxSafe  true"
 
-for preset in default salamander-c5 felt-intimate vintage-honkytonk bright-stage; do
+# The factory presets are listed once, in `PresetLibrary.swift`; the project
+# copies the whole of `presets/`. Checked again in the built bundles below.
+presets=$(sed -n 's/.*resource: "\([^"]*\)".*/\1/p' "$here/Shared/PresetLibrary.swift")
+[ -n "$presets" ] || { echo "no presets in PresetLibrary.swift" >&2; exit 1; }
+for preset in $presets; do
     test -f "$root/presets/$preset.toml" ||
         { echo "presets/$preset.toml is missing — it is a factory preset" >&2; exit 1; }
 done
-echo "  presets  default.toml, salamander-c5.toml, felt-intimate.toml, vintage-honkytonk.toml, bright-stage.toml"
+echo "  presets " $presets
 
 # ---------------------------------------------------------------- the project
 
@@ -136,24 +140,40 @@ echo "  PianoEmulator.xcodeproj (generated from project.yml — do not edit it, 
 # ------------------------------------------------------------------ the build
 
 step "xcodebuild ($configuration, arm64, ad-hoc signed)"
-xcodebuild \
-    -project "$here/PianoEmulator.xcodeproj" \
-    -scheme PianoEmulator \
-    -configuration "$configuration" \
-    -derivedDataPath "$here/.build" \
-    build 2>&1 | grep -E "error:|warning:|BUILD" || true
-xcodebuild \
-    -project "$here/PianoEmulator.xcodeproj" \
-    -scheme ParityHarness \
-    -configuration "$configuration" \
-    -derivedDataPath "$here/.build" \
-    build 2>&1 | grep -E "error:|warning:|BUILD" || true
+# A compile that fails must stop the script: the products of the previous build
+# are still there, and would be shipped as this one's.
+build_scheme() {
+    log="$here/.build/$1.log"
+    mkdir -p "$here/.build"
+    status=0
+    xcodebuild \
+        -project "$here/PianoEmulator.xcodeproj" \
+        -scheme "$1" \
+        -configuration "$configuration" \
+        -derivedDataPath "$here/.build" \
+        build >"$log" 2>&1 || status=$?
+    grep -E "error:|warning:|BUILD" "$log" || true
+    if [ "$status" -ne 0 ]; then
+        echo "xcodebuild failed on $1 ($status); the whole log is $log" >&2
+        exit "$status"
+    fi
+}
+build_scheme PianoEmulator
+build_scheme ParityHarness
 
 products="$here/.build/Build/Products/$configuration"
 app="$products/Piano Emulator.app"
 appex="$app/Contents/PlugIns/PianoEmulatorAU.appex"
 test -d "$app" || { echo "no app was produced" >&2; exit 1; }
 test -d "$appex" || { echo "the appex is not embedded in the app" >&2; exit 1; }
+for bundle in "$app" "$appex"; do
+    for preset in $presets; do
+        test -f "$bundle/Contents/Resources/$preset.toml" ||
+            { echo "$preset.toml is not in $bundle" >&2; exit 1; }
+    done
+    test -f "$bundle/Contents/Resources/ATTRIBUTION.md" ||
+        { echo "ATTRIBUTION.md is not in $bundle" >&2; exit 1; }
+done
 
 rm -rf "$here/build"
 mkdir -p "$here/build"
@@ -169,8 +189,8 @@ du -sh "$here/build/Piano Emulator.app" | sed 's/^/  size   /'
 # ---------------------------------------------------------------- the harness
 
 if [ "$run_harness" -eq 1 ]; then
-    step "offline parity: the AU's own render block against the C harness's md5"
-    "$here/build/parity-harness" "$root/presets/default.toml" "$root/ffi/harness/phrase.mid"
+    step "offline parity: the AU's own render block against the C harness's render"
+    "$here/parity.sh" "$here/build/parity-harness" "$root/presets/default.toml"
 fi
 
 # ------------------------------------------------------------- registration
@@ -198,8 +218,9 @@ step "next"
 cat <<'EOF'
   open "app/build/Piano Emulator.app"          play it; this also registers the AUv3
   ./app/build.sh --register --auval             register and validate in one go
-  app/build/parity-harness - ffi/harness/phrase.mid          the built-in preset
-  app/build/parity-harness presets/salamander-c5.toml ffi/harness/phrase.mid
+  app/parity.sh app/build/parity-harness        the built-in, default and
+                                                Salamander presets against C
+  app/test.sh                                   the regression tests
   app/build/parity-harness --component presets/default.toml ffi/harness/phrase.mid
                                                 the *registered* component, i.e.
                                                 the appex, rather than the class

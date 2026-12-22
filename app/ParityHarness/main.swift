@@ -11,16 +11,20 @@
 //  `AURenderEvent` lists, at the host's own block cadence, with no host in the
 //  room. Four things are checked:
 //
-//    parity     the benchmark phrase at 48 kHz, md5 of the payload, at three
-//               host block sizes including one that is not a multiple of the
-//               engine's 128 — because the event grid must survive that
+//    parity     the benchmark phrase at 48 kHz, md5 of the payload, at several
+//               host block sizes, against a render `ffi/harness/render.c` made
+//               of the same phrase and preset with the same library
 //    rates      44.1 and 96 kHz through the boundary resampler: length, finite
 //               samples, and a signal that is actually there
 //    lifecycle  allocate/deallocate cycles, a rate change between them, reset
 //    state      `fullState` round-trip: save, restore into a fresh AU, and
 //               render the same md5 again
 //
-//  usage: parity-harness <preset.toml|-> <phrase.mid> [--component] [--out DIR]
+//  usage: parity-harness <preset.toml|-> <phrase.mid> [--reference C.wav]
+//                        [--component] [--out DIR]
+//
+//  `app/build.sh` makes the reference. Without one the renders are still checked
+//  against each other, but not against anything outside this program.
 //
 //  SPDX-License-Identifier: MIT
 
@@ -30,27 +34,11 @@ import CPianoEmulator
 import CryptoKit
 import Foundation
 
-// MARK: - the recorded identity
-
-/// The md5 of the WAV payload `ffi/harness/render.c` — and therefore
-/// `cargo run -p piano-emulator -- render` — writes for `ffi/harness/phrase.mid`
-/// at 48 kHz, per preset.
-///
-/// The first is `DECISIONS.md` 383's own number. The second is the measured
-/// preset's, taken the same way; both are re-derivable in one line from a shell:
-///
-///     sh ffi/harness/build.sh target/release /tmp/render
-///     /tmp/render presets/default.toml ffi/harness/phrase.mid /tmp/c.wav
-///     tail -c +45 /tmp/c.wav | md5     # the C writer's header is 44 bytes
-let expectedPhraseMD5: [String: String] = [
-    "default": "f0fcb07999c00ca60110cd537de8f09e",
-    "salamander-c5": "e13cd0ac9d367126ca7bf2b64b147e04",
-]
-
 // MARK: - arguments
 
 var arguments = Array(CommandLine.arguments.dropFirst())
 var useComponent = false
+var referenceURL: URL?
 var outputDirectory: URL?
 var positional: [String] = []
 var index = 0
@@ -58,6 +46,9 @@ while index < arguments.count {
     switch arguments[index] {
     case "--component":
         useComponent = true
+    case "--reference":
+        index += 1
+        if index < arguments.count { referenceURL = URL(fileURLWithPath: arguments[index]) }
     case "--out":
         index += 1
         if index < arguments.count { outputDirectory = URL(fileURLWithPath: arguments[index]) }
@@ -68,19 +59,16 @@ while index < arguments.count {
 }
 guard positional.count == 2 else {
     FileHandle.standardError.write(
-        Data("usage: parity-harness <preset.toml|-> <phrase.mid> [--component] [--out DIR]\n".utf8))
+        Data(
+            """
+            usage: parity-harness <preset.toml|-> <phrase.mid> [--reference C.wav] \
+            [--component] [--out DIR]
+
+            """.utf8))
     exit(2)
 }
 let presetArgument = positional[0]
 let midiURL = URL(fileURLWithPath: positional[1])
-/// The recorded hash for *this* preset, if there is one. A preset with no
-/// recorded hash is still checked for internal agreement across block sizes and
-/// across a state round-trip; it just has nothing to be equal to.
-let expected: String? =
-    presetArgument == "-"
-    ? expectedPhraseMD5["default"]
-    : expectedPhraseMD5[URL(fileURLWithPath: presetArgument).deletingPathExtension().lastPathComponent]
-
 // MARK: - helpers
 
 func fail(_ message: String) -> Never {
@@ -96,6 +84,22 @@ func check(_ condition: Bool, _ message: String) {
         print("  FAIL  \(message)")
         failures += 1
     }
+}
+
+/// The md5 of a WAV's sample data.
+func md5(ofPayloadOf url: URL) throws -> String {
+    let wav = [UInt8](try Data(contentsOf: url))
+    func u32(_ at: Int) -> Int { (0..<4).reduce(0) { $0 | Int(wav[at + $1]) << (8 * $1) } }
+    var chunk = 12
+    while chunk + 8 <= wav.count {
+        let size = u32(chunk + 4)
+        if wav[chunk..<chunk + 4].elementsEqual("data".utf8), chunk + 8 + size <= wav.count {
+            return Insecure.MD5.hash(data: wav[(chunk + 8)..<(chunk + 8 + size)])
+                .map { String(format: "%02x", $0) }.joined()
+        }
+        chunk += 8 + size + size % 2
+    }
+    fail("\(url.lastPathComponent) has no complete data chunk")
 }
 
 func md5(ofInterleaved samples: [Float]) -> String {
@@ -347,6 +351,7 @@ func interleave(_ left: [Float], _ right: [Float]) -> [Float] {
 
 let performance = try SMFReader.load(midiURL)
 let toml = try presetTOML()
+let expected = try referenceURL.map { try md5(ofPayloadOf: $0) }
 print(
     """
     piano-emulator AUv3 offline harness
@@ -357,6 +362,7 @@ print(
     """)
 
 print("\nparity — 48 kHz, md5 of the interleaved payload")
+print("  note  the C harness's render → \(expected ?? "none given (--reference)")")
 var parityHashes: [Int: String] = [:]
 var reference: (left: [Float], right: [Float])?
 for blockSize in [128, 256, 512, 1024] {
@@ -410,7 +416,7 @@ if useComponent {
         sampleRate: 48000, blockSize: 128, presetText: toml, viaComponent: false)
     let hash = md5(ofInterleaved: interleave(inProcess.left, inProcess.right))
     if let expected {
-        check(hash == expected, "the same build, in process, is still the recorded render")
+        check(hash == expected, "the same build, in process, is still the C harness's render")
     }
     guard let reference else { fail("no reference render") }
     var firstDifference = -1
