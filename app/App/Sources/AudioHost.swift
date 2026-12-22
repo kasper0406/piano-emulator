@@ -345,13 +345,7 @@ final class AUMIDISender: PianoNoteSink, @unchecked Sendable {
     func resendPedals() { held.resendPedals(send) }
 
     func allNotesOff() {
-        // Standalone panic button: release all held keys (CC 123) and lift all
-        // three pedals.
-        held.releaseAll {
-            send(status: 0xB0, d1: 123, d2: 0)
-            send(status: 0xB0, d1: 64, d2: 0)
-            send(status: 0xB0, d1: 66, d2: 0)
-            send(status: 0xB0, d1: 67, d2: 0)
-        }
+        // The controller lifts the pedals after this.
+        held.releaseAll { send(status: 0xB0, d1: 123, d2: 0) }
     }
 }

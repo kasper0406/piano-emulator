@@ -733,15 +733,10 @@ public final class PianoAudioUnit: AUAudioUnit {
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
         guard let live, PianoAudioUnit.isPlayable(event) else { return false }
-        let posted = pe_live_post(live, event)
-        if posted {
-            PianoAudioUnit.recordMidiPedalState(event, state: state)
-        }
-        return posted
+        return pe_live_post(live, event)
     }
 
-    /// What `pe_post_event` would take. The rest must not use up the ring, nor
-    /// reach the mirrored pedal positions.
+    /// What `pe_post_event` would take. The rest must not use up the ring.
     private static func isPlayable(_ event: pe_event_t) -> Bool {
         switch event.kind {
         case MIDITranslation.Kind.noteOn, MIDITranslation.Kind.noteOff,
@@ -890,16 +885,19 @@ public final class PianoAudioUnit: AUAudioUnit {
 
         let now = AUEventSampleTime(timestamp.pointee.mSampleTime)
 
-        var posted = pe_event_t()
-        while pe_live_take(live, postedEnd, &posted) {
-            pe_event(engine, posted)
-        }
-
         var eventCount = 0
         // Pedal and trim positions the host moved between render calls (or
         // replayed into a freshly allocated / swapped / reset engine).
         applyParameterChanges(
             state: state, engine: engine, scratch: scratch, eventCount: &eventCount)
+        // Then the plugin's own keyboard, so a key that went down before
+        // sostenuto, but in the same render, is not caught by it.
+        var posted = pe_event_t()
+        while pe_live_take(live, postedEnd, &posted) {
+            recordMidiPedalState(posted, state: state)
+            scratch[eventCount] = pe_timed_event_t(frame_offset: 0, event: posted)
+            eventCount += 1
+        }
 
         var rendered: AUAudioFrameCount = 0
         var maxQueuedOffset: AUAudioFrameCount = 0

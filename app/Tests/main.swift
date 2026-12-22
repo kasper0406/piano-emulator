@@ -409,45 +409,70 @@ func an_observer_can_tear_down_what_it_hears_was_refused() throws {
     observation.invalidate()
 }
 
-/// The plugin's own view: sostenuto catches the keys that are down when it goes
-/// down, also when both move before the next render.
+/// The plugin's own view moves the pedals through their parameters, as the host
+/// does, and plays its keys through the queue: the pedals go first.
 @MainActor
 func the_plugin_view_plays_in_order() throws {
-    for (name, keyFirst) in [("sostenuto, then a key", false), ("a key, then sostenuto", true)] {
-        let unit = try makeUnit()
-        let player = try Player(unit)
-        player.render()
-        let sink = PluginNoteSink(audioUnit: unit)
-        let controller = PianoController(audioUnit: unit)
-        controller.noteSink = sink
-        if keyFirst { controller.noteOn(key: 48, velocity: 100) }
-        controller.sostenuto = true
-        if !keyFirst { controller.noteOn(key: 48, velocity: 100) }
-        player.render(seconds: 0.2)
-        controller.noteOff(key: 48)
+    let unit = try makeUnit()
+    let player = try Player(unit)
+    let sink = PluginNoteSink(audioUnit: unit)
+    let controller = PianoController(audioUnit: unit)
+    controller.noteSink = sink
+    func parameter(_ address: AUParameterAddress) -> AUParameter {
+        unit.parameterTree!.parameter(withAddress: address)!
+    }
+    func left() -> Float {
         player.render(seconds: 1.5)
-        let left = player.render(seconds: 0.1)
-        check((left > 0.001) == keyFirst, "\(name): \(db(left)) dBFS after the key is let go")
-
-        // The other end of the note.
-        controller.panic()
-        player.render(seconds: 1)
-        check(
-            !controller.sostenuto && unit.appliedParameters[1] == 0
-                && unit.parameterTree?.parameter(withAddress: PianoParameter.sostenuto)?.value == 0,
-            "\(name): panic lifts the pedal, here, in the piano and for the host")
+        return player.render(seconds: 0.1)
+    }
+    let ways: [(String, () -> Void)] = [
+        ("on screen", { controller.sostenuto = true }),
+        ("by the host", { parameter(PianoParameter.sostenuto).value = 1 }),
+    ]
+    for (way, sostenuto) in ways {
+        player.render()
+        sostenuto()
         controller.noteOn(key: 48, velocity: 100)
         player.render(seconds: 0.2)
-        if keyFirst { controller.noteOff(key: 48) }
-        controller.sostenuto = true
-        if !keyFirst { controller.noteOff(key: 48) }
-        player.render(seconds: 1.5)
-        let caught = player.render(seconds: 0.1)
+        controller.noteOff(key: 48)
+        let after = left()
+        check(after < 0.001, "sostenuto \(way), then a key: \(db(after)) dBFS after its release")
+
+        controller.panic()
+        player.render()
         check(
-            (caught > 0.001) != keyFirst,
-            "\(keyFirst ? "a release, then sostenuto" : "sostenuto, then a release"): "
-                + "\(db(caught)) dBFS")
+            !controller.sostenuto && unit.appliedParameters[1] == 0
+                && parameter(PianoParameter.sostenuto).value == 0,
+            "panic lifts the pedal, here, in the piano and for the host")
+        controller.noteOn(key: 48, velocity: 100)
+        player.render(seconds: 0.2)
+        sostenuto()
+        controller.noteOff(key: 48)
+        let caught = left()
+        check(caught > 0.001, "sostenuto \(way), then a release: \(db(caught)) dBFS")
+        controller.panic()
+        player.render()
     }
+
+    // No render for as long as it takes to work the slider a lot.
+    for step in 0..<3000 { controller.sustain = step % 2 == 0 ? 0.01 : 0 }
+    controller.noteOn(key: 48, velocity: 100)
+    controller.noteOff(key: 48)
+    check(player.render(seconds: 0.1) > 0.001, "after 3000 slider movements a key sounds")
+    let quiet = left()
+    check(quiet < 0.001, "and its release is not lost: \(db(quiet)) dBFS")
+
+    // The slider moves while a render that lifts the pedal is under way.
+    player.midi(0xB0, 64, 0)
+    _ = interrupt(player) { controller.sustain = 1 }
+    player.render()
+    parameter(PianoParameter.sustain).value = 0
+    player.render()
+    controller.noteOn(key: 48, velocity: 100)
+    player.render(seconds: 0.2)
+    controller.noteOff(key: 48)
+    let lifted = left()
+    check(lifted < 0.001, "a pedal the host lifted is up: \(db(lifted)) dBFS")
 }
 
 func a_newer_state_is_kept() throws {

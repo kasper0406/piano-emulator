@@ -25,11 +25,16 @@ public protocol PianoNoteSink: AnyObject {
     func noteOn(key: UInt8, velocity: UInt8)
     func noteOff(key: UInt8, velocity: UInt8)
     func allNotesOff()
-    /// Moves a pedal (CC 64, 66 or 67), in order with the notes. False if the
-    /// pedal's parameter, which a host can automate, is to be set as well.
+    /// Moves a pedal (CC 64, 66 or 67) as MIDI. False leaves it to the pedal's
+    /// parameter, which is what a host can automate.
     func movePedal(_ controller: UInt8, to position: Float) -> Bool
     /// Where a pedal is, or `nil` if its parameter says.
     func pedalPosition(_ controller: UInt8) -> Float?
+}
+
+extension PianoNoteSink {
+    public func movePedal(_ controller: UInt8, to position: Float) -> Bool { false }
+    public func pedalPosition(_ controller: UInt8) -> Float? { nil }
 }
 
 public enum PianoParameter {

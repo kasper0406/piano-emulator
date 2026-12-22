@@ -102,21 +102,4 @@ final class PluginNoteSink: PianoNoteSink {
     func allNotesOff() {
         audioUnit.post(MIDITranslation.event(MIDITranslation.Kind.allOff))
     }
-
-    /// Queued with the keys, because sostenuto catches the ones that are down
-    /// when it goes down. The parameter that is set after it says the same, so
-    /// the render has nothing more to do for it.
-    func movePedal(_ controller: UInt8, to position: Float) -> Bool {
-        let kinds = [
-            MIDITranslation.ccSustain: MIDITranslation.Kind.sustain,
-            MIDITranslation.ccSostenuto: MIDITranslation.Kind.sostenuto,
-            MIDITranslation.ccUnaCorda: MIDITranslation.Kind.unaCorda,
-        ]
-        if let kind = kinds[controller] {
-            audioUnit.post(MIDITranslation.event(kind, value: position))
-        }
-        return false
-    }
-
-    func pedalPosition(_ controller: UInt8) -> Float? { nil }
 }
