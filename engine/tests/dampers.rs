@@ -1,0 +1,437 @@
+//! The key and the pedals: what a damper does to the string at every position
+//! of the pedal, what the hammer does when it is asked for twice, and which
+//! gestures make a mechanical noise (`DECISIONS.md` 610-614).
+
+use piano_emulator::calibrate::MechanismCalibration;
+use piano_emulator::engine::Engine;
+use piano_emulator::noise::NoiseShapes;
+use piano_emulator::pedal::PedalState;
+use piano_emulator::preset::Preset;
+use piano_emulator::resonance::ResonanceBus;
+use piano_emulator::soundboard::Soundboard;
+use piano_emulator::types::{
+    key_index, Event, PedalEvent, BLOCK, FIRST_UNDAMPED_KEY, HIGHEST_KEY, LOWEST_KEY, SAMPLE_RATE,
+};
+use piano_emulator::voice::Voice;
+
+fn salamander() -> Preset {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../presets/salamander-c5.toml");
+    Preset::load(&path).expect("the shipped preset loads")
+}
+
+fn db(amplitude: f64) -> f64 {
+    20.0 * amplitude.max(1.0e-15).log10()
+}
+
+fn rms(y: &[f32]) -> f64 {
+    (y.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / y.len() as f64).sqrt()
+}
+
+fn peak(y: &[f32]) -> f64 {
+    y.iter().fold(0.0f64, |m, &x| m.max(f64::from(x.abs())))
+}
+
+fn blocks(seconds: f32) -> usize {
+    (seconds * SAMPLE_RATE / BLOCK as f32) as usize
+}
+
+/// The strings of some keys, their dampers and the sympathetic bus, with no
+/// mechanism noise and no board to read them through.
+struct Strings {
+    voices: Vec<Voice>,
+    bus: ResonanceBus,
+    board: Soundboard,
+    pedals: PedalState,
+}
+
+impl Strings {
+    fn new(preset: &Preset, keys: impl Iterator<Item = u8>) -> Strings {
+        let shapes = NoiseShapes::new(&preset.noise);
+        let silent = MechanismCalibration::silent();
+        Strings {
+            voices: keys.map(|k| Voice::new(k, preset, &shapes, &silent)).collect(),
+            bus: ResonanceBus::from_preset(preset),
+            board: Soundboard::new(&preset.soundboard),
+            pedals: PedalState::new(),
+        }
+    }
+
+    fn voice(&mut self, key: u8) -> &mut Voice {
+        self.voices.iter_mut().find(|v| v.key() == key).expect("a key of the rig")
+    }
+
+    fn on(&mut self, key: u8, vel: u16) {
+        let pedals = std::mem::take(&mut self.pedals);
+        self.voice(key).note_on(vel, &pedals, 0);
+        self.pedals = pedals;
+    }
+
+    fn off(&mut self, key: u8, vel: u16) {
+        let pedals = std::mem::take(&mut self.pedals);
+        self.voice(key).note_off(vel, &pedals, 0);
+        self.pedals = pedals;
+    }
+
+    fn sustain(&mut self, value: f32) {
+        self.pedals.set_sustain(value);
+        for v in &mut self.voices {
+            v.update_dampers(&self.pedals);
+        }
+    }
+
+    /// Renders `n` blocks. Returns `key`'s own output, and the energy of every
+    /// other damped key's.
+    fn render(&mut self, key: u8, n: usize) -> (Vec<f32>, f64) {
+        let (mut own, mut halo) = (Vec::with_capacity(n * BLOCK), 0.0f64);
+        for _ in 0..n {
+            self.bus.begin_block();
+            self.board.begin_block();
+            let mut block = [0.0f32; BLOCK];
+            for v in &mut self.voices {
+                let mut out = [0.0f32; BLOCK];
+                if v.process(&mut out, &self.bus, &mut self.board) {
+                    self.bus.contribute(&out);
+                    if v.key() == key {
+                        block = out;
+                    } else if v.key() < FIRST_UNDAMPED_KEY {
+                        halo += out.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+                    }
+                }
+            }
+            own.extend_from_slice(&block);
+        }
+        (own, halo)
+    }
+}
+
+/// A second of one key, then its release over a pedal resting at `sustain`.
+fn release(preset: &Preset, key: u8, vel: u16, release_vel: u16, sustain: f32) -> Vec<f32> {
+    let mut s = Strings::new(preset, key..=key);
+    s.sustain(sustain);
+    s.on(key, vel);
+    s.render(key, blocks(1.0));
+    s.off(key, release_vel);
+    s.render(key, blocks(2.1)).0
+}
+
+/// More pedal never makes a released note quieter, whenever it is listened to,
+/// and the two ends of the travel are where the travel leads: a pedal barely
+/// touched releases like no pedal, one barely short of the floor holds like a
+/// full one.
+///
+/// The felt's limit used to stand at a fixed fraction of the pre-release level
+/// for as long as the damper rested anywhere but on its seat: -29 dB at a tenth
+/// of a second for a C3 released over CC 64 = 1, against -6 with no pedal.
+#[test]
+fn more_pedal_never_makes_a_released_note_quieter() {
+    const PEDALS: [f32; 12] = [
+        0.0, 0.008, 0.05, 0.1, 0.2, 0.315, 0.5, 0.65, 0.8, 0.9, 0.992, 1.0,
+    ];
+    const AT: [f32; 9] = [0.02, 0.03, 0.05, 0.08, 0.12, 0.2, 0.5, 1.0, 1.9];
+    for (preset, key, vel, release_vel) in [
+        (salamander(), 48u8, 90u16, 64u16),
+        (salamander(), 60, 120, 1),
+        (Preset::default(), 36, 100, 64),
+        (Preset::default(), 48, 60, 1),
+        (Preset::default(), 72, 100, 127),
+    ] {
+        let rows: Vec<Vec<f64>> = PEDALS
+            .iter()
+            .map(|&p| {
+                let y = release(&preset, key, vel, release_vel, p);
+                AT.iter()
+                    .map(|&t| {
+                        let (a, b) = (t - 0.01, t + 0.01);
+                        db(rms(&y[(a * SAMPLE_RATE) as usize..(b * SAMPLE_RATE) as usize]))
+                    })
+                    .collect()
+            })
+            .collect();
+        for (i, &t) in AT.iter().enumerate() {
+            let level = |p: usize| rows[p][i];
+            if level(0) < -110.0 {
+                continue;
+            }
+            for p in 1..PEDALS.len() {
+                let loudest = (0..p).map(level).fold(f64::MIN, f64::max);
+                assert!(
+                    level(p) > loudest - 1.0,
+                    "key {key} vel {vel}/{release_vel}, {t} s after the note-off: {:.1} dB at \
+                     pedal {} against {loudest:.1} with less",
+                    level(p),
+                    PEDALS[p]
+                );
+            }
+            let (low, high) = (level(1) - level(0), level(11) - level(10));
+            assert!(
+                low < 1.5 && high < 1.5,
+                "key {key} vel {vel}/{release_vel}, {t} s: the last step of the pedal is \
+                 {low:.1} dB at the bottom and {high:.1} at the top"
+            );
+        }
+    }
+}
+
+/// A pedal lifted over a third of a second, moving in every block, damps less at
+/// every instant than one lifted at once — and is never quieter for it: the felt
+/// follows the string, and not the level it had when the movement began.
+#[test]
+fn a_slowly_lifted_pedal_never_leaves_less_than_a_quick_one() {
+    let preset = salamander();
+    let lift = |seconds: f32| {
+        let mut s = Strings::new(&preset, 48..=48);
+        s.sustain(1.0);
+        s.on(48, 100);
+        s.render(48, blocks(0.5));
+        s.off(48, 64);
+        let steps = blocks(seconds).max(1) as f32;
+        let mut y = Vec::new();
+        for b in 0..blocks(0.6) {
+            s.sustain(1.0 - (b + 1) as f32 / steps);
+            y.extend(s.render(48, 1).0);
+        }
+        let window = (0.02 * SAMPLE_RATE) as usize;
+        y.chunks_exact(window).map(|c| db(rms(c))).collect::<Vec<f64>>()
+    };
+    for (i, (slow, quick)) in lift(0.33).iter().zip(lift(0.0)).enumerate() {
+        assert!(
+            *slow > quick - 1.0,
+            "{} ms into the lift: {slow:.1} dB against {quick:.1} with the pedal let go",
+            20 * i
+        );
+    }
+}
+
+/// The halo is as loud one controller step from a full pedal as the extra
+/// damping makes it, and it does not remember what was played before.
+///
+/// An unstruck string's first faint answer used to become the level the felt
+/// limited it to: 8 to 9 dB between CC 64 = 127 and 126.
+#[test]
+fn the_halo_is_continuous_at_full_pedal_and_has_no_memory() {
+    const STRUCK: u8 = 48;
+    let preset = salamander();
+    let halo = |sustain: f32, played: bool| {
+        let mut s = Strings::new(&preset, LOWEST_KEY..=HIGHEST_KEY);
+        let others = (LOWEST_KEY..FIRST_UNDAMPED_KEY).filter(|&k| k != STRUCK);
+        if played {
+            for k in others.clone() {
+                s.on(k, 80);
+            }
+            s.render(STRUCK, 40);
+            for k in others {
+                s.off(k, 64);
+            }
+            // Every damped string has long gone idle; the top octaves have not.
+            s.render(STRUCK, blocks(12.0));
+        }
+        s.sustain(sustain);
+        s.render(STRUCK, 20);
+        s.on(STRUCK, 100);
+        10.0 * s.render(STRUCK, blocks(2.0)).1.log10()
+    };
+    let full = halo(1.0, false);
+    let near = halo(126.0 / 127.0, false);
+    assert!(
+        (0.0..1.0).contains(&(full - near)),
+        "the halo reads {full:.1} dB at a full pedal and {near:.1} one step from it"
+    );
+    let after = halo(126.0 / 127.0, true);
+    assert!(
+        (after - near).abs() < 0.5,
+        "the halo reads {near:.1} dB on a fresh instrument and {after:.1} on a played one"
+    );
+}
+
+/// Una corda's hammer misses a string, not that string's share of the blow: a
+/// key with a string more than its neighbour is no quieter for it, as it was by
+/// 3 dB from B1 to C2 — and the pedal is still softer and darker.
+#[test]
+fn una_corda_is_softer_without_a_step_at_the_string_breaks() {
+    let mut linear = Preset::default();
+    linear.voicing.resonance_coupling = 0.0;
+    let strike = |key: u8, una: bool| {
+        let mut s = Strings::new(&linear, key..=key);
+        s.pedals.set_una_corda(una);
+        s.on(key, 80);
+        let (y, _) = s.render(key, blocks(0.2));
+        let slope: Vec<f32> = y.windows(2).map(|w| w[1] - w[0]).collect();
+        (db(rms(&y)), db(rms(&slope)) - db(rms(&y)))
+    };
+    let strikes: Vec<((f64, f64), (f64, f64))> = (LOWEST_KEY..=HIGHEST_KEY)
+        .map(|k| (strike(k, false), strike(k, true)))
+        .collect();
+    let level: Vec<(u8, usize, f64, f64)> = (LOWEST_KEY..=HIGHEST_KEY)
+        .zip(&strikes)
+        .map(|(k, (full, una))| (k, linear.string_params(k).unison, full.0, una.0))
+        .collect();
+    let steps: Vec<(u8, f64, f64)> = level
+        .windows(2)
+        .filter(|w| w[0].1 != w[1].1)
+        .map(|w| (w[1].0, w[1].2 - w[0].2, w[1].3 - w[0].3))
+        .collect();
+    assert!(steps.len() >= 2, "the preset has no string-count breaks to look at");
+    // A string more is a step up under either pedal. Una corda's is taken
+    // against the larger of the normal strike's, because from one string met to
+    // two is a larger step than from two to three.
+    let allowed = steps.iter().fold(0.0f64, |m, s| m.max(s.1)) + 1.5;
+    for (key, full, una) in steps {
+        println!("key {key}: a string more is {full:+.1} dB, {una:+.1} under una corda");
+        assert!(
+            (-0.5..allowed).contains(&una),
+            "at key {key} the unison gains a string: {full:+.1} dB, and {una:+.1} under una corda"
+        );
+    }
+    let n = strikes.len() as f64;
+    let level = strikes.iter().map(|(full, una)| una.0 - full.0).sum::<f64>() / n;
+    let colour = strikes.iter().map(|(full, una)| una.1 - full.1).sum::<f64>() / n;
+    println!("una corda: {level:+.2} dB, brightness {colour:+.2} dB");
+    assert!(level < -0.2, "una corda changes the level by {level:+.2} dB");
+    assert!(colour < -0.2, "una corda changes the brightness by {colour:+.2} dB");
+}
+
+/// Plays `events` (block, event) and returns the left and right channels in one.
+fn play(preset: &Preset, events: &[(usize, Event)], n: usize) -> Vec<f32> {
+    let (mut engine, _tx) = Engine::new(preset);
+    let mut y = Vec::with_capacity(2 * n * BLOCK);
+    for b in 0..n {
+        for (_, event) in events.iter().filter(|(at, _)| *at == b) {
+            engine.handle_event(*event);
+        }
+        let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+        engine.process(&mut l, &mut r);
+        y.extend(l.iter().chain(&r));
+    }
+    y
+}
+
+/// Letting go of a key that is not down is not a gesture and makes no sound:
+/// a sequencer's all-keys-off, or the host's own note-offs after a panic.
+#[test]
+fn a_note_off_for_a_key_that_is_up_is_silent() {
+    let preset = Preset::default();
+    let stray: Vec<(usize, Event)> = (0..128u8)
+        .map(|key| (0, Event::NoteOff { key, vel: 64 }))
+        .collect();
+    assert_eq!(peak(&play(&preset, &stray, 40)), 0.0);
+
+    // One release is one thump, however often it is sent.
+    let once = [
+        (0, Event::KeyDown { key: 60 }),
+        (4, Event::NoteOff { key: 60, vel: 64 }),
+    ];
+    let mut twice = once.to_vec();
+    twice.push((10, Event::NoteOff { key: 60, vel: 64 }));
+    assert_eq!(play(&preset, &once, 60), play(&preset, &twice, 60));
+}
+
+/// Two note-ons for one key inside one hammer contact are one blow, the harder
+/// one: in whichever order they come in one block, and when the softer comes
+/// while the hammer is still on the string.
+#[test]
+fn a_second_note_on_during_contact_never_weakens_the_blow() {
+    let preset = salamander();
+    let on = |vel| Event::NoteOn { key: 28, vel };
+    let alone = play(&preset, &[(0, on(100))], 100);
+    assert_eq!(alone, play(&preset, &[(0, on(100)), (0, on(20))], 100));
+    assert_eq!(alone, play(&preset, &[(0, on(20)), (0, on(100))], 100));
+    // This key's contact is four milliseconds, a block and a half.
+    assert_eq!(alone, play(&preset, &[(0, on(100)), (1, on(20))], 100));
+
+    // ... and hammering a key every block is bounded by the hardest blow.
+    let storm: Vec<(usize, Event)> = (0..300).map(|b| (b, on(127))).collect();
+    let y = play(&preset, &storm, 400);
+    let one = peak(&play(&preset, &[(0, on(127))], 100));
+    assert!(
+        y.iter().all(|x| x.is_finite()) && peak(&y) < 8.0 * one,
+        "three hundred note-ons peak at {} against {one} for one",
+        peak(&y)
+    );
+}
+
+/// A damper the pedal moves takes the pedal's time over it, not the time the
+/// key's release velocity would have given it when the key came up.
+#[test]
+fn the_pedal_drops_the_dampers_at_its_own_rate() {
+    let landing = |release_vel: u16| {
+        let mut s = Strings::new(&Preset::default(), 60..=60);
+        s.sustain(1.0);
+        s.on(60, 90);
+        s.render(60, 40);
+        s.off(60, release_vel);
+        s.render(60, 40);
+        s.sustain(0.0);
+        (1..100)
+            .find(|_| {
+                s.render(60, 1);
+                s.voice(60).string().damper() >= 1.0
+            })
+            .expect("the damper never landed")
+    };
+    let nominal = landing(64);
+    assert_eq!((landing(1), landing(127)), (nominal, nominal));
+
+    // A key's own slow release is still slow, also when the pedal stirs.
+    let mut s = Strings::new(&Preset::default(), 60..=60);
+    s.on(60, 90);
+    s.render(60, 40);
+    s.off(60, 1);
+    s.render(60, 2);
+    s.sustain(0.05);
+    s.render(60, nominal + 2);
+    assert!(
+        s.voice(60).string().damper() < 0.8,
+        "a touch of the pedal hurried a slow release"
+    );
+}
+
+/// The six-second rumble of a pedal going down is the undamped strings', and
+/// goes when their dampers come back; and a pedal resting where the tray goes
+/// over does not rattle it.
+#[test]
+fn the_pedals_rumble_ends_with_the_pedal_and_does_not_chatter() {
+    let sustain = |cc: f32| Event::Pedal(PedalEvent::Sustain(cc / 127.0));
+    for preset in [Preset::default(), salamander()] {
+        let n = 750;
+        let late = |events: &[(usize, Event)]| rms(&play(&preset, events, n)[2 * BLOCK * 600..]);
+        let held = late(&[(0, sustain(127.0))]);
+        let lifted = late(&[(0, sustain(127.0)), (190, sustain(0.0))]);
+        assert!(held > 0.0, "the pedal made no sound");
+        assert!(
+            db(lifted) < db(held) - 40.0,
+            "1.1 s after pedal-up the rumble is at {:.1} dB, {:.1} with the pedal held",
+            db(lifted),
+            db(held)
+        );
+
+        let once = play(&preset, &[(0, sustain(64.0))], 200);
+        let flicker: Vec<(usize, Event)> = (0..100)
+            .map(|b| (b, sustain(if b % 2 == 0 { 64.0 } else { 63.0 })))
+            .collect();
+        assert_eq!(once, play(&preset, &flicker, 200), "the tray chattered");
+    }
+}
+
+/// Sostenuto's rail catches every damper that is up, whoever raised it: with
+/// the sustain pedal down, all of them.
+#[test]
+fn sostenuto_catches_the_dampers_the_sustain_pedal_holds_up() {
+    let (mut engine, _tx) = Engine::new(&Preset::default());
+    let c4 = key_index(60).unwrap();
+    engine.handle_event(Event::Pedal(PedalEvent::Sustain(1.0)));
+    engine.handle_event(Event::NoteOn { key: 60, vel: 90 });
+    engine.handle_event(Event::NoteOff { key: 60, vel: 64 });
+    engine.handle_event(Event::Pedal(PedalEvent::Sostenuto(true)));
+    engine.handle_event(Event::Pedal(PedalEvent::Sustain(0.0)));
+    assert_eq!(engine.pedals().damper_amount(c4, false), 0.0);
+    assert_eq!(engine.pedals().damper_amount(0, false), 0.0);
+    engine.handle_event(Event::Pedal(PedalEvent::Sostenuto(false)));
+    assert_eq!(engine.pedals().damper_amount(c4, false), 1.0);
+
+    // Restoring both pedals to a fresh engine is not that gesture.
+    engine.handle_event(Event::AllOff);
+    engine.set_pedals_silent(1.0, true, false);
+    engine.handle_event(Event::Pedal(PedalEvent::Sustain(0.0)));
+    assert_eq!(engine.pedals().damper_amount(c4, false), 1.0);
+}

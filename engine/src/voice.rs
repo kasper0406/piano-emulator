@@ -46,9 +46,8 @@ const DAMPER_RAMP_RANGE: f32 = 5.0;
 ///
 /// The limit travels geometrically with the damper's position — full swing when
 /// the felt is clear of the string, this fraction of it when the damper is
-/// down — so a half-pedal sits at the geometric mean, a quarter of the string's
-/// swing, which is deep enough to fold the waveform and not so deep that it
-/// gates the note.
+/// down. A damper that stops part-way does not stay at that depth: see
+/// [`FELT_REST`].
 ///
 /// The travel is *continuous through both of its ends*, and that is a
 /// correctness property rather than a refinement (`DECISIONS.md` 218). The
@@ -66,9 +65,8 @@ const DAMPER_RAMP_RANGE: f32 = 5.0;
 /// click.
 ///
 /// This is where the felt *ends up*. How fast it may get there is
-/// [`FELT_DEEPEN_S`], and without that rate the "half-pedal sits at the
-/// geometric mean" reading above was true of a half pedal and false of every
-/// ordinary note-off, which reached the bottom of this constant in 10 ms.
+/// [`FELT_DEEPEN_S`]; without that rate every ordinary note-off reached the
+/// bottom of this constant in 10 ms.
 const FELT_CLEARANCE: f32 = 0.01;
 
 /// How long the felt takes to work its way to its full depth into the string.
@@ -91,9 +89,9 @@ const FELT_CLEARANCE: f32 = 0.01;
 /// for from the one it is not, and it separates them the way `PHYSICS.md` §6
 /// does — by how long the damper stays in contact. A half pedal holds the felt
 /// against the string indefinitely and still reaches full depth, so the
-/// half-pedal colour is unchanged (10.4 dB brighter than the same damping
-/// applied linearly, against 10.5 before); a slow release gets 50 ms of it and
-/// keeps its buzz; a nominal release gets 10 ms, which is 5.4 dB of limit and a
+/// half-pedal colour was unchanged by it (10.4 dB brighter than the same damping
+/// applied linearly, against 10.5 before; [`FELT_REST`] is what sets it now); a
+/// slow release gets 50 ms of it and keeps its buzz; a nominal release gets 10 ms, which is 5.4 dB of limit and a
 /// genuine soft knee; a MIDI-127 release gets 2 ms and barely 1 dB.
 ///
 /// 80 ms is inverted on the recordings and not chosen: it is the fastest the
@@ -110,11 +108,25 @@ const FELT_CLEARANCE: f32 = 0.01;
 /// **+19.67 dB the engine gained** before it existed.
 const FELT_DEEPEN_S: f32 = 0.080;
 
+/// How far into the swing the felt bites a string it rests on without being
+/// seated, as engagement per `p (1 - p)` of the damper's position `p`.
+///
+/// [`FELT_CLEARANCE`] is the depth of an *arriving* damper, against the level
+/// the note had when it came. A damper a part-pressed pedal holds still against
+/// the string is another case: the interaction interval is over and the string
+/// is moving as the felt lets it, so what is left is a shallow fold of the
+/// swing it *has*. The fold goes to nothing at both ends of the travel, where
+/// there is no felt in contact and where there is no freedom left to limit, so
+/// a barely pressed pedal releases like no pedal and a nearly full one holds
+/// like a full one. Its depth is bounded by what the linear damping gains with
+/// position: deeper, and more pedal would be quieter (`DECISIONS.md` 610).
+const FELT_REST: f32 = 0.8;
+
 /// [`FELT_DEEPEN_S`] as engagement per rendered block.
 const FELT_DEEPEN_STEP: f32 = BLOCK as f32 / (FELT_DEEPEN_S * SAMPLE_RATE);
 
 /// Time constant of the peak follower that remembers how loud the note was when
-/// the damper started to arrive.
+/// the damper started to arrive, and how loud it is while the damper rests.
 const FELT_FOLLOWER_S: f32 = 0.05;
 
 /// Mixed into the frame before the strike burst's seed is derived.
@@ -289,10 +301,10 @@ pub struct Voice {
     damper_current: f32,
     damper_target: f32,
     damper_step: f32,
-    /// Level the note had reached when the damper last started to arrive,
-    /// followed by a slow peak follower for as long as the felt is not
-    /// limiting. The felt's limiting threshold is a fraction of this, which is
-    /// what makes the interaction interval end by itself as the note dies away.
+    /// The string's own swing by a slow peak follower, held at what it was when
+    /// the damper started to arrive for as long as the damper is arriving. The
+    /// felt's limiting threshold is a fraction of this, which is what makes the
+    /// interaction interval end by itself as the note dies away.
     felt_reference: f32,
     /// Where the felt stood at the *end* of the block this voice rendered last,
     /// as the limiter sees it: 0 clear of the string, 1 seated on it. The
@@ -300,6 +312,9 @@ pub struct Voice {
     /// damper has moved to, so the waveshaper is continuous across the block
     /// boundary instead of stepping at it.
     felt_engage: f32,
+    /// How much of `felt_engage` the string no longer meets, because the damper
+    /// has come to rest part-way and the interaction is over ([`FELT_REST`]).
+    felt_relief: f32,
     /// True once the damper has finished arriving, which is when the felt's
     /// limit starts to retire. Cleared the moment the damper moves off the
     /// string again, so a re-strike or a pedal starts the cycle over.
@@ -427,6 +442,7 @@ impl Voice {
             damper_step: damper_step(DEFAULT_RELEASE_VELOCITY),
             felt_reference: 0.0,
             felt_engage: 0.0,
+            felt_relief: 0.0,
             felt_seated: false,
             strike_pending: false,
             noise: Burst::new(),
@@ -559,8 +575,15 @@ impl Voice {
     /// tonal at every key (`renders/timbre-ladder/ANALYSIS.md` §8.3). It is
     /// triggered here, in the same block as the hammer pulse, so that the burst
     /// and the blow start on the same sample.
+    ///
+    /// There is one hammer, so a note-on that arrives before the string has had
+    /// the whole of a blow at least as hard — in the same block, or in the few
+    /// milliseconds of contact after it — throws nothing.
     pub fn note_on(&mut self, vel: u16, pedals: &PedalState, frame: u64) {
         self.press(pedals);
+        if self.hammer.params().hammer_velocity(vel) <= self.hammer.contact_speed() {
+            return;
+        }
         self.hammer.set_una_corda(pedals.una_corda());
         // Both halves of the strike vector's direction, in one pass over the
         // key's modes: which strings the hammer reaches, and how hard it is
@@ -639,8 +662,19 @@ impl Voice {
 
     /// Recomputes the damper target from the current pedal state. Cheap; call
     /// it on every pedal or key change.
+    ///
+    /// A damper the pedal moves travels at the nominal rate, whatever release
+    /// velocity its key last had — except one still falling from that release,
+    /// which goes on falling as the key let it.
     pub fn update_dampers(&mut self, pedals: &PedalState) {
-        self.damper_target = pedals.damper_amount(self.index, self.held);
+        let target = pedals.damper_amount(self.index, self.held);
+        if target == self.damper_target {
+            return;
+        }
+        if self.damper_current >= self.damper_target.min(target) {
+            self.damper_step = damper_step(DEFAULT_RELEASE_VELOCITY);
+        }
+        self.damper_target = target;
     }
 
     /// Snaps the damper immediately to the current pedal state without felt
@@ -651,6 +685,7 @@ impl Voice {
         self.damper_current = self.damper_target;
         self.felt_reference = 0.0;
         self.felt_engage = 0.0;
+        self.felt_relief = 0.0;
         self.felt_seated = false;
         self.string.snap_damper(self.damper_current);
     }
@@ -847,9 +882,6 @@ impl Voice {
                     board.add_voice(out, self.pan);
                 }
             }
-            // Before the segments are added: what the felt limits against is
-            // the speaking length's own swing, and the felt never touches them.
-            self.track_felt_reference(out, felt);
         }
 
         if long_live {
@@ -983,12 +1015,11 @@ impl Voice {
     /// magnitudes involved — a tenth of a signal that is already deep into a
     /// damped decay — a constant-gain injection is 40 dB below anything
     /// audible. See `DECISIONS.md`.
-    fn felt_limit(&mut self, mono: &mut [f32], felt: Option<FeltRamp>) {
-        let Some(felt) = felt else { return };
+    fn felt_limit(&mut self, mono: &mut [f32], felt: FeltTravel) {
         let peak = mono.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
-        if peak <= felt.lowest {
+        let Some(felt) = self.felt_ramp(felt, peak) else {
             return;
-        }
+        };
         let mut threshold = felt.start;
         for x in mono.iter_mut() {
             *x = soft_limit(*x, threshold);
@@ -1000,12 +1031,11 @@ impl Voice {
     /// computed from the mono sum, as always, and the gain it applies to each
     /// sample is applied to the side as well, so the damper moves the note's
     /// level and never its image.
-    fn felt_limit_side(&mut self, mono: &mut [f32], felt: Option<FeltRamp>) {
-        let Some(felt) = felt else { return };
+    fn felt_limit_side(&mut self, mono: &mut [f32], felt: FeltTravel) {
         let peak = mono.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
-        if peak <= felt.lowest {
+        let Some(felt) = self.felt_ramp(felt, peak) else {
             return;
-        }
+        };
         let mut threshold = felt.start;
         for (x, s) in mono.iter_mut().zip(self.side_out.iter_mut()) {
             let y = soft_limit(*x, threshold);
@@ -1018,15 +1048,14 @@ impl Voice {
 
     /// The same limit computed from the two polarizations' sum and applied to
     /// both of them, for the voices whose polarizations are panned apart.
-    fn felt_limit_split(&mut self, vertical: &mut [f32], felt: Option<FeltRamp>) {
-        let Some(felt) = felt else { return };
+    fn felt_limit_split(&mut self, vertical: &mut [f32], felt: FeltTravel) {
         let peak = vertical
             .iter()
             .zip(&self.horizontal_out)
             .fold(0.0f32, |m, (&v, &h)| m.max((v + h).abs()));
-        if peak <= felt.lowest {
+        let Some(felt) = self.felt_ramp(felt, peak) else {
             return;
-        }
+        };
         let mut threshold = felt.start;
         let side = self.string_side;
         for (i, (v, h)) in vertical
@@ -1053,62 +1082,6 @@ impl Voice {
         }
     }
 
-    /// Where the felt travels during the block about to be rendered, as the
-    /// limiter's threshold at the first sample and the per-sample factor that
-    /// walks it to the last — or `None` when the felt is clear of the string
-    /// for the whole of it, which is every voice on the instrument except the
-    /// handful being released, half-pedalled or damped at that instant.
-    ///
-    /// Advances [`Voice::felt_engage`], so it is called exactly once per
-    /// rendered block, after the damper has moved.
-    ///
-    /// Three properties, each of which is the answer to something measured:
-    ///
-    /// * **It is a ramp, not a value.** The damper moves once per block and the
-    ///   threshold is exponential in its position, so a per-block threshold
-    ///   steps by 13.3 dB at every boundary of a nominal release — audible as a
-    ///   click at −18 to -23 dB under the phrase's own peak on every note-off
-    ///   of every preset, the defect this shape exists to remove. The walk is
-    ///   geometric because the position enters through `powf`: one `powf` for
-    ///   the ratio, then a multiply per sample.
-    /// * **It retires at a seated damper instead of stopping there.** The felt
-    ///   is deepest into the string exactly when the damper lands, so switching
-    ///   the limiter off at that moment put a single-sample jump from
-    ///   `soft_limit(x, 0.01 · reference)` back to `x` — the largest of the four
-    ///   steps. Holding it there instead is worse than the click: an absolute
-    ///   limit anchored to the pre-release level clamps the whole tail to 2 % of
-    ///   it, which measured out as a release that no longer answers the release
-    ///   *velocity* at all (−80.8 / −81.0 / −81.6 dB at MIDI 1 / 64 / 127, where
-    ///   the acceptance test wants 2 dB between the first two). What ends is the
-    ///   *interaction*, and it ends over the damper's own ramp: engagement walks
-    ///   back to zero at `damper_step` per block, so the note is free again
-    ///   after the damper has been down for as long as it took to land, and
-    ///   every sample in between is on a continuous curve. A note that has
-    ///   already decayed under the limit leaves it earlier and for free, through
-    ///   the `lowest` test below — `PHYSICS.md` §6's third interval, unchanged.
-    /// * **It deepens at a rate and not at a position.** The threshold is
-    ///   exponential in the engagement and the engagement used to be the
-    ///   damper's position outright, so a nominal release drove it through the
-    ///   whole 40 dB of [`FELT_CLEARANCE`] in 10 ms and [`soft_limit`] became a
-    ///   hard clipper — see [`FELT_DEEPEN_S`] for the measurement and what it
-    ///   is inverted on. The engagement now *chases* the damper's position at
-    ///   [`FELT_DEEPEN_STEP`] per block, which is the only thing here that
-    ///   distinguishes a felt held against a string from a felt that has just
-    ///   arrived at one, and it is the distinction `PHYSICS.md` §6 makes.
-    /// * **It still tests the damper's direction.** The engine starts the
-    ///   damper's lift and the hammer's blow at the same instant, while the
-    ///   real action lifts the damper early in the key's travel and has it
-    ///   clear before the hammer arrives. Limiting a *leaving* damper spends
-    ///   the first ~10 ms of every re-strike — the whole attack transient —
-    ///   clamped against a threshold left over from the previous note, which
-    ///   measured 27–68 dB of choke on the first two blocks of a fortissimo C4
-    ///   re-strike and made the attack depend on how loud the note before it
-    ///   was. Lehtonen's measurement is of a damper *arriving*
-    ///   (`DECISIONS.md` 116); nothing in it describes one leaving under a
-    ///   hammer blow. A gesture that lifts a damper *during its own descent*
-    ///   therefore still releases the limit in one step rather than a ramp —
-    ///   the one discontinuity left on this path, and the one the alternative
-    ///   is worse than (`DECISIONS.md` 218).
     /// Advances scalar damper travel while the strings are idle, keeping idle
     /// cost O(1) (no modal pole updates until the strings wake) so a pedal
     /// held down during silence has already lifted the damper before the first
@@ -1118,9 +1091,10 @@ impl Voice {
             let delta = self.damper_target - self.damper_current;
             self.damper_current += delta.clamp(-self.damper_step, self.damper_step);
         }
-        if self.felt_engage != 0.0 {
-            self.felt_engage = 0.0;
-        }
+        // Nothing is ringing, so there is nothing to limit nor to remember.
+        self.felt_engage = 0.0;
+        self.felt_relief = 0.0;
+        self.felt_reference = 0.0;
         if self.felt_seated {
             self.felt_seated = false;
         }
@@ -1157,7 +1131,7 @@ impl Voice {
             old_pos
         };
         let strike_edge = std::mem::take(&mut self.strike_pending);
-        let felt = self.compute_felt_ramp(old_pos, new_pos, strike_edge);
+        let felt = self.advance_felt(old_pos, new_pos, strike_edge);
         DamperTransition {
             old_pos,
             new_pos,
@@ -1166,91 +1140,149 @@ impl Voice {
         }
     }
 
-    /// Computes this block's felt-limiter threshold ramp from `(old_pos,
-    /// new_pos, strike_edge)` and advances [`Voice::felt_engage`].
-    fn compute_felt_ramp(
-        &mut self,
-        old_pos: f32,
-        new_pos: f32,
-        strike_edge: bool,
-    ) -> Option<FeltRamp> {
+    /// Where the felt travels during the block about to be rendered: how deep the
+    /// limiter bites at its first sample and at its last. Advances
+    /// [`Voice::felt_engage`] and [`Voice::felt_relief`], so it is called exactly
+    /// once per rendered block, after the damper has moved.
+    ///
+    /// Five properties, each of which is the answer to something measured:
+    ///
+    /// * **It is a ramp, not a value.** The damper moves once per block and the
+    ///   threshold is exponential in its position, so a per-block threshold
+    ///   steps by 13.3 dB at every boundary of a nominal release — audible as a
+    ///   click at −18 to -23 dB under the phrase's own peak on every note-off
+    ///   of every preset, the defect this shape exists to remove. The walk is
+    ///   geometric because the position enters through `powf`: one `powf` for
+    ///   the ratio, then a multiply per sample.
+    /// * **It retires at a seated damper instead of stopping there.** The felt
+    ///   is deepest into the string exactly when the damper lands, so switching
+    ///   the limiter off at that moment put a single-sample jump from
+    ///   `soft_limit(x, 0.01 · reference)` back to `x` — the largest of the four
+    ///   steps. Holding it there instead is worse than the click: an absolute
+    ///   limit anchored to the pre-release level clamps the whole tail to 2 % of
+    ///   it, which measured out as a release that no longer answers the release
+    ///   *velocity* at all (−80.8 / −81.0 / −81.6 dB at MIDI 1 / 64 / 127, where
+    ///   the acceptance test wants 2 dB between the first two). What ends is the
+    ///   *interaction*, and it ends over the damper's own ramp: engagement walks
+    ///   back to zero at `damper_step` per block, so the note is free again
+    ///   after the damper has been down for as long as it took to land, and
+    ///   every sample in between is on a continuous curve. A note that has
+    ///   already decayed under the limit leaves it earlier and for free, through
+    ///   the peak test in [`Voice::felt_ramp`] — `PHYSICS.md` §6's third interval.
+    /// * **It deepens at a rate and not at a position.** The threshold is
+    ///   exponential in the engagement and the engagement used to be the
+    ///   damper's position outright, so a nominal release drove it through the
+    ///   whole 40 dB of [`FELT_CLEARANCE`] in 10 ms and [`soft_limit`] became a
+    ///   hard clipper — see [`FELT_DEEPEN_S`] for the measurement and what it
+    ///   is inverted on. The engagement now *chases* the damper's position at
+    ///   [`FELT_DEEPEN_STEP`] per block, which is the only thing here that
+    ///   distinguishes a felt held against a string from a felt that has just
+    ///   arrived at one, and it is the distinction `PHYSICS.md` §6 makes.
+    /// * **It still tests the damper's direction.** The engine starts the
+    ///   damper's lift and the hammer's blow at the same instant, while the
+    ///   real action lifts the damper early in the key's travel and has it
+    ///   clear before the hammer arrives. Limiting a *leaving* damper spends
+    ///   the first ~10 ms of every re-strike — the whole attack transient —
+    ///   clamped against a threshold left over from the previous note, which
+    ///   measured 27–68 dB of choke on the first two blocks of a fortissimo C4
+    ///   re-strike and made the attack depend on how loud the note before it
+    ///   was. Lehtonen's measurement is of a damper *arriving*
+    ///   (`DECISIONS.md` 116); nothing in it describes one leaving under a
+    ///   hammer blow. A gesture that lifts a damper *during its own descent*
+    ///   therefore still releases the limit in one step rather than a ramp —
+    ///   the one discontinuity left on this path, and the one the alternative
+    ///   is worse than (`DECISIONS.md` 218).
+    /// * **It lets go of a damper that comes to rest part-way, too.** The seated
+    ///   damper's argument holds wherever the damper stops: held at the depth of
+    ///   its position, the limit clamped every note released over a pedal that
+    ///   was not quite up to one level for as long as the note lasted — 23 dB
+    ///   under the same release with no pedal at all. The depth goes to
+    ///   [`FELT_REST`]'s instead, at the seated damper's own rate, and the same
+    ///   holds for a damper that follows a slowly moving pedal.
+    fn advance_felt(&mut self, old_pos: f32, new_pos: f32, strike_edge: bool) -> FeltTravel {
         if strike_edge {
             // Sounding strike fast-clear: the real action lifts the damper
             // before the hammer arrives, so a freshly struck attack block is
             // never limited against a stale pre-strike `felt_reference`.
             self.felt_seated = false;
             self.felt_engage = 0.0;
-            return None;
+            self.felt_relief = 0.0;
+            return FeltTravel { from: 0.0, to: 0.0, arriving: false };
         }
-        let from = self.felt_engage;
-        let to = if new_pos < old_pos {
+        let from = self.felt_engage - self.felt_relief;
+        self.felt_engage = if new_pos < old_pos {
             // Damper retreating (pedal pressing down / lifting dampers, or
             // finishing a post-strike lift): never deepen the felt, and release
             // engagement continuously by the damper's travel rather than
             // snapping straight to zero when the target exceeds one block step.
             self.felt_seated = false;
             let retreat = old_pos - new_pos;
-            (from - retreat).max(0.0).min(new_pos)
+            (self.felt_engage - retreat).max(0.0).min(new_pos)
         } else if new_pos < 1.0 {
             // Arriving, or held part way down by a half pedal: the felt chases
             // `new_pos` at `FELT_DEEPEN_STEP` per block.
             self.felt_seated = false;
-            new_pos.min(from + FELT_DEEPEN_STEP)
+            new_pos.min(self.felt_engage + FELT_DEEPEN_STEP)
         } else if !self.felt_seated {
             // The block the damper lands on: arrival finishes at full depth,
             // still rate-limited by `FELT_DEEPEN_STEP`.
             self.felt_seated = true;
-            1.0f32.min(from + FELT_DEEPEN_STEP)
+            1.0f32.min(self.felt_engage + FELT_DEEPEN_STEP)
         } else {
             // Seated, and the interaction is over: engagement retires at the
             // damper's own ramp rate so release velocity controls the tail.
-            (from - self.damper_step).max(0.0)
+            (self.felt_engage - self.damper_step).max(0.0)
         };
-        self.felt_engage = to;
-        if from <= 0.0 && to <= 0.0 {
-            return None;
+        self.felt_relief = self.felt_relief.min(self.felt_engage);
+        // Caught up with a pedal that holds it part-way, or follows the pedal
+        // as it moves: the interaction is over here too, and what is left of
+        // the depth is `FELT_REST`, reached at the rates of the seated damper.
+        let resting = new_pos == self.damper_target && new_pos < 1.0;
+        if resting {
+            let rest = FELT_REST * new_pos * (1.0 - new_pos);
+            let deepen = if new_pos < old_pos { 0.0 } else { FELT_DEEPEN_STEP };
+            let depth = from + (rest - from).clamp(-self.damper_step, deepen);
+            self.felt_relief = (self.felt_engage - depth).max(0.0);
         }
-        // `felt_reference` is where the note was when the damper started to
-        // arrive, so the limit is an absolute level and the note stops meeting
-        // it as it decays.
-        if self.felt_reference <= 0.0 {
-            return None;
+        FeltTravel {
+            from,
+            to: self.felt_engage - self.felt_relief,
+            arriving: !resting && new_pos >= old_pos,
         }
-        let start = self.felt_reference * FELT_CLEARANCE.powf(from);
-        let end = self.felt_reference * FELT_CLEARANCE.powf(to);
-        Some(FeltRamp {
-            start,
-            step: FELT_CLEARANCE.powf((to - from) / (BLOCK - 1) as f32),
-            lowest: start.min(end),
-        })
     }
 
-    /// Remembers how loud the note is while the felt is *not* limiting it, so
-    /// the felt has an absolute level to limit against when it arrives.
+    /// This block's limiter threshold, given the block's own unlimited `peak` —
+    /// or `None` when the felt cannot reach it.
     ///
-    /// The follower runs whenever the limiter is disengaged rather than only at
-    /// a fully lifted damper: what it must not read is its own output, which is
-    /// what a limiting block gives it. A damper that is leaving the string —
-    /// under a re-strike, or a pedal going down — is not limiting, and it is
-    /// exactly then that the string's new free swing has to be picked up, so
-    /// that a release arriving before the damper has finished lifting limits
-    /// against *this* note rather than against the one before it.
-    ///
-    /// The gate is the block's own ramp rather than whether that ramp bit:
-    /// every block the felt was on the string for has to be excluded, including
-    /// the ones where the note was already under the limit, or the reference
-    /// would chase the threshold down and squeeze a note that had fallen clear
-    /// of the felt. The reference therefore holds from the moment the felt
-    /// arrives until it leaves again — which is what "the level the note had
-    /// when the damper arrived" means — instead of resuming its decay at a
-    /// seated damper, as it did while a seated damper was counted as clear.
-    fn track_felt_reference(&mut self, mono: &[f32], felt: Option<FeltRamp>) {
-        if felt.is_some() {
-            return;
-        }
+    /// Also the follower that remembers how loud the string is. It holds from
+    /// the moment the felt arrives until the damper has landed or come to rest,
+    /// which is what "the level the note had when the damper arrived" means.
+    /// Everywhere else it follows, and it reads the string *before* the limit:
+    /// off its own output it would chase the threshold down and squeeze a note
+    /// that had fallen clear of the felt. Under a damper at rest it has to
+    /// follow — a level remembered from the note-off, or from the first faint
+    /// answer of a string another key set ringing, is a ceiling the string then
+    /// stands against for as long as the pedal does (`DECISIONS.md` 610).
+    fn felt_ramp(&mut self, felt: FeltTravel, peak: f32) -> Option<FeltRamp> {
         const RELEASE: f32 = 1.0 - BLOCK as f32 / (FELT_FOLLOWER_S * SAMPLE_RATE);
-        let peak = mono.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
-        self.felt_reference = peak.max(self.felt_reference * RELEASE);
+        let before = self.felt_reference;
+        let clear = (felt.from <= 0.0 && felt.to <= 0.0) || before <= 0.0;
+        if clear || !felt.arriving {
+            self.felt_reference = peak.max(before * RELEASE);
+        }
+        if clear {
+            return None;
+        }
+        let start = before * FELT_CLEARANCE.powf(felt.from);
+        let end = self.felt_reference * FELT_CLEARANCE.powf(felt.to);
+        if peak <= start.min(end) {
+            return None;
+        }
+        let mut step = FELT_CLEARANCE.powf((felt.to - felt.from) / (BLOCK - 1) as f32);
+        if !felt.arriving {
+            step *= (self.felt_reference / before).powf(1.0 / (BLOCK - 1) as f32);
+        }
+        Some(FeltRamp { start, step })
     }
 
     /// Immediate silence while preserving the current pedal state's damper
@@ -1279,6 +1311,7 @@ impl Voice {
         self.rad_buf.fill(0.0);
         self.felt_reference = 0.0;
         self.felt_engage = 0.0;
+        self.felt_relief = 0.0;
         self.felt_seated = false;
         self.strike_pending = false;
         self.damper_step = damper_step(DEFAULT_RELEASE_VELOCITY);
@@ -1301,7 +1334,18 @@ struct DamperTransition {
     new_pos: f32,
     #[allow(dead_code)]
     strike_edge: bool,
-    felt: Option<FeltRamp>,
+    felt: FeltTravel,
+}
+
+/// How deep the felt bites at the two ends of one block, in the units of
+/// [`Voice::felt_engage`].
+#[derive(Clone, Copy)]
+struct FeltTravel {
+    from: f32,
+    to: f32,
+    /// The damper is on its way down, or landing: the limit stands against the
+    /// level the note had when it came.
+    arriving: bool,
 }
 
 /// Damper ramp rate, as a fraction of the way to the target per block, for a
@@ -1315,23 +1359,14 @@ fn damper_step(vel: u16) -> f32 {
     BLOCK as f32 / (seconds * SAMPLE_RATE)
 }
 
-/// One block of the felt limiter's threshold: where it starts, the factor that
-/// walks it from sample to sample, and the lower of its two ends.
-///
-/// Copied rather than borrowed so that one call to [`Voice::felt_ramp`] can
-/// serve both polarizations and the peak follower without re-deriving it, and
-/// so that the whole of the felt's per-block state is these three numbers.
+/// One block of the felt limiter's threshold: where it starts and the factor
+/// that walks it from sample to sample.
 #[derive(Clone, Copy)]
 struct FeltRamp {
     /// Threshold at the block's first sample.
     start: f32,
     /// Multiplied into the threshold after every sample.
     step: f32,
-    /// The smaller of the thresholds at the two ends of the block: a block
-    /// whose peak is under it cannot reach the felt anywhere, which is the
-    /// early-out that keeps a decayed note free (`PHYSICS.md` §6's third
-    /// interval) and costs one block peak to find.
-    lowest: f32,
 }
 
 /// Soft limiter: transparent below `threshold`, tanh-compressed above it, and
