@@ -31,7 +31,8 @@ compile() {
         -framework CoreMIDI -framework SwiftUI -o "$out/$binary"
 }
 compile app-tests "$here"/Tests/main.swift "$here"/Shared/*.swift \
-    "$here"/App/Sources/AudioHost.swift "$here"/App/Sources/MIDIInput.swift
+    "$here"/App/Sources/AudioHost.swift "$here"/App/Sources/MIDIInput.swift \
+    "$here"/AUv3/Sources/*.swift
 "$out/app-tests" "$@"
 [ $# -eq 0 ] || exit 0
 

@@ -25,13 +25,11 @@ public protocol PianoNoteSink: AnyObject {
     func noteOn(key: UInt8, velocity: UInt8)
     func noteOff(key: UInt8, velocity: UInt8)
     func allNotesOff()
-    /// Moves a pedal (CC 64, 66 or 67), if this sink does that. False leaves it
-    /// to the pedal's parameter, which is what a host can automate.
+    /// Moves a pedal (CC 64, 66 or 67), in order with the notes. False if the
+    /// pedal's parameter, which a host can automate, is to be set as well.
     func movePedal(_ controller: UInt8, to position: Float) -> Bool
-}
-
-extension PianoNoteSink {
-    public func movePedal(_ controller: UInt8, to position: Float) -> Bool { false }
+    /// Where a pedal is, or `nil` if its parameter says.
+    func pedalPosition(_ controller: UInt8) -> Float?
 }
 
 public enum PianoParameter {
@@ -157,6 +155,9 @@ public final class PianoController: ObservableObject {
 
     public func panic() {
         noteSink?.allNotesOff()
+        sustain = 0
+        sostenuto = false
+        unaCorda = false
     }
 
     // MARK: - parameters
@@ -176,10 +177,14 @@ public final class PianoController: ObservableObject {
     public func readParameters() {
         pushing = true
         defer { pushing = false }
-        sustain = parameter(PianoParameter.sustain)?.value ?? 0
-        sostenuto = (parameter(PianoParameter.sostenuto)?.value ?? 0) >= 0.5
-        unaCorda = (parameter(PianoParameter.unaCorda)?.value ?? 0) >= 0.5
+        sustain = pedal(PianoParameter.sustain, MIDITranslation.ccSustain)
+        sostenuto = pedal(PianoParameter.sostenuto, MIDITranslation.ccSostenuto) >= 0.5
+        unaCorda = pedal(PianoParameter.unaCorda, MIDITranslation.ccUnaCorda) >= 0.5
         outputTrim = parameter(PianoParameter.outputTrim)?.value ?? 0
+    }
+
+    private func pedal(_ address: AUParameterAddress, _ controller: UInt8) -> Float {
+        noteSink?.pedalPosition(controller) ?? parameter(address)?.value ?? 0
     }
 
     private func readMeters() {

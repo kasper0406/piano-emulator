@@ -177,6 +177,10 @@ func a_refused_preset_is_kept() throws {
         }
         player.midi(0x90, 60, 100)
         check(player.render(seconds: 0.2) > 0.001, "a piano plays meanwhile")
+        unit.currentPreset = nil
+        check(
+            unit.fullState?[Key.factoryPresetNumber] as? Int == 40 && unit.presetError != nil,
+            "choosing none, as it already says, changes nothing")
 
         unit.currentPreset = unit.factoryPresets?[0]
         check(
@@ -403,6 +407,47 @@ func an_observer_can_tear_down_what_it_hears_was_refused() throws {
     check(returned, "the allocation returns")
     if returned { check(!unit.renderResourcesAllocated, "torn down") } else { exit(1) }
     observation.invalidate()
+}
+
+/// The plugin's own view: sostenuto catches the keys that are down when it goes
+/// down, also when both move before the next render.
+@MainActor
+func the_plugin_view_plays_in_order() throws {
+    for (name, keyFirst) in [("sostenuto, then a key", false), ("a key, then sostenuto", true)] {
+        let unit = try makeUnit()
+        let player = try Player(unit)
+        player.render()
+        let sink = PluginNoteSink(audioUnit: unit)
+        let controller = PianoController(audioUnit: unit)
+        controller.noteSink = sink
+        if keyFirst { controller.noteOn(key: 48, velocity: 100) }
+        controller.sostenuto = true
+        if !keyFirst { controller.noteOn(key: 48, velocity: 100) }
+        player.render(seconds: 0.2)
+        controller.noteOff(key: 48)
+        player.render(seconds: 1.5)
+        let left = player.render(seconds: 0.1)
+        check((left > 0.001) == keyFirst, "\(name): \(db(left)) dBFS after the key is let go")
+
+        // The other end of the note.
+        controller.panic()
+        player.render(seconds: 1)
+        check(
+            !controller.sostenuto && unit.appliedParameters[1] == 0
+                && unit.parameterTree?.parameter(withAddress: PianoParameter.sostenuto)?.value == 0,
+            "\(name): panic lifts the pedal, here, in the piano and for the host")
+        controller.noteOn(key: 48, velocity: 100)
+        player.render(seconds: 0.2)
+        if keyFirst { controller.noteOff(key: 48) }
+        controller.sostenuto = true
+        if !keyFirst { controller.noteOff(key: 48) }
+        player.render(seconds: 1.5)
+        let caught = player.render(seconds: 0.1)
+        check(
+            (caught > 0.001) != keyFirst,
+            "\(keyFirst ? "a release, then sostenuto" : "sostenuto, then a release"): "
+                + "\(db(caught)) dBFS")
+    }
 }
 
 func a_newer_state_is_kept() throws {
@@ -1019,7 +1064,48 @@ func the_app_follows_the_hardware() throws {
         "a key held on screen sounds until it is let go of there: "
             + "\(db(stillHeld)), then \(db(letGo)) dBFS")
 
-    sender.send(status: 0xB0, d1: 64, d2: 127)
+    // Another preset, with the pedals down on screen.
+    controller.sustain = 1
+    controller.sostenuto = true
+    controller.unaCorda = true
+    controller.presetNumber = 2
+    check(wait { !controller.busy }, "a preset is chosen")
+    _ = try peak(seconds: 0.1)
+    let unit = units()[0].auAudioUnit as! PianoAudioUnit
+    check(
+        unit.currentPreset?.number == 2 && unit.appliedParameters[0..<3] == [1, 1, 1]
+            && controller.sustain == 1 && controller.sostenuto && controller.unaCorda,
+        "the pedals are down in it and on screen: \(unit.appliedParameters[0..<3]), "
+            + "\(controller.sustain) \(controller.sostenuto) \(controller.unaCorda)")
+    controller.sostenuto = false
+    controller.unaCorda = false
+    _ = try peak(seconds: 0.1)
+
+    // The device changes before a pedal's last movement is rendered.
+    func change(to rate: Double) throws {
+        try output(rate)
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: engine)
+        let there = wait(20) {
+            engine.isRunning && host.statusLine.hasPrefix("\(Int(rate)) Hz") && host.failure == nil
+        }
+        wait(0.5) { false }
+        _ = try peak(seconds: 0.1)
+        check(there && rates() == "bus \(rate), engine \(rate)", "the output changes: \(rates())")
+    }
+    try change(to: 44100)
+    check(sustain() == 1, "a pedal held on screen is still down on the new device")
+    controller.sustain = 0
+    try change(to: 48000)
+    check(sustain() == 0, "one lifted just before is up")
+    held.add(1)
+    play(1, 0xB0, 64, 127)
+    _ = try peak(seconds: 0.1)
+    check(sustain() == 1, "a keyboard's pedal goes down")
+    held.remove([1], release: sender.send)
+    try change(to: 96000)
+    check(sustain() == 0, "and is up on the new device, the keyboard having left")
+
+    controller.sustain = 1
     _ = try peak(seconds: 0.1)
     check(sustain() == 1, "the pedal is down again")
 
@@ -1030,7 +1116,8 @@ func the_app_follows_the_hardware() throws {
     check(wait(20) { engine.isRunning }, "and started again")
     wait(1) { false }
     _ = try peak(seconds: 0.1)
-    check(sustain() == 0, "with the pedal up")
+    check(
+        sustain() == 0 && host.controller?.sustain == 0, "with the pedal up, and shown so")
     host.controller?.noteOn(key: 60, velocity: 100)
     check(try peak(seconds: 0.3) > 0.001 && units().count == 1, "the same piano plays")
     host.stop()
@@ -1075,6 +1162,7 @@ let tests: [(String, () throws -> Void)] = [
         "an_observer_can_tear_down_what_it_hears_was_refused",
         an_observer_can_tear_down_what_it_hears_was_refused
     ),
+    ("the_plugin_view_plays_in_order", { try MainActor.assumeIsolated(the_plugin_view_plays_in_order) }),
     ("a_newer_state_is_kept", a_newer_state_is_kept),
     ("the_current_preset_is_the_one_playing", the_current_preset_is_the_one_playing),
     ("a_reset_does_not_race_the_render", a_reset_does_not_race_the_render),

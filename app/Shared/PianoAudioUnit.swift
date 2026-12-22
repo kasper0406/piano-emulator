@@ -358,6 +358,8 @@ public final class PianoAudioUnit: AUAudioUnit {
         set {
             guard let newValue else {
                 changingPreset {
+                    // What was refused is kept as it is, and names none already.
+                    guard refusal == nil else { return }
                     selected.preset = nil
                     selected.factoryNumber = nil
                 }

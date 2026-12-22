@@ -156,7 +156,7 @@ public final class AudioHost: ObservableObject {
     ) throws -> Double {
         let output = engine.outputNode.outputFormat(forBus: 0)
         // Zero of either is how the output says there is no device.
-        guard output.channelCount > 0, output.sampleRate > 0,
+        guard output.channelCount > 0, output.sampleRate > 0, output.sampleRate.isFinite,
             let format = AVAudioFormat(
                 standardFormatWithSampleRate: output.sampleRate, channels: 2)
         else {
@@ -189,8 +189,12 @@ public final class AudioHost: ObservableObject {
                     ? "the boundary resampler is bypassed: this is the offline render, sample for sample"
                     : "boundary-resampled from the engine's own 48 kHz")
         }
-        // A pedal that was down when `stop` was called has nobody holding it.
-        if midi == nil { sender?.allNotesOff() }
+        if midi == nil {
+            // What was down when `stop` was called has nobody holding it.
+            controller?.panic()
+        } else {
+            sender?.resendPedals()
+        }
         if controller == nil {
             let sender = AUMIDISender(unit: unit)
             self.sender = sender
@@ -335,6 +339,10 @@ final class AUMIDISender: PianoNoteSink, @unchecked Sendable {
         }
         return true
     }
+
+    func pedalPosition(_ controller: UInt8) -> Float? { held.position(controller) }
+
+    func resendPedals() { held.resendPedals(send) }
 
     func allNotesOff() {
         // Standalone panic button: release all held keys (CC 123) and lift all

@@ -201,6 +201,25 @@ final class HeldBySource: @unchecked Sendable {
         forward?(eventList)
     }
 
+    /// Where a pedal is for the piano.
+    func position(_ controller: UInt8) -> Float {
+        lock.lock()
+        defer { lock.unlock() }
+        return heard[controller]?.position ?? 0
+    }
+
+    /// Sends where the pedals are, up ones too: a piano that was rebuilt starts
+    /// with the positions it last rendered, and what was sent since is lost.
+    func resendPedals(_ send: (_ status: UInt8, _ d1: UInt8, _ d2: UInt8) -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        for controller in [
+            MIDITranslation.ccSustain, MIDITranslation.ccSostenuto, MIDITranslation.ccUnaCorda,
+        ] {
+            send(0xB0, controller, UInt8(((heard[controller]?.position ?? 0) * 127).rounded()))
+        }
+    }
+
     /// The panic button: nobody holds anything any more. `send` tells the piano,
     /// under the lock, so that a key pressed meanwhile comes after it.
     func releaseAll(_ send: () -> Void) {
