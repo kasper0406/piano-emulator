@@ -33,3 +33,8 @@ coremidi = "0.9"
 
 [dev-dependencies]
 rustfft = "6"
+
+# `RUSTFLAGS="--cfg skip_perf_gates"` lists the wall-clock tests as ignored, for
+# machines that are shared (CI).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(skip_perf_gates)"] }

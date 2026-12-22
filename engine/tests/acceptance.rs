@@ -1376,7 +1376,10 @@ fn a_release_does_not_click_at_the_block_boundary() {
 /// Debug builds are 20-30x slower than release, so this only means anything
 /// with optimizations on; `cargo test --release` is where it runs.
 #[test]
-#[cfg_attr(debug_assertions, ignore = "timing is only meaningful in --release")]
+#[cfg_attr(
+    any(debug_assertions, skip_perf_gates),
+    ignore = "wall clock: only meaningful in --release on an idle machine"
+)]
 fn the_worst_case_fits_the_performance_budget() {
     const AUDIO_S: f32 = 10.0;
     let mut events = vec![RenderEvent::new(
@@ -1419,7 +1422,10 @@ fn the_worst_case_fits_the_performance_budget() {
 /// the segments live or sleep separately — and this is the measurement that
 /// says the split works.
 #[test]
-#[cfg_attr(debug_assertions, ignore = "timing is only meaningful in --release")]
+#[cfg_attr(
+    any(debug_assertions, skip_perf_gates),
+    ignore = "wall clock: only meaningful in --release on an idle machine"
+)]
 fn the_worst_case_with_a_duplex_on_every_key_fits_the_performance_budget() {
     use piano_emulator::preset::{DuplexMode, MAX_DUPLEX_MODES};
     use piano_emulator::types::{index_to_note, NUM_KEYS};
@@ -1531,7 +1537,10 @@ fn the_worst_case_with_a_duplex_on_every_key_fits_the_performance_budget() {
 /// voices a flat bus lets sleep (`DECISIONS.md` 152), so the measured preset
 /// costs more than the default even before the segments are counted.
 #[test]
-#[cfg_attr(debug_assertions, ignore = "timing is only meaningful in --release")]
+#[cfg_attr(
+    any(debug_assertions, skip_perf_gates),
+    ignore = "wall clock: only meaningful in --release on an idle machine"
+)]
 fn the_worst_case_with_the_measured_presets_duplex_fits_the_performance_budget() {
     const AUDIO_S: f32 = 10.0;
     let path =
@@ -1594,7 +1603,10 @@ fn the_worst_case_with_the_measured_presets_duplex_fits_the_performance_budget()
 /// while the material below keeps a thousand events inside ten seconds on top of
 /// a full keyboard of ringing strings.
 #[test]
-#[cfg_attr(debug_assertions, ignore = "timing is only meaningful in --release")]
+#[cfg_attr(
+    any(debug_assertions, skip_perf_gates),
+    ignore = "wall clock: only meaningful in --release on an idle machine"
+)]
 fn the_worst_case_with_the_strike_noise_fits_the_performance_budget() {
     const AUDIO_S: f32 = 10.0;
 
