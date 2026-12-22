@@ -887,7 +887,7 @@ window and no GUI session: it drives the audio unit's own render block with
 ```sh
 app/parity.sh app/build/parity-harness                             # built-in, default, salamander-c5
 app/parity.sh app/build/parity-harness presets/concert-grand-d.toml
-app/build/parity-harness --component presets/default.toml ffi/harness/phrase.mid
+app/parity.sh app/build/parity-harness --component presets/default.toml
 ```
 
 The last one drives the **registered appex, out of process**, the way a DAW

@@ -75,12 +75,11 @@ public final class AudioUnitViewController: AUViewController, AUAudioUnitFactory
     }
 }
 
-/// The plugin view's own keyboard, straight into the engine's SPSC queue.
+/// The plugin view's own keyboard, through `PianoAudioUnit.post`.
 ///
 /// The host's MIDI does not come this way — it arrives on the audio thread in
-/// the render block's event list — and the two never race: `pe_post_event` is
-/// drained by `pe_render` before the block it belongs to, which is exactly what
-/// the queue is for (`piano_emulator.h`).
+/// the render block's event list — and the two never race: the render block
+/// takes what was posted before it reads that list.
 final class PluginNoteSink: PianoNoteSink {
     private let audioUnit: PianoAudioUnit
 

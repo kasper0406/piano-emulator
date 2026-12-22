@@ -103,9 +103,13 @@ public final class PianoAudioUnit: AUAudioUnit {
     /// A state from a newer version of this plugin, kept whole.
     private var unreadState: [String: Any]?
 
-    /// Counts selections and allocations. A build that finishes under a
+    /// Counts selections and deallocations. A build that finishes under a
     /// different count than it started under is thrown away.
     private var revision: UInt64 = 0
+
+    /// Counts allocations and deallocations, so that an allocation overtaken by
+    /// a deallocation publishes nothing.
+    private var allocation: UInt64 = 0
 
     private let _factoryPresets: [AUAudioUnitPreset]
     private let outputBus: AUAudioUnitBus
@@ -334,10 +338,10 @@ public final class PianoAudioUnit: AUAudioUnit {
         }
         set {
             guard let newValue else {
-                lifecycleLock.lock()
-                selected.preset = nil
-                selected.factoryNumber = nil
-                lifecycleLock.unlock()
+                changingPreset {
+                    selected.preset = nil
+                    selected.factoryNumber = nil
+                }
                 return
             }
             if newValue.number >= 0 {
@@ -423,14 +427,22 @@ public final class PianoAudioUnit: AUAudioUnit {
         // rebuilds the engine, and the pedal positions are pushed into
         // whichever engine the render block picks up next.
         super.fullState = saved
-        let number = saved[StateKey.factoryPresetNumber] as? Int
-        let factory = number.flatMap {
+        var number = saved[StateKey.factoryPresetNumber] as? Int
+        var factory = number.flatMap {
             _factoryPresets.indices.contains($0) ? _factoryPresets[$0] : nil
         }
-        // A state without the text still names its instrument by number.
         var text = saved[StateKey.presetTOML] as? String ?? ""
-        if text.isEmpty, let factory {
-            text = PresetLibrary.toml(forPresetNumber: factory.number) ?? ""
+        if let known = factory?.number {
+            if text.isEmpty {
+                // A state without the text still names its instrument by number.
+                text = PresetLibrary.toml(forPresetNumber: known) ?? ""
+            } else if let name = PresetLibrary.name(inTOML: text),
+                name != PresetLibrary.presets[known].resource
+            {
+                // The text is what plays. Earlier versions could save the
+                // built-in piano under the number of a preset they had refused.
+                (number, factory) = (nil, nil)
+            }
         }
         guard !text.isEmpty else { return }
         select((text, userPreset ?? factory, userPreset == nil ? number : nil))
@@ -552,9 +564,14 @@ public final class PianoAudioUnit: AUAudioUnit {
         try super.allocateRenderResources()
 
         let frames = Int(maximumFramesToRender)
-        // Built without the lock; a selection made meanwhile starts it again.
-        var published = false
-        while !published {
+        lifecycleLock.lock()
+        allocation += 1
+        let mine = allocation
+        lifecycleLock.unlock()
+        // Built without the lock; a selection made meanwhile starts it again,
+        // and a deallocation ends it.
+        var done = false
+        while !done {
             lifecycleLock.lock()
             let (wanted, fallback, started) = (selected.text, playableText, revision)
             lifecycleLock.unlock()
@@ -568,15 +585,21 @@ public final class PianoAudioUnit: AUAudioUnit {
                     domain: NSOSStatusErrorDomain, code: Int(kAudioUnitErr_FailedInitialization),
                     userInfo: [NSLocalizedDescriptionKey: "the piano engine could not be built"])
             }
+            var unused: OpaquePointer? = built.engine
             changingPreset {
+                guard allocation == mine else {
+                    done = true
+                    return
+                }
                 guard revision == started else { return }
+                unused = nil
                 allocateScratch(frames: frames)
                 pe_state_publish_meter(state, 0, 0, 0)
                 publish(built)
                 resourcesActive = true
-                published = true
+                done = true
             }
-            if !published { pe_destroy(built.engine) }
+            if let unused { pe_destroy(unused) }
         }
     }
 
@@ -601,6 +624,7 @@ public final class PianoAudioUnit: AUAudioUnit {
         lifecycleLock.lock()
         resourcesActive = false
         revision += 1
+        allocation += 1
         pe_state_set_engine(state, nil)
         lifecycleLock.unlock()
 
@@ -615,6 +639,7 @@ public final class PianoAudioUnit: AUAudioUnit {
         // a reset nobody rendered after has nothing left to reset.
         pe_state_set_applied_engine(state, nil)
         pe_state_set_applied_reset_generation(state, pe_state_reset_generation(state))
+        pe_state_drop_posted(state)
         if let engine = liveEngine {
             pe_destroy(engine)
             liveEngine = nil
@@ -632,9 +657,9 @@ public final class PianoAudioUnit: AUAudioUnit {
         super.reset()
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
-        // The next render resets the engine, before its own events, and
-        // restores the current parameter values silently: `reset()` clears DSP
-        // state, not AU parameters.
+        // The next render resets the engine, before its own events and before
+        // anything `post`ed from here on, and restores the current parameter
+        // values silently: `reset()` clears DSP state, not AU parameters.
         guard liveEngine != nil else { return }
         pe_state_bump_reset_generation(state)
         pe_state_publish_meter(state, 0, 0, 0)
@@ -642,19 +667,20 @@ public final class PianoAudioUnit: AUAudioUnit {
 
     // MARK: - the in-process note path
 
-    /// Queues an event for the audio thread through the engine's SPSC queue.
+    /// Queues an event for the next render.
     ///
     /// **This is not the host's path** — a host hands an AUv3 its MIDI in the
     /// render block's event list, which `internalRenderBlock` reads. It is the
     /// path the plugin's *own* view uses for its on-screen keyboard, which runs
-    /// in this process and would otherwise have no way in. `pe_post_event` is
-    /// single-producer, so exactly one thread may call this: the main one.
+    /// in this process and would otherwise have no way in. Not through the
+    /// engine's own queue, which `pe_reset` empties: a note played after a
+    /// `reset()` the render thread has not got to yet would go with it.
     @discardableResult
     public func post(_ event: pe_event_t) -> Bool {
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
-        guard let liveEngine else { return false }
-        let posted = pe_post_event(liveEngine, event)
+        guard liveEngine != nil else { return false }
+        let posted = pe_state_post(state, event)
         if posted {
             PianoAudioUnit.recordMidiPedalState(event, state: state)
         }
@@ -797,6 +823,11 @@ public final class PianoAudioUnit: AUAudioUnit {
             } else {
                 pe_state_set_applied(state, PE_PARAM_OUTPUT_TRIM, 0)
             }
+        }
+
+        var posted = pe_event_t()
+        while pe_state_take_posted(state, resetGeneration, &posted) {
+            pe_event(engine, posted)
         }
 
         var eventCount = 0

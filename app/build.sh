@@ -221,7 +221,7 @@ cat <<'EOF'
   app/parity.sh app/build/parity-harness        the built-in, default and
                                                 Salamander presets against C
   app/test.sh                                   the regression tests
-  app/build/parity-harness --component presets/default.toml ffi/harness/phrase.mid
+  app/parity.sh app/build/parity-harness --component presets/default.toml
                                                 the *registered* component, i.e.
                                                 the appex, rather than the class
 EOF

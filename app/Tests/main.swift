@@ -172,6 +172,22 @@ func a_refused_preset_is_kept() throws {
     }
 }
 
+func the_text_outranks_the_preset_number() throws {
+    let unit = try makeUnit()
+    unit.currentPreset = unit.factoryPresets?[2]
+    var state = unit.fullState!
+    state[Key.factoryPresetNumber] = 1
+    unit.fullState = state
+    try unit.allocateRenderResources()
+    check(
+        presetName(unit.fullState) == "name = \"felt-intimate\"" && unit.currentPreset == nil
+            && unit.fullState?[Key.factoryPresetNumber] == nil,
+        "felt-intimate saved as number 1 is not called \(unit.currentPreset?.name ?? "anything")")
+    state[Key.factoryPresetNumber] = 2
+    unit.fullState = state
+    check(unit.currentPreset?.number == 2, "and saved as number 2 it is preset 2")
+}
+
 func a_newer_state_is_kept() throws {
     let unit = try makeUnit()
     let player = try Player(unit)
@@ -265,6 +281,11 @@ func a_reset_silences_the_next_render() throws {
         check(player.unit.appliedParameters[0] == 1, "\(Int(rate)) Hz: the held pedal stays down")
         player.midi(0x90, 48, 110)
         check(player.render(seconds: 0.2) > 0.001, "\(Int(rate)) Hz: and it plays again")
+        player.unit.reset()
+        player.unit.post(MIDITranslation.event(MIDITranslation.Kind.noteOn, key: 72, vel: 110))
+        check(
+            player.render(seconds: 0.2) > 0.001,
+            "\(Int(rate)) Hz: a key pressed after the reset, before the next render, sounds")
     }
 }
 
@@ -296,20 +317,39 @@ func the_keyboard_is_not_blocked_by_a_preset_build() throws {
 func the_last_of_two_selections_wins() throws {
     let unit = try makeUnit()
     let player = try Player(unit)
-    let group = DispatchGroup()
-    for number in [5, 6, 1, 4] {
-        DispatchQueue.global().async(group: group) { unit.currentPreset = unit.factoryPresets?[number] }
-        usleep(20_000)
+    let first = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        unit.currentPreset = unit.factoryPresets?[1]
+        first.signal()
     }
-    unit.deallocateRenderResources()
-    try unit.allocateRenderResources()
-    group.wait()
-    let number = unit.currentPreset!.number
+    check(wait { unit.currentPreset?.number == 1 }, "one selection is being built")
+    unit.currentPreset = unit.factoryPresets?[4]
+    first.wait()
     check(
-        presetName(unit.fullState) == "name = \"\(PresetLibrary.presets[number].resource)\"",
-        "the name and the instrument agree (\(number), \(presetName(unit.fullState)))")
+        unit.currentPreset?.number == 4 && presetName(unit.fullState) == "name = \"bright-stage\"",
+        "the one made during it wins: \(presetName(unit.fullState))")
     player.midi(0x90, 60, 100)
     check(player.render(seconds: 0.2) > 0.001, "and it plays")
+}
+
+func a_deallocation_ends_the_allocation_it_overtakes() throws {
+    let unit = try makeUnit()
+    let allocated = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        try? unit.allocateRenderResources()
+        allocated.signal()
+    }
+    check(wait { unit.renderResourcesAllocated }, "an allocation is under way")
+    unit.deallocateRenderResources()
+    allocated.wait()
+    check(
+        !unit.renderResourcesAllocated
+            && !unit.post(MIDITranslation.event(MIDITranslation.Kind.noteOn, key: 60, vel: 90)),
+        "and leaves no engine behind")
+    try unit.allocateRenderResources()
+    check(
+        unit.post(MIDITranslation.event(MIDITranslation.Kind.noteOn, key: 60, vel: 90)),
+        "the next one works")
 }
 
 func cc121_lifts_the_pedals() throws {
@@ -351,9 +391,9 @@ func the_tail_outlasts_the_strings() throws {
         for key: UInt8 in [24, 36, 43, 48] { player.midi(0x90, key, 127) }
         let peak = player.render(seconds: 0.5)
         var levels: [String] = []
-        var last: Float = 0
+        var last: Float = 1
         var elapsed = 0.5
-        while elapsed < max(unit.tailTime, 0.5) {
+        while elapsed < unit.tailTime {
             last = player.render(seconds: 1)
             elapsed += 1
             if Int(elapsed) % 5 == 0 { levels.append(String(format: "%.0f", db(last))) }
@@ -408,8 +448,10 @@ func a_source_that_leaves_lets_go() throws {
     func send(_ source: MIDIEndpointRef, _ status: UInt8, _ d1: UInt8, _ d2: UInt8) {
         withEventList(status, d1, d2) { held.receive($0, from: source) { _ in forwarded += 1 } }
     }
-    func text(_ messages: [(status: UInt8, d1: UInt8, d2: UInt8)]) -> [String] {
-        messages.map { "\($0.status) \($0.d1) \($0.d2)" }
+    func remove(_ source: MIDIEndpointRef) -> [String] {
+        var sent: [String] = []
+        held.remove(source) { sent.append("\($0) \($1) \($2)") }
+        return sent
     }
     held.add(1)
     held.add(2)
@@ -420,12 +462,35 @@ func a_source_that_leaves_lets_go() throws {
     send(2, 0x90, 62, 90)
     send(2, 0xB0, 67, 127)
     check(forwarded == 12, "every list goes through (\(forwarded))")
-    let first = text(held.remove(1))
+    let first = remove(1)
     check(first == ["128 60 64", "176 64 0"], "only what no other source holds: \(first)")
     send(1, 0x90, 70, 90)
     check(forwarded == 12, "and nothing it sent is heard after that")
-    let second = text(held.remove(2))
+    let second = remove(2)
     check(second == ["128 62 64", "176 67 0"], "the last source lets go of the rest: \(second)")
+
+    // Another keyboard's pedal goes down while the first one's is being let go.
+    held.add(1)
+    held.add(2)
+    send(1, 0xB0, 64, 127)
+    let log = NSLock()
+    var order: [String] = []
+    func note(_ text: String) {
+        log.lock()
+        order.append(text)
+        log.unlock()
+    }
+    let pressed = DispatchSemaphore(value: 0)
+    held.remove(1) { _, _, _ in
+        DispatchQueue.global().async {
+            withEventList(0xB0, 64, 127) { held.receive($0, from: 2) { _ in note("down") } }
+            pressed.signal()
+        }
+        _ = pressed.wait(timeout: .now() + 0.3)
+        note("up")
+    }
+    pressed.wait()
+    check(order == ["up", "down"], "a pedal pressed meanwhile stays down: \(order)")
 }
 
 /// A MIDI source of our own, as a keyboard would be. `nil` where there is no
@@ -600,6 +665,8 @@ func the_window_shows_a_refused_state() throws {
     check(
         wait(20) { unit.currentPreset?.number == 0 && controller.presetError == nil },
         "choosing the default again clears it")
+    unit.currentPreset = nil
+    check(wait(5) { controller.presetNumber == nil }, "and no preset is shown as no preset")
 }
 
 // MARK: - running them
@@ -607,12 +674,17 @@ func the_window_shows_a_refused_state() throws {
 let tests: [(String, () throws -> Void)] = [
     ("released_while_allocated", released_while_allocated),
     ("a_refused_preset_is_kept", a_refused_preset_is_kept),
+    ("the_text_outranks_the_preset_number", the_text_outranks_the_preset_number),
     ("a_newer_state_is_kept", a_newer_state_is_kept),
     ("the_current_preset_is_the_one_playing", the_current_preset_is_the_one_playing),
     ("a_reset_does_not_race_the_render", a_reset_does_not_race_the_render),
     ("a_reset_silences_the_next_render", a_reset_silences_the_next_render),
     ("the_keyboard_is_not_blocked_by_a_preset_build", the_keyboard_is_not_blocked_by_a_preset_build),
     ("the_last_of_two_selections_wins", the_last_of_two_selections_wins),
+    (
+        "a_deallocation_ends_the_allocation_it_overtakes",
+        a_deallocation_ends_the_allocation_it_overtakes
+    ),
     ("cc121_lifts_the_pedals", cc121_lifts_the_pedals),
     ("the_tail_outlasts_the_strings", the_tail_outlasts_the_strings),
     ("the_factory_presets_are_all_there", the_factory_presets_are_all_there),

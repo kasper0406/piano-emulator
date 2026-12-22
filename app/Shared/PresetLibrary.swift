@@ -68,5 +68,18 @@ public enum PresetLibrary {
         return try? String(contentsOf: url, encoding: .utf8)
     }
 
+    /// The `name` a preset's text gives itself, which for a factory preset is
+    /// its `resource`. `nil` if it has none before its first table.
+    public static func name(inTOML text: String) -> String? {
+        for line in text.split(separator: "\n") {
+            if line.hasPrefix("[") { return nil }
+            let parts = line.split(separator: "=", maxSplits: 1)
+            if parts.count == 2, parts[0].trimmingCharacters(in: .whitespaces) == "name" {
+                return parts[1].trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\"'"))
+            }
+        }
+        return nil
+    }
+
     private final class BundleToken {}
 }

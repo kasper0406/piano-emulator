@@ -28,7 +28,7 @@ final class MIDIInput: @unchecked Sendable {
     /// Called on Core MIDI's receive thread, once per arriving list.
     var onEventList: ((UnsafePointer<MIDIEventList>) -> Void)?
     /// Called on the main thread with MIDI 1.0 messages that let go of what a
-    /// source was holding when it went away.
+    /// source was holding when it went away. Lists that arrive meanwhile wait.
     var onRelease: ((_ status: UInt8, _ d1: UInt8, _ d2: UInt8) -> Void)?
     /// Called on the main thread whenever the set of connected sources changes.
     var onSourcesChanged: (([String]) -> Void)?
@@ -96,7 +96,7 @@ final class MIDIInput: @unchecked Sendable {
     }
 
     private func release(_ source: MIDIEndpointRef) {
-        for message in held.remove(source) { onRelease?(message.status, message.d1, message.d2) }
+        held.remove(source) { onRelease?($0, $1, $2) }
     }
 
     private func connectAllSources() {
@@ -118,7 +118,7 @@ final class MIDIInput: @unchecked Sendable {
                 held.add(source)
                 let refCon = UnsafeMutableRawPointer(bitPattern: UInt(source))
                 if MIDIPortConnectSource(port, source, refCon) != noErr {
-                    _ = held.remove(source)
+                    held.remove(source) { _, _, _ in }
                 }
             }
         }
@@ -188,16 +188,22 @@ final class HeldBySource: @unchecked Sendable {
         forward?(eventList)
     }
 
-    /// Forgets a source and returns the MIDI 1.0 messages that let go of what
-    /// it held, except what another source holds too.
-    func remove(_ source: MIDIEndpointRef) -> [(status: UInt8, d1: UInt8, d2: UInt8)] {
+    /// Forgets a source and sends the MIDI 1.0 messages that let go of what it
+    /// held, except what another source holds too. Under the lock as well: a
+    /// key pressed on another keyboard meanwhile has to come after them.
+    func remove(
+        _ source: MIDIEndpointRef, release: (_ status: UInt8, _ d1: UInt8, _ d2: UInt8) -> Void
+    ) {
         lock.lock()
         defer { lock.unlock() }
-        guard let gone = held.removeValue(forKey: source) else { return [] }
+        guard let gone = held.removeValue(forKey: source) else { return }
         let others = held.values
-        let keys = gone.keys.filter { key in !others.contains { $0.keys.contains(key) } }
-        let pedals = gone.pedals.filter { pedal in !others.contains { $0.pedals.contains(pedal) } }
-        return keys.sorted().map { (0x80, $0, UInt8(MIDITranslation.defaultReleaseVelocity)) }
-            + pedals.sorted().map { (0xB0, $0, 0) }
+        for key in gone.keys.sorted() where !others.contains(where: { $0.keys.contains(key) }) {
+            release(0x80, key, UInt8(MIDITranslation.defaultReleaseVelocity))
+        }
+        for pedal in gone.pedals.sorted()
+        where !others.contains(where: { $0.pedals.contains(pedal) }) {
+            release(0xB0, pedal, 0)
+        }
     }
 }

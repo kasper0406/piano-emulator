@@ -46,6 +46,18 @@
  * block-aligned chunks without allocating. */
 #define PE_MAX_BLOCK_EVENTS 4096
 
+/* Events the plugin's own keyboard can have waiting for the next render. A power
+ * of two; the same capacity as the engine's own queue. */
+#define PE_POSTED_EVENTS 1024
+
+/* One of them, with the reset generation it was posted under: a reset is
+ * carried out by the next render and must silence what was posted before it
+ * and nothing after. */
+typedef struct {
+    uint64_t generation;
+    pe_event_t event;
+} pe_posted_event;
+
 /* Everything the render block reads or writes.
  *
  * Ownership, field by field:
@@ -64,6 +76,8 @@
  *   params            any -> audio. Float bits, written by the parameter
  *                     tree's value observer, which a host may call from any
  *                     thread.
+ *   posted*           UI -> audio. A single-producer ring: `posted_head` is
+ *                     the producer's, `posted_tail` the audio thread's.
  *   voices,
  *   peak_*            audio -> any. Metering, read by a UI at its own leisure;
  *                     a stale read is a wrong pixel and nothing else, so these
@@ -96,6 +110,9 @@ typedef struct {
     float *scratch_left;
     float *scratch_right;
     uint32_t scratch_frames;
+    _Atomic uint32_t posted_head;
+    _Atomic uint32_t posted_tail;
+    pe_posted_event posted[PE_POSTED_EVENTS];
 } pe_render_state;
 
 /* A float carried through an atomic word. `memcpy` and not a union cast,
@@ -145,6 +162,45 @@ static inline uint64_t pe_state_reset_generation(const pe_render_state *s) {
 
 static inline void pe_state_bump_reset_generation(pe_render_state *s) {
     atomic_fetch_add_explicit(&s->reset_generation, 1, memory_order_release);
+}
+
+/* One producer at a time, and never beside `pe_state_bump_reset_generation`.
+ * False if the ring is full. */
+static inline bool pe_state_post(pe_render_state *s, pe_event_t event) {
+    uint32_t head = atomic_load_explicit(&s->posted_head, memory_order_relaxed);
+    uint32_t tail = atomic_load_explicit(&s->posted_tail, memory_order_acquire);
+    if (head - tail == PE_POSTED_EVENTS) return false;
+    pe_posted_event *slot = &s->posted[head % PE_POSTED_EVENTS];
+    slot->generation = pe_state_reset_generation(s);
+    slot->event = event;
+    atomic_store_explicit(&s->posted_head, head + 1, memory_order_release);
+    return true;
+}
+
+/* Audio thread: the next event posted under `generation`. Older ones are
+ * dropped, newer ones wait for the render that carries out their reset. */
+static inline bool pe_state_take_posted(pe_render_state *s, uint64_t generation,
+                                        pe_event_t *event) {
+    uint32_t tail = atomic_load_explicit(&s->posted_tail, memory_order_relaxed);
+    uint32_t head = atomic_load_explicit(&s->posted_head, memory_order_acquire);
+    bool found = false;
+    while (!found && tail != head) {
+        const pe_posted_event *slot = &s->posted[tail % PE_POSTED_EVENTS];
+        if (slot->generation > generation) break;
+        found = slot->generation == generation;
+        *event = slot->event;
+        tail++;
+    }
+    atomic_store_explicit(&s->posted_tail, tail, memory_order_release);
+    return found;
+}
+
+/* With no render in flight. */
+static inline void pe_state_drop_posted(pe_render_state *s) {
+    atomic_store_explicit(
+        &s->posted_tail,
+        atomic_load_explicit(&s->posted_head, memory_order_acquire),
+        memory_order_release);
 }
 
 static inline void *pe_state_applied_engine(const pe_render_state *s) {
