@@ -1,0 +1,58 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Lists the wall-clock tests as ignored: a shared runner cannot judge them.
+  RUSTFLAGS: --cfg skip_perf_gates
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: ALSA headers for cpal
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+      - name: Toolchain from rust-toolchain.toml
+        run: rustup toolchain install 1.82.0 --profile minimal --no-self-update && rustc -V
+      # Without it the byte-for-byte header check passes unread.
+      - name: cbindgen
+        if: runner.os == 'Linux'
+        run: cargo install cbindgen --version 0.28.0 --locked
+      # The default members: engine, ffi, tuner, schema. The recordings are not
+      # here, so the tests that need them are listed as ignored.
+      - run: cargo test --release --locked --no-fail-fast
+      - name: forensics still builds
+        run: cargo check --release --locked -p forensics --all-targets
+      - name: Slow sweeps
+        if: github.event_name != 'pull_request'
+        run: cargo test --release --locked -p piano-emulator --test variation -- --ignored slow_
+
+  swift:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: ./app/typecheck.sh

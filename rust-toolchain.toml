@@ -1,0 +1,6 @@
+# The one toolchain the suite is run with, here and in CI. `rust-version` in
+# Cargo.toml is the same number: `tuner/` needs 1.82 (`iter::repeat_n`).
+[toolchain]
+channel = "1.82.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
