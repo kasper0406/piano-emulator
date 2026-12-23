@@ -365,21 +365,20 @@ fn una_corda_is_softer_without_a_step_at_the_string_breaks() {
                 let step = |una| strike(&preset, key, vel, una).0 - strike(&preset, key - 1, vel, una).0;
                 let (full, una) = (step(false), step(true));
                 println!("{name} key {key} vel {vel}: a string more {full:+.2} dB, una corda {una:+.2}");
-                // The hammer under the pedal goes from one string met to two where
-                // the normal one goes from two to three, by at most 6.0 - 3.5 dB
-                // more, strings in phase: that is the margin over its own normal
-                // strike. It may be no quieter for a string gained; from one
-                // string to two it gains none, the one it meets being on either
-                // side, and falls short of the normal strike by 3 dB at most,
-                // strings adding as power (5.2 when the missed string's share of
-                // the blow was lost).
-                let no_quieter = if strings(key - 1) == 1 {
-                    una - full > -3.0
+                // From one string to two the hammer under the pedal gains none,
+                // the one it meets being on either side: it may fall short of its
+                // own normal strike by 3 dB, strings adding as power (it was 5.2
+                // when the missed string's share of the blow was lost). From two
+                // to three it goes from one met to two: no quieter for it, and
+                // more than the normal step by 6.0 - 3.5 dB at most, strings in
+                // phase.
+                let held = if strings(key - 1) == 1 {
+                    una - full > -3.0 && una < full.max(0.0) + 2.0
                 } else {
-                    una > -1.0
+                    una > -1.0 && una - full < 2.5
                 };
                 assert!(
-                    no_quieter && una - full < 2.5,
+                    held,
                     "{name}, vel {vel}: at key {key} the unison gains a string: {full:+.1} dB, \
                      and {una:+.1} under una corda"
                 );

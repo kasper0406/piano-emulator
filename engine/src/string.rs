@@ -1003,7 +1003,8 @@ fn partial_modes(
         // mode moves by less than its string, so this comes down onto the bound
         // and not past it. A group that is over it with no split at all, C3 of
         // `salamander-c5`, is its own unison's doing: the split may add
-        // [`BOUND_SLACK_CENTS`] to that.
+        // [`BOUND_SLACK_CENTS`] to that, at this decay scale (the decay solve
+        // settles on another one with a split than without).
         if horizontal && split.is_some() && top_of(&block[..found]) > highest {
             let mut unsplit = [BlockMode::default(); MAX_UNISON];
             let count = block_solve(&omegas[..n], sigma_int, c, &mut unsplit);

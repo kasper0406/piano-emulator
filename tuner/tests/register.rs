@@ -644,6 +644,34 @@ fn every_recorded_keys_strike_presence_is_inside_its_bar() {
     assert!(failed.is_empty(), "{}\n{report}", failed.join("\n"));
 }
 
+/// The upright's second partial stands where its recordings have it against the
+/// fundamental, over the strike: within 4 dB on average in each register. Fitted
+/// on the mono sum of a spaced pair it was 12.8 dB off in the treble, 4.7 in the
+/// tenor and 5.2 in the bass; it is 3.0, 1.3 and 1.5 (`DECISIONS.md` 671).
+#[test]
+#[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+#[cfg_attr(
+    all(not(vcsl), not(debug_assertions)),
+    ignore = "needs data/vcsl-knight-upright"
+)]
+fn the_uprights_fundamentals_hold_their_place() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    let preset = Preset::load(&root.join("presets/upright-parlour.toml")).expect("loads");
+    let sfz = root.join("data/vcsl-knight-upright/vcsl-knight-upright.sfz");
+    let board = measure_presence_uncached(&preset, &sfz, &VELOCITIES).expect("the board measures");
+    let read: Vec<PresenceVerdict> = board
+        .all()
+        .into_iter()
+        .filter(|v| presence_column_name(v.column) == "p2 re p1 0-100 ms")
+        .filter(|v| matches!(v.register, Register::Bass | Register::Tenor | Register::Treble))
+        .collect();
+    assert_eq!(read.len(), 3);
+    for v in &read {
+        println!("{}", presence_line(v));
+    }
+    assert!(read.iter().all(|v| v.read > 0 && v.value < 4.0));
+}
+
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
 #[cfg_attr(

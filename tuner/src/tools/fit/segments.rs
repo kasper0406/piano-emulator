@@ -19,7 +19,7 @@
 
 use rayon::prelude::*;
 
-use piano_tuner::estimate::duplex::{capped_row, segment_excess_db};
+use piano_tuner::estimate::duplex::{capped_row, power_onset, segment_excess_db, CAP_WINDOWS_S};
 use piano_tuner::preset::{key_index, Preset, HIGHEST_KEY, LOWEST_KEY};
 use piano_tuner::{audio, SampleLibrary, SAMPLE_RATE};
 
@@ -52,7 +52,16 @@ pub fn cap_segments(
                 .map(|s| {
                     let audio = audio::load_at(&s.path, SAMPLE_RATE)
                         .map_err(|e| format!("key {key}: {}: {e}", s.path.display()))?;
-                    Ok(([s.lovel.max(1), s.hivel], audio.channels))
+                    // No more than is read, and a tenth of a second.
+                    let rate = f64::from(SAMPLE_RATE);
+                    let read = ((CAP_WINDOWS_S[1].1 + 0.1) * rate) as usize;
+                    let end = power_onset(&audio.channels, rate) + read;
+                    let mut channels = audio.channels;
+                    for channel in &mut channels {
+                        channel.truncate(end);
+                        channel.shrink_to_fit();
+                    }
+                    Ok(([s.lovel.max(1), s.hivel], channels))
                 })
                 .collect::<Result<Layers, String>>()
         })

@@ -620,8 +620,8 @@ pub fn assert_not_harmonic(modes: &[DuplexMode], partials: &[f64], cents: f64) -
 pub const CAP_WINDOWS_S: [(f64, f64); 2] = [(0.0, 0.4), (0.4, 1.0)];
 
 /// How far each of a key's segments stands **over the struck recording** of the
-/// same key at the segment's own frequency, dB, at one velocity: `NaN` where
-/// neither window reads.
+/// same key at the segment's own frequency, dB, at one velocity: `NaN` unless
+/// the recording reads in both windows.
 ///
 /// [`duplex_row`] turns a level heard after a *release* into a gain through one
 /// constant, and nothing in that asks what the segment then sounds like while
@@ -684,14 +684,15 @@ pub fn segment_excess_db(
         .map(|&hz| {
             CAP_WINDOWS_S
                 .iter()
-                .filter_map(|&window| {
+                .map(|&window| {
                     let segment = span_power(&alone, engine_start, window, Some(hz), rate)?;
                     let recorded = span_power(recording, recorded_start, window, Some(hz), rate)?;
                     let excess =
                         10.0 * ((segment / reference) / (recorded / recorded_reference)).log10();
                     (!excess.is_nan()).then_some(excess)
                 })
-                .fold(f64::NAN, f64::max)
+                .try_fold(f64::NEG_INFINITY, |most, x| Some(most.max(x?)))
+                .unwrap_or(f64::NAN)
         })
         .collect()
 }
@@ -714,7 +715,7 @@ pub fn capped_row(row: &[DuplexMode], excess_db: &[f64]) -> Vec<DuplexMode> {
 }
 
 /// The onset of a note, samples, found on its channels' RMS.
-fn power_onset(channels: &[Vec<f32>], rate: f64) -> usize {
+pub fn power_onset(channels: &[Vec<f32>], rate: f64) -> usize {
     let n = channels.iter().map(Vec::len).min().unwrap_or(0);
     let rms: Vec<f32> = (0..n)
         .map(|i| (channels.iter().map(|c| c[i] * c[i]).sum::<f32>() / channels.len() as f32).sqrt())
@@ -940,6 +941,23 @@ mod tests {
         let row = [mode(-10.0), mode(-20.0), mode(-30.0), mode(-40.0)];
         let capped = capped_row(&row, &[25.0, -8.0, 31.0, f64::NAN]);
         assert_eq!(capped, [mode(-35.0), mode(-20.0), mode(-40.0)]);
+    }
+
+    /// A recording that ends inside the second window says nothing of the ring
+    /// there, and must not pass for one that says the segment is quiet.
+    #[test]
+    fn a_recording_that_ends_inside_the_ring_does_not_read() {
+        let mut preset = piano_emulator::preset::Preset::default();
+        preset.notes.duplex = vec![Vec::new(); crate::preset::NUM_KEYS];
+        preset.notes.duplex[46] = vec![piano_emulator::preset::DuplexMode {
+            hz: 1_535.0,
+            gain_db: -10.0,
+            t60_s: 1.0,
+        }];
+        let recording = |seconds| vec![ring(&[(392.0, 0.5, 4.0), (1_535.0, 1e-4, 4.0)], seconds)];
+        let read = |seconds| segment_excess_db(&preset, 67, 90, &recording(seconds));
+        assert!(read(1.2)[0] > 0.0, "{:?}", read(1.2));
+        assert!(read(0.7)[0].is_nan(), "{:?}", read(0.7));
     }
 
     #[test]
