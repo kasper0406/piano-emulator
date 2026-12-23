@@ -48,11 +48,17 @@ struct SideWeights {
 }
 
 impl SideWeights {
+    fn load(bank: &ModalBank, base: usize) -> Self {
+        SideWeights {
+            re: read4(&bank.h_re, base),
+            im: read4(&bank.h_im, base),
+        }
+    }
+
     /// Adds `Im(h_l s_l)` for the chunk's freshly stepped states into one
     /// sample's per-lane accumulator. The lanes are summed once per sample at
     /// the end of the block ([`reduce`]), not once per chunk per sample: the
-    /// side has no bit-exactness to keep, and the reduction is most of what a
-    /// per-chunk read would cost.
+    /// reduction is most of what a per-chunk read would cost.
     #[inline(always)]
     fn accumulate(&self, c: &Chunk, acc: &mut [f32; LANES]) {
         for l in 0..LANES {
@@ -85,44 +91,74 @@ fn reduce(a: &[f32; LANES]) -> f32 {
 }
 
 impl Chunk {
-    /// One sample of the complex recurrence across the lanes; returns the
-    /// summed imaginary part, i.e. this chunk's contribution to `y[n]`.
-    #[inline(always)]
-    fn step(&mut self, x: f32) -> f32 {
-        let mut im_out = [0.0f32; LANES];
-        for l in 0..LANES {
-            let (re, im) = (self.re[l], self.im[l]);
-            let next_re = self.a_re[l] * re - self.a_im[l] * im + self.g_re[l] * x;
-            let next_im = self.a_re[l] * im + self.a_im[l] * re + self.g_im[l] * x;
-            self.re[l] = next_re;
-            self.im[l] = next_im;
-            im_out[l] = next_im;
+    fn load(bank: &ModalBank, base: usize) -> Self {
+        Chunk {
+            re: read4(&bank.re, base),
+            im: read4(&bank.im, base),
+            a_re: read4(&bank.a_re, base),
+            a_im: read4(&bank.a_im, base),
+            g_re: read4(&bank.g_re, base),
+            g_im: read4(&bank.g_im, base),
         }
-        ((im_out[0] + im_out[1]) + (im_out[2] + im_out[3]))
-            + ((im_out[4] + im_out[5]) + (im_out[6] + im_out[7]))
     }
 
-    /// The same step with no input at all: `s <- a s`.
+    /// One sample of the complex recurrence across the lanes.
     ///
     /// Most of what a piano is doing at any instant is *ringing*, not being
     /// driven — a hammer pulse is two milliseconds and a note is seconds — so
-    /// this is the case that decides the budget, and it is four multiplies and
-    /// three adds per lane against the driven six and five. It is also exactly
-    /// the recurrence, not an approximation of it: `x` is zero, so the two gain
-    /// terms are zero.
+    /// the case that decides the budget is the one with no input at all,
+    /// `DRIVEN = false`: `s <- a s`, four multiplies and two adds per lane
+    /// against the driven six and four. It is also exactly the recurrence, not
+    /// an approximation of it: `x` is zero, so the two gain terms are zero.
     #[inline(always)]
-    fn step_free(&mut self) -> f32 {
-        let mut im_out = [0.0f32; LANES];
+    fn step<const DRIVEN: bool>(&mut self, x: f32) {
         for l in 0..LANES {
             let (re, im) = (self.re[l], self.im[l]);
-            let next_re = self.a_re[l] * re - self.a_im[l] * im;
-            let next_im = self.a_re[l] * im + self.a_im[l] * re;
+            let mut next_re = self.a_re[l] * re - self.a_im[l] * im;
+            let mut next_im = self.a_re[l] * im + self.a_im[l] * re;
+            if DRIVEN {
+                next_re += self.g_re[l] * x;
+                next_im += self.g_im[l] * x;
+            }
             self.re[l] = next_re;
             self.im[l] = next_im;
-            im_out[l] = next_im;
         }
-        ((im_out[0] + im_out[1]) + (im_out[2] + im_out[3]))
-            + ((im_out[4] + im_out[5]) + (im_out[6] + im_out[7]))
+    }
+
+    /// Adds the chunk's contribution to `y[n]`, `Im(s_l)`, into one sample's
+    /// per-lane accumulator ([`reduce`] sums the lanes at the end of the block).
+    #[inline(always)]
+    fn accumulate(&self, acc: &mut [f32; LANES]) {
+        for (a, im) in acc.iter_mut().zip(&self.im) {
+            *a += im;
+        }
+    }
+}
+
+/// The block loop of [`ModalBank::run_chunks`].
+#[inline(always)]
+fn step_chunks<const N: usize, const SIDE: bool, const DRIVEN: bool>(
+    chunks: &mut [Chunk; N],
+    h: &[SideWeights; N],
+    input: &[f32],
+    mid: &mut [[f32; LANES]],
+    acc: &mut [[f32; LANES]],
+) {
+    if SIDE {
+        for ((&x, m), a) in input.iter().zip(mid).zip(acc) {
+            for (c, h) in chunks.iter_mut().zip(h) {
+                c.step::<DRIVEN>(x);
+                c.accumulate(m);
+                h.accumulate(c, a);
+            }
+        }
+    } else {
+        for (&x, m) in input.iter().zip(mid) {
+            for c in chunks.iter_mut() {
+                c.step::<DRIVEN>(x);
+                c.accumulate(m);
+            }
+        }
     }
 }
 
@@ -192,7 +228,8 @@ pub struct ModalBank {
 
 impl ModalBank {
     /// Allocates room for `max_modes`. All later mutation is allocation-free as
-    /// long as the mode count stays within this capacity.
+    /// long as the mode count stays within this capacity (and a call within
+    /// [`BLOCK`], [`ModalBank::process_add`]).
     pub fn with_capacity(max_modes: usize) -> Self {
         let n = padded_len(max_modes);
         let z = || Vec::with_capacity(n);
@@ -477,7 +514,9 @@ impl ModalBank {
 
     /// Runs one block. `input` is the common excitation x[n]; the summed mode
     /// output is **added** into `out`, which lets a caller accumulate several
-    /// banks into one buffer without a scratch copy.
+    /// banks into one buffer without a scratch copy. At most
+    /// [`BLOCK`] samples on a render thread: a longer call, which the engine
+    /// never makes, allocates.
     pub fn process_add(&mut self, input: &[f32], out: &mut [f32]) {
         self.run::<false>(input, out, &mut []);
     }
@@ -525,6 +564,19 @@ impl ModalBank {
         } else {
             Vec::new()
         };
+
+        // The same for `out`, on the stack. Chunks are added to it in the order of
+        // the bank, paired or not, so the pairing cannot be heard, to the bit.
+        // (In `acc` a side's tail goes ahead of a waiting chunk.)
+        let (mut block, mut longer) = ([[0.0f32; LANES]; BLOCK], Vec::new());
+        let mid = if n <= BLOCK {
+            &mut block[..n]
+        } else {
+            longer.resize(n, [0.0; LANES]);
+            &mut longer[..]
+        };
+        // A coupled chunk waiting for the next one, to be stepped beside it.
+        let mut waiting = None;
 
         let floor = CULL_AMPLITUDE * CULL_AMPLITUDE;
         for base in (0..self.re.len()).step_by(LANES) {
@@ -594,11 +646,21 @@ impl ModalBank {
                 // continuously from `(side_re, side_im)` so a spent tail never
                 // replays, a mid-tail drive never snaps phase, and an
                 // intervening mid-only `process_add` still excites the side.
+                if let Some(first) = waiting.take() {
+                    self.run_chunks::<1, SIDE>(
+                        [first],
+                        input,
+                        silent_input,
+                        mid,
+                        &mut acc,
+                        &mut total_energy,
+                    );
+                }
                 self.run_decoupled::<SIDE>(
                     base,
                     input,
                     silent_input,
-                    out,
+                    mid,
                     ramping,
                     inv_n,
                     if SIDE { &mut acc[..n] } else { &mut [] },
@@ -608,79 +670,46 @@ impl ModalBank {
                 continue;
             }
 
-            let mut c = Chunk {
-                re: read4(&self.re, base),
-                im: read4(&self.im, base),
-                a_re: read4(&self.a_re, base),
-                a_im: read4(&self.a_im, base),
-                g_re: read4(&self.g_re, base),
-                g_im: read4(&self.g_im, base),
-            };
-            let h = if SIDE {
-                SideWeights {
-                    re: read4(&self.h_re, base),
-                    im: read4(&self.h_im, base),
+            if !ramping {
+                if let Some(first) = waiting.take() {
+                    self.run_chunks::<2, SIDE>(
+                        [first, base],
+                        input,
+                        silent_input,
+                        mid,
+                        &mut acc,
+                        &mut total_energy,
+                    );
+                } else {
+                    waiting = Some(base);
                 }
-            } else {
-                SideWeights {
-                    re: [0.0; LANES],
-                    im: [0.0; LANES],
-                }
-            };
+                continue;
+            }
 
-            if ramping {
-                // A step in pole radius is audible as a click, so the radius
-                // slides linearly across the block to its new value.
-                let mut d_re = [0.0f32; LANES];
-                let mut d_im = [0.0f32; LANES];
+            let mut c = Chunk::load(self, base);
+            let h = SideWeights::load(self, base);
+            // A step in pole radius is audible as a click, so the radius
+            // slides linearly across the block to its new value.
+            let mut d_re = [0.0f32; LANES];
+            let mut d_im = [0.0f32; LANES];
+            for l in 0..LANES {
+                let dr = (self.r_tgt[base + l] - self.r_cur[base + l]) * inv_n;
+                d_re[l] = dr * self.cos_w[base + l];
+                d_im[l] = dr * self.sin_w[base + l];
+            }
+            for (i, &x) in input.iter().enumerate() {
                 for l in 0..LANES {
-                    let dr = (self.r_tgt[base + l] - self.r_cur[base + l]) * inv_n;
-                    d_re[l] = dr * self.cos_w[base + l];
-                    d_im[l] = dr * self.sin_w[base + l];
+                    c.a_re[l] += d_re[l];
+                    c.a_im[l] += d_im[l];
                 }
+                c.step::<true>(x);
+                c.accumulate(&mut mid[i]);
                 if SIDE {
-                    for ((o, &x), a) in out.iter_mut().zip(input).zip(&mut acc[..n]) {
-                        for l in 0..LANES {
-                            c.a_re[l] += d_re[l];
-                            c.a_im[l] += d_im[l];
-                        }
-                        *o += c.step(x);
-                        h.accumulate(&c, a);
-                    }
-                } else {
-                    for (o, &x) in out.iter_mut().zip(input) {
-                        for l in 0..LANES {
-                            c.a_re[l] += d_re[l];
-                            c.a_im[l] += d_im[l];
-                        }
-                        *o += c.step(x);
-                    }
+                    h.accumulate(&c, &mut acc[i]);
                 }
-                for l in 0..LANES {
-                    self.snap_pole(base + l);
-                }
-            } else if silent_input {
-                if SIDE {
-                    for (o, a) in out.iter_mut().zip(&mut acc[..n]) {
-                        *o += c.step_free();
-                        h.accumulate(&c, a);
-                    }
-                } else {
-                    for o in out.iter_mut() {
-                        *o += c.step_free();
-                    }
-                }
-            } else {
-                if SIDE {
-                    for ((o, &x), a) in out.iter_mut().zip(input).zip(&mut acc[..n]) {
-                        *o += c.step(x);
-                        h.accumulate(&c, a);
-                    }
-                } else {
-                    for (o, &x) in out.iter_mut().zip(input) {
-                        *o += c.step(x);
-                    }
-                }
+            }
+            for l in 0..LANES {
+                self.snap_pole(base + l);
             }
 
             for l in 0..LANES {
@@ -688,6 +717,19 @@ impl ModalBank {
             }
             self.re[base..base + LANES].copy_from_slice(&c.re);
             self.im[base..base + LANES].copy_from_slice(&c.im);
+        }
+        if let Some(first) = waiting {
+            self.run_chunks::<1, SIDE>(
+                [first],
+                input,
+                silent_input,
+                mid,
+                &mut acc,
+                &mut total_energy,
+            );
+        }
+        for (o, m) in out.iter_mut().zip(mid.iter()) {
+            *o += reduce(m);
         }
         if SIDE {
             for (s, a) in side.iter_mut().zip(&acc[..n]) {
@@ -736,6 +778,35 @@ impl ModalBank {
         self.side_tail = tail;
     }
 
+    /// One block of `N` coupled chunks on settled poles, stepped side by side.
+    /// A chunk's next sample waits for its last one, and that wait, not the
+    /// arithmetic, is most of what a chunk stepped alone costs. Two fill it;
+    /// three do not fit the registers and are slower (`DECISIONS.md` 645).
+    fn run_chunks<const N: usize, const SIDE: bool>(
+        &mut self,
+        bases: [usize; N],
+        input: &[f32],
+        silent_input: bool,
+        mid: &mut [[f32; LANES]],
+        acc: &mut [[f32; LANES]],
+        energy: &mut f32,
+    ) {
+        let mut chunks = bases.map(|base| Chunk::load(self, base));
+        let h = bases.map(|base| SideWeights::load(self, base));
+        if silent_input {
+            step_chunks::<N, SIDE, false>(&mut chunks, &h, input, mid, acc);
+        } else {
+            step_chunks::<N, SIDE, true>(&mut chunks, &h, input, mid, acc);
+        }
+        for (c, base) in chunks.iter().zip(bases) {
+            for l in 0..LANES {
+                *energy += c.re[l] * c.re[l] + c.im[l] * c.im[l];
+            }
+            self.re[base..base + LANES].copy_from_slice(&c.re);
+            self.im[base..base + LANES].copy_from_slice(&c.im);
+        }
+    }
+
     /// One silent block of a chunk whose mid has been culled while its side
     /// has not (`DECISIONS.md` 590): runs `(side_re, side_im)` on the free
     /// recurrence without touching `(re, im)`.
@@ -750,10 +821,7 @@ impl ModalBank {
             g_re: read4(&self.g_re, base),
             g_im: read4(&self.g_im, base),
         };
-        let h = SideWeights {
-            re: read4(&self.h_re, base),
-            im: read4(&self.h_im, base),
-        };
+        let h = SideWeights::load(self, base);
         if ramping {
             let mut d_re = [0.0f32; LANES];
             let mut d_im = [0.0f32; LANES];
@@ -767,7 +835,7 @@ impl ModalBank {
                     c.a_re[l] += d_re[l];
                     c.a_im[l] += d_im[l];
                 }
-                c.step_free();
+                c.step::<false>(0.0);
                 h.accumulate(&c, a);
             }
             for l in 0..LANES {
@@ -775,7 +843,7 @@ impl ModalBank {
             }
         } else {
             for a in acc.iter_mut() {
-                c.step_free();
+                c.step::<false>(0.0);
                 h.accumulate(&c, a);
             }
         }
@@ -794,21 +862,14 @@ impl ModalBank {
         base: usize,
         input: &[f32],
         silent_input: bool,
-        out: &mut [f32],
+        out: &mut [[f32; LANES]],
         ramping: bool,
         inv_n: f32,
         acc: &mut [[f32; LANES]],
         floor: f32,
         total_energy: &mut f32,
     ) {
-        let mut mid = Chunk {
-            re: read4(&self.re, base),
-            im: read4(&self.im, base),
-            a_re: read4(&self.a_re, base),
-            a_im: read4(&self.a_im, base),
-            g_re: read4(&self.g_re, base),
-            g_im: read4(&self.g_im, base),
-        };
+        let mut mid = Chunk::load(self, base);
         let mut side = Chunk {
             re: read4(&self.side_re, base),
             im: read4(&self.side_im, base),
@@ -817,17 +878,7 @@ impl ModalBank {
             g_re: mid.g_re,
             g_im: mid.g_im,
         };
-        let h = if SIDE {
-            SideWeights {
-                re: read4(&self.h_re, base),
-                im: read4(&self.h_im, base),
-            }
-        } else {
-            SideWeights {
-                re: [0.0; LANES],
-                im: [0.0; LANES],
-            }
-        };
+        let h = SideWeights::load(self, base);
         if ramping {
             let mut d_re = [0.0f32; LANES];
             let mut d_im = [0.0f32; LANES];
@@ -844,8 +895,9 @@ impl ModalBank {
                         side.a_re[l] += d_re[l];
                         side.a_im[l] += d_im[l];
                     }
-                    *o += mid.step(x);
-                    side.step(x);
+                    mid.step::<true>(x);
+                    mid.accumulate(o);
+                    side.step::<true>(x);
                     h.accumulate(&side, a);
                 }
             } else {
@@ -856,8 +908,9 @@ impl ModalBank {
                         side.a_re[l] += d_re[l];
                         side.a_im[l] += d_im[l];
                     }
-                    *o += mid.step(x);
-                    side.step(x);
+                    mid.step::<true>(x);
+                    mid.accumulate(o);
+                    side.step::<true>(x);
                 }
             }
             for l in 0..LANES {
@@ -866,26 +919,30 @@ impl ModalBank {
         } else if silent_input {
             if SIDE {
                 for (o, a) in out.iter_mut().zip(acc.iter_mut()) {
-                    *o += mid.step_free();
-                    side.step_free();
+                    mid.step::<false>(0.0);
+                    mid.accumulate(o);
+                    side.step::<false>(0.0);
                     h.accumulate(&side, a);
                 }
             } else {
                 for o in out.iter_mut() {
-                    *o += mid.step_free();
-                    side.step_free();
+                    mid.step::<false>(0.0);
+                    mid.accumulate(o);
+                    side.step::<false>(0.0);
                 }
             }
         } else if SIDE {
             for ((o, &x), a) in out.iter_mut().zip(input).zip(acc.iter_mut()) {
-                *o += mid.step(x);
-                side.step(x);
+                mid.step::<true>(x);
+                mid.accumulate(o);
+                side.step::<true>(x);
                 h.accumulate(&side, a);
             }
         } else {
             for (o, &x) in out.iter_mut().zip(input) {
-                *o += mid.step(x);
-                side.step(x);
+                mid.step::<true>(x);
+                mid.accumulate(o);
+                side.step::<true>(x);
             }
         }
         let mut diff_peak = 0.0f32;
@@ -1212,6 +1269,24 @@ mod tests {
             .fold(0.0f32, f32::max);
         // A 440 Hz sine at this amplitude moves at most ~0.06 per sample.
         assert!(step < 0.1, "discontinuity of {step} across the ramp");
+    }
+
+    /// The ramp spans the call, however long: a longer slice is not a run of
+    /// blocks.
+    #[test]
+    fn a_ramp_spans_a_call_longer_than_a_block() {
+        let mut bank = ModalBank::with_capacity(1);
+        bank.push_mode(440.0, 1.0, 1.0);
+        impulse_response(&mut bank, BLOCK);
+        let (before, from) = (bank.mode_amplitude(0), bank.pole_radius(0));
+        bank.set_damping_scale(0..1, 300.0);
+        let n = 4 * BLOCK;
+        bank.process_add(&vec![0.0; n], &mut vec![0.0; n]);
+        let to = bank.pole_radius(0);
+        let radius = |i: usize| from + (to - from) * i as f32 / n as f32;
+        let want = (1..=n).fold(before, |a, i| a * radius(i));
+        let got = bank.mode_amplitude(0);
+        assert!((got / want - 1.0).abs() < 0.01, "{got}, expected {want}");
     }
 
     #[test]
@@ -1766,6 +1841,122 @@ mod tests {
         assert!(
             plain.re[0] == 0.0 && plain.im[0] == 0.0,
             "the residue was not culled"
+        );
+    }
+
+    /// Stepping chunks in pairs changes nothing but the time it takes. A random
+    /// bank is run beside one bank per chunk, which never has a pair to make:
+    /// the states and the poles agree to the bit, `out` and `side` to rounding.
+    /// Beside it runs the same bank without side weights, whose pairs differ
+    /// whenever a chunk of the first is decoupled: its `out` agrees to the bit.
+    #[test]
+    fn paired_chunks_are_the_chunks_run_one_by_one() {
+        let mut seed = 1u32;
+        let mut rnd = move |lo: f32, hi: f32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            lo + (hi - lo) * (seed >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let (mut decoupled, mut tails, mut ramps, mut culls) = (0, 0, 0, 0);
+        for case in 0..60 {
+            // Every length from one mode to six chunks, every other bank with a side.
+            let modes = 1 + (case * 7) % (6 * LANES);
+            let sided = case % 2 == 0;
+            let mut bank = ModalBank::with_capacity(modes);
+            let mut plain = ModalBank::with_capacity(modes);
+            let mut alone: Vec<ModalBank> = (0..modes.div_ceil(LANES))
+                .map(|_| ModalBank::with_capacity(LANES))
+                .collect();
+            for k in 0..modes {
+                let (f, sigma) = (rnd(50.0, 15_000.0), rnd(0.5, 30.0));
+                // Whole chunks of slow and of fast modes, so that some are
+                // culled long before their neighbours.
+                let sigma = sigma * [1.0, 40.0, 8.0][(k / LANES + case) % 3];
+                let (g_re, g_im) = (rnd(-1.0, 1.0), rnd(-1.0, 1.0));
+                let (h_re, h_im) = (rnd(-60.0, 60.0), rnd(-60.0, 60.0));
+                plain.push_mode_complex(f, sigma, g_re, g_im);
+                for (bank, k) in [(&mut bank, k), (&mut alone[k / LANES], k % LANES)] {
+                    bank.push_mode_complex(f, sigma, g_re, g_im);
+                    if sided {
+                        bank.set_mode_side(k, h_re, h_im);
+                    }
+                }
+            }
+            for block in 0..150 {
+                // Blows a few blocks long, silence, and drives too faint to be
+                // heard, which are what decouples a side from its mid.
+                let level = match block % 50 {
+                    0..=2 => 1.0e-3,
+                    b if b % 16 == 15 => 1.0e-15,
+                    _ => 0.0,
+                };
+                let x: Vec<f32> = (0..BLOCK).map(|_| level * rnd(-1.0, 1.0)).collect();
+                if block % 11 == 4 {
+                    // A damper on part of the bank, or off it.
+                    let extra = [0.0, 60.0, 300.0][(block / 11) % 3];
+                    let to = rnd(0.0, modes as f32) as usize + 1;
+                    bank.set_damping_scale(0..to, extra);
+                    plain.set_damping_scale(0..to, extra);
+                    for (c, one) in alone.iter_mut().enumerate() {
+                        one.set_damping_scale(0..to.saturating_sub(c * LANES), extra);
+                    }
+                    ramps += usize::from(bank.ramping);
+                }
+                let zero = || vec![0.0f32; BLOCK];
+                let (mut out, mut side, mut out_plain) = (zero(), zero(), zero());
+                let (mut out_alone, mut side_alone) = (zero(), zero());
+                bank.process_add_side(&x, &mut out, &mut side);
+                plain.process_add(&x, &mut out_plain);
+                for one in &mut alone {
+                    one.process_add_side(&x, &mut out_alone, &mut side_alone);
+                }
+
+                let what = format!("{modes} modes, side {sided}, block {block}");
+                for y in [&out, &side, &out_alone, &side_alone] {
+                    assert!(y.iter().all(|v| v.is_finite()), "{what}");
+                }
+                assert_eq!(out, out_plain, "{what}");
+                assert_eq!(bank.is_idle(), plain.is_idle(), "{what}");
+                assert_eq!(bank.is_idle(), bank.energy() < IDLE_ENERGY, "{what}");
+                let mut sum_h = 0.0f32;
+                for (c, one) in alone.iter().enumerate() {
+                    let r = c * LANES..(c + 1) * LANES;
+                    assert_eq!(bank.re[r.clone()], one.re, "{what}, chunk {c}");
+                    assert_eq!(bank.im[r.clone()], one.im, "{what}, chunk {c}");
+                    assert_eq!(bank.a_re[r.clone()], one.a_re, "{what}, chunk {c}");
+                    assert_eq!(bank.a_im[r.clone()], one.a_im, "{what}, chunk {c}");
+                    culls += usize::from(one.energy() == 0.0);
+                    sum_h += one.floor_weight.iter().map(|w| w.sqrt()).sum::<f32>();
+                }
+                decoupled += bank
+                    .side_state
+                    .iter()
+                    .filter(|&&s| s == SideState::Decoupled)
+                    .count();
+                tails += bank.side_only_chunks();
+                // Rounding, of a sum over the modes; and a bank alone may end
+                // its side a block off the whole one's, at the cull floor.
+                let peak = |y: &[f32]| y.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                let off = |a: &[f32], b: &[f32]| {
+                    a.iter()
+                        .zip(b)
+                        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()))
+                };
+                let (mid_off, side_off) = (off(&out, &out_alone), off(&side, &side_alone));
+                assert!(
+                    mid_off <= 1.0e-6 * peak(&out) + 1.0e-6 * CULL_AMPLITUDE,
+                    "{what}: out off by {mid_off:e} of {:e}",
+                    peak(&out)
+                );
+                assert!(
+                    side_off <= 1.0e-6 * peak(&side) + 1.0e-6 * sum_h * CULL_AMPLITUDE,
+                    "{what}: side off by {side_off:e} of {:e}",
+                    peak(&side)
+                );
+            }
+        }
+        assert!(
+            decoupled > 0 && tails > 0 && ramps > 0 && culls > 0,
+            "never reached: {decoupled} decoupled, {tails} tails, {ramps} ramps, {culls} culls"
         );
     }
 }
