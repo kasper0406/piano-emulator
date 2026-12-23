@@ -223,10 +223,6 @@ fn strike_position_survives_the_whole_chain_to_within_five_percent() {
 }
 
 #[test]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "the fit extrapolates to the strike, and lands elsewhere on another libm"
-)]
 fn the_hammer_and_the_velocity_layers_survive_the_whole_chain() {
     // The full stage-1 hammer path: render one note at three velocity layers
     // whose partial amplitudes come from the felt model's own pulse spectrum
