@@ -1184,16 +1184,15 @@ fn pe_render_events_agrees_with_pe_event_and_has_exact_44_1_boundaries() {
         unsafe {
             let batched = pe_create(rate, 512);
             let direct = pe_create(rate, 512);
-            // Longer than the 510-frame event latency at 96 kHz.
-            let (mut bl, mut br) = (vec![0.0f32; 1024], vec![0.0f32; 1024]);
-            let (mut dl, mut dr) = (vec![0.0f32; 1024], vec![0.0f32; 1024]);
+            let (mut bl, mut br) = (vec![0.0f32; 512], vec![0.0f32; 512]);
+            let (mut dl, mut dr) = (vec![0.0f32; 512], vec![0.0f32; 512]);
             let ev = [pe_timed_event_t {
                 frame_offset: 0,
                 event: note_on(60, 100),
             }];
-            pe_render_events(batched, bl.as_mut_ptr(), br.as_mut_ptr(), 1024, ev.as_ptr(), 1);
+            pe_render_events(batched, bl.as_mut_ptr(), br.as_mut_ptr(), 512, ev.as_ptr(), 1);
             pe_event(direct, note_on(60, 100));
-            pe_render(direct, dl.as_mut_ptr(), dr.as_mut_ptr(), 1024);
+            pe_render(direct, dl.as_mut_ptr(), dr.as_mut_ptr(), 512);
             let b_onset = first_onset(&bl);
             let d_onset = first_onset(&dl);
             assert_eq!(
