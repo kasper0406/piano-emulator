@@ -291,17 +291,10 @@ fn the_c_harness_sets_the_output_level_the_cli_sets() {
 fn the_c_harness_lifts_the_pedals_on_cc_121_as_the_file_reader_does() {
     let scratch = scratch("cc121");
     let binary = build_harness(&scratch);
-    #[rustfmt::skip]
-    let track = [
-        0, 0x90, 60, 100, 0, 0xb0, 64, 127, 0, 66, 127, 0, 67, 127, // C4, three pedals
-        0x60, 0x80, 60, 64, 0x81, 0x40, 0xb0, 121, 0, // C4 off, and the reset at 1.5 s
-        0x82, 0x40, 0x90, 64, 100, 0, 0xff, 0x2f, 0,
-    ];
-    let mut file = b"MThd\0\0\0\x06\0\0\0\x01\0\x60MTrk\0\0\0".to_vec();
-    file.push(track.len() as u8);
-    file.extend_from_slice(&track);
-    let (midi_path, out) = (scratch.join("cc121.mid"), scratch.join("cc121.wav"));
-    std::fs::write(&midi_path, &file).expect("a scratch file");
+    // C4 under the three pedals, let go at 0.5 s; the reset at 1.5 s; E4 at 3.2 s.
+    let midi_path = workspace_root().join("ffi/harness/cc121.mid");
+    let out = scratch.join("cc121.wav");
+    let file = std::fs::read(&midi_path).expect("the fixture");
     let performance = midi::parse(&file).expect("the fixture parses");
 
     let mut command = Command::new(&binary);
@@ -313,10 +306,16 @@ fn the_c_harness_lifts_the_pedals_on_cc_121_as_the_file_reader_does() {
         performance.duration_s(),
     );
     let reference: Vec<f32> = l.iter().zip(&r).flat_map(|(&l, &r)| [l, r]).collect();
-    assert!(read_wav(&out).1 == reference, "C and Rust read CC 121 apart");
+    assert!(
+        read_wav(&out).1 == reference,
+        "C and Rust read CC 121 apart"
+    );
     // A second after the reset the dampers have long landed.
     let tail = &reference[2 * 48_000 * 5 / 2..2 * 48_000 * 3];
-    assert!(tail.iter().all(|v| v.abs() < 1.0e-3), "the pedal is still down");
+    assert!(
+        tail.iter().all(|v| v.abs() < 1.0e-3),
+        "the pedal is still down"
+    );
     let _ = std::fs::remove_dir_all(&scratch);
 }
 

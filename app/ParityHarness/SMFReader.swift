@@ -12,7 +12,8 @@
 //     `time_s * 48000` in **Float**, not Double;
 //   - events are stable-sorted by tick and *then* stable-sorted by frame, in
 //     that order, with the position after the first sort as the second's
-//     tiebreak;
+//     tiebreak. The holds of `midi.rs` ("A key that several parts play") are
+//     not mirrored, as they are not in `render.c`;
 //   - the render is `last_event + 4 s`, truncated to whole frames in Float.
 //
 //  If any of those is wrong the md5 will say so, which is the whole point of
@@ -150,9 +151,8 @@ enum SMFReader {
                     d2 = bytes[cursor]
                     cursor += 1
                 }
-                // `midi.rs::translate`. `render.c`'s copy differs in one message:
-                // it ignores CC 121, which here lifts the three pedals, so a
-                // file with one has no parity.
+                // `midi.rs::translate`; CC 121 is three events, as it is there
+                // and in `render.c`.
                 MIDITranslation.fromMIDI1(statusByte: status, d1: d1, d2: d2) {
                     events.append(TimedEvent(tick: tick, order: 0, event: $0))
                 }

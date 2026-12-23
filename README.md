@@ -908,7 +908,7 @@ does. What each run checks:
 
 | | |
 |---|---|
-| parity | the benchmark phrase at 128, 256, 512 and 1024-frame host buffers — all four must be, to the md5, what the C harness renders with the same library (`app/parity.sh` makes that render and passes it as `--reference`) |
+| parity | the benchmark phrase, and with the first preset `ffi/harness/cc121.mid`, at 128, 256, 512 and 1024-frame host buffers — all four must be, to the md5, what the C harness renders with the same library (`app/parity.sh` makes that render and passes it as `--reference`) |
 | grid | buffers that are *not* a multiple of the engine's 128 frames, where onsets can only land one block late — measured, not assumed |
 | rates | 44.1 and 96 kHz through the boundary resampler |
 | lifecycle | allocate / deallocate cycles with a sample-rate change between them |
