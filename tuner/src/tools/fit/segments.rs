@@ -31,7 +31,13 @@ pub fn cap_segments(preset: &mut Preset, library: &SampleLibrary, only: &[u8]) {
     let keys: Vec<(u8, usize)> = (LOWEST_KEY..=HIGHEST_KEY)
         .filter(|key| only.is_empty() || only.contains(key))
         .filter_map(|key| Some((key, key_index(key)?)))
-        .filter(|&(_, i)| preset.notes.duplex.get(i).is_some_and(|row| !row.is_empty()))
+        .filter(|&(_, i)| {
+            preset
+                .notes
+                .duplex
+                .get(i)
+                .is_some_and(|row| !row.is_empty())
+        })
         .collect();
     let recordings: Vec<Vec<(u8, Vec<Vec<f32>>)>> = keys
         .par_iter()

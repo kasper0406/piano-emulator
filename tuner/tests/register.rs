@@ -263,8 +263,10 @@ fn the_register_gate_fails_on_pr7s_hammer_law() {
 ///
 /// Historically `(2.09, 4.12)` on `fafbb0e` before the OpenPlate refit;
 /// re-baselined to `(2.89, 5.73)` for the refitted Salamander strings/hammer
-/// rendered through the matched legacy FDN board.
-const BODY_AT_THE_FIT: [(Register, f64); 2] = [(Register::Tenor, 2.89), (Register::Treble, 5.73)];
+/// rendered through the matched legacy FDN board. The tenor went from 2.89 to
+/// 4.07 when the ringing segments were capped at the recordings' level: they had
+/// put 1.2 dB into the band. The owner's decision (`DECISIONS.md` 672).
+const BODY_AT_THE_FIT: [(Register, f64); 2] = [(Register::Tenor, 4.07), (Register::Treble, 5.73)];
 
 /// The guard on the legacy FDN body-band fit (`DECISIONS.md` 538) and
 /// FDN-invariance of the shipped `open_plate_v1` radiator.

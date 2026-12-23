@@ -65,11 +65,20 @@ fn over(name: &str, sfz: &str) -> Option<Vec<(u8, f32, u8, f64)>> {
 #[test]
 fn no_segment_is_louder_than_the_recording_has_it() {
     for (name, sfz) in [
-        ("salamander-c5", "salamander/SalamanderGrandPiano-V3+20200602.sfz"),
-        ("upright-parlour", "vcsl-knight-upright/vcsl-knight-upright.sfz"),
+        (
+            "salamander-c5",
+            "salamander/SalamanderGrandPiano-V3+20200602.sfz",
+        ),
+        (
+            "upright-parlour",
+            "vcsl-knight-upright/vcsl-knight-upright.sfz",
+        ),
     ] {
         if let Some(over) = over(name, sfz) {
-            assert!(over.is_empty(), "{name}: (key, Hz, velocity, dB over) {over:?}");
+            assert!(
+                over.is_empty(),
+                "{name}: (key, Hz, velocity, dB over) {over:?}"
+            );
         }
     }
 }
