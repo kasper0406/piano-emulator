@@ -135,6 +135,59 @@ fn a_spare_note_off_does_not_end_another_parts_new_note() {
     }
 }
 
+/// A part that strikes the key ends its own notes only: a note off it has to
+/// spare, after its note or before it, leaves the key to the part that holds it.
+#[test]
+fn a_spare_note_off_does_not_end_another_parts_held_note() {
+    let long: Track = &[(0, 0x91, 60, 70), (960, 0x81, 60, 50)];
+    let after: Track = &[
+        (0, 0x90, 60, 80),
+        (240, 0x90, 60, 90),
+        (480, 0x80, 60, 64),
+        (720, 0x80, 60, 64),
+    ];
+    let before: Track = &[
+        (120, 0x80, 60, 64),
+        (240, 0x90, 60, 90),
+        (480, 0x80, 60, 64),
+    ];
+    for (spare, first) in [(after, 80), (before, 70)] {
+        for order in [[long, spare], [spare, long]] {
+            assert_eq!(
+                events(&file(&order)),
+                [(0, on(60, first)), (240, on(60, 90)), (960, off(60, 50))]
+            );
+        }
+    }
+}
+
+/// A key struck, let go and struck again at one tick is down after it: the note
+/// off between the strikes is the first one's.
+#[test]
+fn a_note_off_between_two_strikes_of_a_tick_leaves_the_key_down() {
+    let again: Track = &[
+        (480, 0x90, 60, 80),
+        (480, 0x80, 60, 64),
+        (480, 0x90, 60, 90),
+        (960, 0x80, 60, 60),
+    ];
+    let alone = events(&file(&[again]));
+    assert_eq!(alone, [(480, on(60, 90)), (960, off(60, 60))]);
+
+    let other: Track = &[(0, 0x91, 60, 70), (720, 0x81, 60, 50)];
+    for order in [[again, other], [other, again]] {
+        assert_eq!(
+            events(&file(&order)),
+            [(0, on(60, 70)), (480, on(60, 90)), (960, off(60, 60))]
+        );
+    }
+
+    // With no strike after it, the last note off is the end of the note.
+    let short = [&again[..3], &[(480, 0x80, 60, 60)]].concat();
+    let short = events(&file(&[&short]));
+    assert_eq!(short, [(480, on(60, 90)), (480, off(60, 60))]);
+}
+
 /// Within a part, the end of an earlier note goes before the strike it meets,
 /// the end of a note struck at the same tick stays behind it, and nothing else
 /// changes place.

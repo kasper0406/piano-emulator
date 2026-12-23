@@ -733,7 +733,7 @@ impl FalseBeatLoop {
             .filter_map(|row| {
                 let k = u32::from(row.k);
                 let target = targets.iter().find(|(t, _)| *t == k).map(|(_, m)| *m)?;
-                if f64::from(row.hz) <= Self::MIN_FITTED_HZ {
+                if row.hz < Self::MIN_FITTED_HZ as f32 {
                     return None;
                 }
                 Some(LoopState {
@@ -1216,8 +1216,8 @@ mod tests {
         want.raw_cents = 60.0;
         want.weighted_cents = 60.0;
         // B2 itself beats at 0.91 Hz, faster than the engine plays there. It is
-        // still a measurement, and is written as measured.
-        for hz in [0.6, 0.91] {
+        // still a measurement, and is written as measured; so is a single cycle.
+        for hz in [0.6, 0.91, FalseBeatLoop::MIN_FITTED_HZ as f32] {
             let seed = [FalseBeat { k: 1, hz, db: -6.0 }];
             let solved = run(&seed, &[(1, want)], 0.02, f).solved();
             assert_eq!(solved.len(), 1, "a real beat is still written");

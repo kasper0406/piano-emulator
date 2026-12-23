@@ -505,11 +505,14 @@ fn felt_at(x: &[f64]) -> FeltParams {
 /// Fits the felt parameters and the layer velocities jointly, with one free
 /// offset per partial that all layers share.
 pub fn fit_hammer(layers: &[LayerSpectrum], config: &HammerConfig) -> Result<HammerFit> {
-    if config.max_velocity <= config.min_velocity {
-        return Err(Error::Config("hammer velocity range is empty".into()));
+    // Fitted as logarithms.
+    let (low, high) = (config.min_velocity, config.max_velocity);
+    if !(low > 0.0 && low < high && high.is_finite()) {
+        return Err(Error::Config("hammer velocity range is empty or not positive".into()));
     }
-    if layers.iter().any(|layer| layer.points.is_empty()) {
-        return Err(Error::Estimate("hammer fit got a layer with no partials".into()));
+    let usable = |p: &&SpectrumPoint| p.frequency_hz > 0.0 && p.amplitude > 0.0;
+    if layers.iter().any(|layer| !layer.points.iter().any(|p| usable(&p))) {
+        return Err(Error::Estimate("hammer fit got a layer with no usable partials".into()));
     }
     if layers.len() < 3 {
         return Err(Error::Estimate(
@@ -520,7 +523,6 @@ pub fn fit_hammer(layers: &[LayerSpectrum], config: &HammerConfig) -> Result<Ham
     }
     let (mut points, mut weights) = (Vec::new(), Vec::new());
     for (i, layer) in layers.iter().enumerate() {
-        let usable = |p: &&SpectrumPoint| p.frequency_hz > 0.0 && p.amplitude > 0.0;
         let peak = layer.points.iter().map(|p| p.amplitude).fold(0.0, f64::max);
         let floor = peak * 10f64.powf(-LEVEL_FLOOR_DB / 20.0);
         for point in layer.points.iter().filter(usable) {
@@ -838,6 +840,19 @@ mod tests {
         let error = fit_hammer(&layers, &HammerConfig { contact, ..HammerConfig::default() })
             .unwrap_err();
         assert!(error.to_string().contains("three velocity layers"), "{error}");
+    }
+
+    #[test]
+    fn a_silent_layer_or_a_speed_range_without_logarithms_is_refused() {
+        let contact = c4_contact();
+        let mut layers = layers_from(&c4_felt(), &[1.0, 2.0, 4.0], &contact);
+        let config = HammerConfig { contact, ..HammerConfig::default() };
+        for (min_velocity, max_velocity) in [(-0.1, 8.0), (0.0, 8.0), (f64::NAN, 8.0), (0.1, f64::NAN)] {
+            let config = HammerConfig { min_velocity, max_velocity, ..config.clone() };
+            assert!(matches!(fit_hammer(&layers, &config), Err(Error::Config(_))));
+        }
+        layers[2].points.iter_mut().for_each(|p| p.amplitude = 0.0);
+        assert!(matches!(fit_hammer(&layers, &config), Err(Error::Estimate(_))));
     }
 
     #[test]
