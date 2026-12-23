@@ -893,8 +893,9 @@ mod tests {
     #[test]
     fn a_partial_that_slides_reports_the_interval_it_slid() {
         // 20 dB down is half way through this track, where the frequency has
-        // moved half of its 20 Hz: 440 to 430 is 39.8 cents.
-        let track = decaying_track(1, 440.0, 420.0, 101);
+        // moved half of its 20 Hz: 440 to 430 is 39.8 cents. Enough points that
+        // rounding one over the edge of a bucket is worth nothing.
+        let track = decaying_track(1, 440.0, 420.0, 1001);
         let glide = track_glide(&track, &ResidualConfig::default()).unwrap();
         assert!((glide - 39.8).abs() < 0.5, "{glide} cents");
     }
