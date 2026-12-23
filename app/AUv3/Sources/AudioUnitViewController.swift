@@ -75,12 +75,11 @@ public final class AudioUnitViewController: AUViewController, AUAudioUnitFactory
     }
 }
 
-/// The plugin view's own keyboard, straight into the engine's SPSC queue.
+/// The plugin view's own keyboard, through `PianoAudioUnit.post`.
 ///
 /// The host's MIDI does not come this way — it arrives on the audio thread in
-/// the render block's event list — and the two never race: `pe_post_event` is
-/// drained by `pe_render` before the block it belongs to, which is exactly what
-/// the queue is for (`piano_emulator.h`).
+/// the render block's event list — and the two never race: the render block
+/// takes what was posted before it reads that list.
 final class PluginNoteSink: PianoNoteSink {
     private let audioUnit: PianoAudioUnit
 
@@ -100,7 +99,10 @@ final class PluginNoteSink: PianoNoteSink {
                 MIDITranslation.Kind.noteOff, key: UInt32(key), vel: UInt32(velocity)))
     }
 
-    func allNotesOff() {
-        audioUnit.post(MIDITranslation.event(MIDITranslation.Kind.allOff))
+    /// Not `allOff`, which would also lift a pedal moved after the button and
+    /// before the next render.
+    func allNotesOff() -> Bool {
+        audioUnit.post(MIDITranslation.event(MIDITranslation.Kind.allSoundOff))
+        return false
     }
 }
