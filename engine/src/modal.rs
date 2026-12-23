@@ -228,7 +228,8 @@ pub struct ModalBank {
 
 impl ModalBank {
     /// Allocates room for `max_modes`. All later mutation is allocation-free as
-    /// long as the mode count stays within this capacity.
+    /// long as the mode count stays within this capacity (and a call within
+    /// [`BLOCK`], [`ModalBank::process_add`]).
     pub fn with_capacity(max_modes: usize) -> Self {
         let n = padded_len(max_modes);
         let z = || Vec::with_capacity(n);
@@ -513,8 +514,9 @@ impl ModalBank {
 
     /// Runs one block. `input` is the common excitation x[n]; the summed mode
     /// output is **added** into `out`, which lets a caller accumulate several
-    /// banks into one buffer without a scratch copy. More than [`BLOCK`]
-    /// samples, which the engine never asks for, allocate.
+    /// banks into one buffer without a scratch copy. At most
+    /// [`BLOCK`] samples on a render thread: a longer call, which the engine
+    /// never makes, allocates.
     pub fn process_add(&mut self, input: &[f32], out: &mut [f32]) {
         self.run::<false>(input, out, &mut []);
     }
@@ -1909,7 +1911,9 @@ mod tests {
                 }
 
                 let what = format!("{modes} modes, side {sided}, block {block}");
-                assert!(out.iter().chain(&side).all(|v| v.is_finite()), "{what}");
+                for y in [&out, &side, &out_alone, &side_alone] {
+                    assert!(y.iter().all(|v| v.is_finite()), "{what}");
+                }
                 assert_eq!(out, out_plain, "{what}");
                 assert_eq!(bank.is_idle(), plain.is_idle(), "{what}");
                 assert_eq!(bank.is_idle(), bank.energy() < IDLE_ENERGY, "{what}");
