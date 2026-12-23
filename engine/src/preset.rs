@@ -2812,9 +2812,9 @@ fn is_default_noise(noise: &NoiseTables) -> bool {
 ///
 /// Levels are that table's "peak re strike" column, anchored at the keys the
 /// samples belong to: `rel1` = A0, `rel37` = A3, `rel40` = C4, `rel52` = C5,
-/// `rel76` = C7. They are not smooth — the recordings differ by 10 dB between
-/// neighbouring octaves — and they are written as measured rather than
-/// flattened, because a hand-drawn curve here would be a guess dressed as data.
+/// `rel76` = C7. The key-off is written 8 dB under what was measured, and C5 6
+/// more: at the measured level the owner heard it as too loud, and `rel52`
+/// stands 5 to 12 dB over the other four (`DECISIONS.md` 670).
 ///
 /// The one event the report could **not** measure is the damper *lift*:
 /// Salamander ships no such sample, and no library does, because a lift under a
@@ -2827,11 +2827,11 @@ impl Default for NoiseTables {
     fn default() -> NoiseTables {
         // (key, peak dB re a velocity-90 strike of that key)
         const KEY_OFF: [(u8, f32); 5] = [
-            (21, -37.3),
-            (57, -30.2),
-            (60, -35.4),
-            (72, -25.4),
-            (96, -33.5),
+            (21, -45.3),
+            (57, -38.2),
+            (60, -43.4),
+            (72, -39.4),
+            (96, -41.5),
         ];
         let anchors = |table: &[(u8, f32)], offset: f32| -> Vec<NoiseAnchor> {
             table

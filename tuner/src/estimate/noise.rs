@@ -69,6 +69,10 @@ pub struct NoiseConfig {
     /// key release spans. The ceiling is a judgement, and it is the only one in
     /// this module.
     pub max_velocity_db: f64,
+    /// What the key-off is written at relative to its recordings, dB. Not a
+    /// measurement: the owner heard the recordings' own level as too loud
+    /// (`DECISIONS.md` 670).
+    pub key_off_db: f64,
     /// Level of the damper lift relative to the key-off of the same key, dB.
     pub damper_lift_db: f64,
     /// Its decay as a fraction of the key-off's, and its centroid as a multiple.
@@ -82,6 +86,7 @@ impl Default for NoiseConfig {
             reference_velocity: 90,
             anchor_step: 12,
             max_velocity_db: 24.0,
+            key_off_db: -8.0,
             damper_lift_db: -6.0,
             damper_lift_decay: 1.0 / 3.0,
             damper_lift_centroid: 1.6,
@@ -384,7 +389,7 @@ pub fn fit_noise_screened(
         &key_off_metrics,
         &base.key_off,
         velocity_db,
-        0.0,
+        config.key_off_db,
         1.0,
         1.0,
         config,
@@ -394,7 +399,7 @@ pub fn fit_noise_screened(
         &key_off_metrics,
         &base.damper_lift,
         velocity_db,
-        config.damper_lift_db,
+        config.key_off_db + config.damper_lift_db,
         config.damper_lift_decay,
         config.damper_lift_centroid,
         config,
@@ -634,6 +639,8 @@ mod tests {
         assert_eq!(anchors.last().map(|a| a.key), Some(96));
         assert!(anchors.windows(2).all(|w| w[0].key < w[1].key));
         assert!(anchors.iter().all(|a| a.db <= 0.0));
+        // They sit the configured 8 dB under the recordings.
+        assert!((anchors[0].db + 45.3).abs() < 1e-3, "{anchors:?}");
         // The lift is the fall, offset — it was never recorded.
         assert!(
             (fitted.damper_lift.level_db[0].db - (fitted.key_off.level_db[0].db - 6.0)).abs()
@@ -768,7 +775,7 @@ mod tests {
             .find(|a| a.key == 69)
             .expect("an anchor at 69");
         assert!(
-            (f64::from(near.db) - (-40.0 + 48.0 * 0.15)).abs() < 1.0,
+            (f64::from(near.db) - (-48.0 + 48.0 * 0.15)).abs() < 1.0,
             "{near:?}"
         );
         assert!(anchors.iter().all(|a| a.db <= 0.0));

@@ -335,6 +335,8 @@ pub struct Voice {
     noise: Burst,
     noise_out: [f32; BLOCK],
     key_off_noise: EventModel,
+    /// What the last blow leaves of the key-off's level ([`noise::key_off_blow`]).
+    key_off_blow: f32,
     damper_lift_noise: EventModel,
     /// The hammer's own noise, on its own burst.
     ///
@@ -452,6 +454,7 @@ impl Voice {
             strike_pending: false,
             noise: Burst::new(),
             noise_out: [0.0; BLOCK],
+            key_off_blow: 1.0,
             key_off_noise: EventModel::new(
                 &preset.noise.key_off,
                 shapes.key_off,
@@ -600,6 +603,7 @@ impl Voice {
         // without a `[voicing.strike_direction]` ignores it.
         self.string.set_strike(pedals.una_corda(), vel);
         self.hammer.strike_midi(vel);
+        self.key_off_blow = noise::key_off_blow(vel);
         self.strike_pending = self.hammer.is_active();
         self.longitudinal.notify_strike();
         // A re-strike into a burst that is still ringing keeps its filter state
@@ -623,6 +627,7 @@ impl Voice {
         // held, or pressed with the pedal already down, lifts nothing.
         let lifting = self.damper_target() > 0.0 && crate::pedal::has_damper(self.key);
         self.press(pedals);
+        self.key_off_blow = 1.0;
         if lifting {
             self.noise.trigger(
                 &self.damper_lift_noise,
@@ -644,7 +649,7 @@ impl Voice {
     }
 
     /// A key release at release velocity `vel`, which sets both how fast the
-    /// damper falls and how loud the key-off thump is.
+    /// damper falls and, with the blow before it, how loud the key-off thump is.
     pub fn note_off(&mut self, vel: u16, pedals: &PedalState, frame: u64) {
         self.held = false;
         self.key_step = damper_step(vel);
@@ -653,7 +658,7 @@ impl Voice {
         // C7, five semitones past it, and it is one of the loudest of the
         // measured releases. What stops at G6 is the damper, not the key.
         self.noise.trigger(
-            &self.key_off_noise,
+            &self.key_off_noise.scaled(self.key_off_blow),
             velocity_from_midi(vel) / 127.0,
             noise::seed_of(self.key, frame),
         );
