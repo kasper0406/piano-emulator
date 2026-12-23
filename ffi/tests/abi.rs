@@ -1168,12 +1168,12 @@ fn pe_render_events_at_48_khz_is_bit_exact_with_block_split_render() {
     }
 }
 
-/// Finding #1 & #6: Offset-zero timestamped notes on a fresh engine start
-/// immediately (matching `pe_event`, not delayed by sinc lookahead), and exact
+/// Finding #1 & #6: an offset-zero timestamped note on a fresh engine lands
+/// where `pe_event` puts it, and exact
 /// rational 44.1 kHz boundaries (`588 * 48000 / 44100 == 640`) do not jump an
 /// extra engine block from floating-point rounding.
 #[test]
-fn pe_render_events_starts_immediately_and_has_exact_44_1_boundaries() {
+fn pe_render_events_agrees_with_pe_event_and_has_exact_44_1_boundaries() {
     let first_onset = |buf: &[f32]| -> usize {
         buf.iter()
             .position(|&s| s.abs() > 1.0e-6)
@@ -1184,15 +1184,16 @@ fn pe_render_events_starts_immediately_and_has_exact_44_1_boundaries() {
         unsafe {
             let batched = pe_create(rate, 512);
             let direct = pe_create(rate, 512);
-            let (mut bl, mut br) = (vec![0.0f32; 512], vec![0.0f32; 512]);
-            let (mut dl, mut dr) = (vec![0.0f32; 512], vec![0.0f32; 512]);
+            // Longer than the 528-frame event latency at 96 kHz.
+            let (mut bl, mut br) = (vec![0.0f32; 1024], vec![0.0f32; 1024]);
+            let (mut dl, mut dr) = (vec![0.0f32; 1024], vec![0.0f32; 1024]);
             let ev = [pe_timed_event_t {
                 frame_offset: 0,
                 event: note_on(60, 100),
             }];
-            pe_render_events(batched, bl.as_mut_ptr(), br.as_mut_ptr(), 512, ev.as_ptr(), 1);
+            pe_render_events(batched, bl.as_mut_ptr(), br.as_mut_ptr(), 1024, ev.as_ptr(), 1);
             pe_event(direct, note_on(60, 100));
-            pe_render(direct, dl.as_mut_ptr(), dr.as_mut_ptr(), 512);
+            pe_render(direct, dl.as_mut_ptr(), dr.as_mut_ptr(), 1024);
             let b_onset = first_onset(&bl);
             let d_onset = first_onset(&dl);
             assert_eq!(
@@ -1204,9 +1205,10 @@ fn pe_render_events_starts_immediately_and_has_exact_44_1_boundaries() {
         }
     }
 
-    // Exact 44.1 kHz rational boundary: 588 host frames == 640 engine frames
-    // exactly (5 * 128), so 587 and 588 must both land on block 640 rather than
-    // rounding 588 up to 640.0000000000001 -> block 768.
+    // 588 host frames are 640 engine frames exactly. With the latency on top
+    // neither it nor 587 is at a block boundary, so they sound together; the
+    // conversion itself is held by a unit test beside it. 101 and 102 are where
+    // a boundary does fall: 110 + 273 and 112 + 273 engine frames, about 384.
     let onset_at_44_1 = |offset: u32| -> usize {
         unsafe {
             let engine = pe_create(44_100.0, 2048);
@@ -1225,6 +1227,11 @@ fn pe_render_events_starts_immediately_and_has_exact_44_1_boundaries() {
     assert_eq!(
         o587, o588,
         "44.1 kHz exact boundary 588 jumped blocks from 587: {o587} vs {o588}"
+    );
+    let block = onset_at_44_1(102) - onset_at_44_1(101);
+    assert!(
+        (117..=118).contains(&block),
+        "a block boundary moved the onset by {block} host frames, not 128 of the engine's"
     );
 }
 

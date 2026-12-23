@@ -5,7 +5,7 @@
 //! in when the stream is built.
 
 use crate::engine::Engine;
-use crate::types::{enable_flush_to_zero, BLOCK, SAMPLE_RATE};
+use crate::types::{FlushToZero, BLOCK, SAMPLE_RATE};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
 use std::error::Error;
@@ -95,16 +95,12 @@ impl AudioOutput {
         // accept in one pass; longer callbacks are handled in several passes.
         let mut left = vec![0.0f32; BLOCK * 16];
         let mut right = vec![0.0f32; BLOCK * 16];
-        let mut fpcr_set = false;
 
         let stream = device
             .build_output_stream(
                 &config,
                 move |data: &mut [f32], _| {
-                    if !fpcr_set {
-                        enable_flush_to_zero();
-                        fpcr_set = true;
-                    }
+                    let _denormals = FlushToZero::enter();
                     for chunk in data.chunks_mut(left.len() * channels) {
                         let frames = chunk.len() / channels;
                         let (l, r) = (&mut left[..frames], &mut right[..frames]);

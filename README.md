@@ -711,8 +711,9 @@ queue and the engine cannot tell them apart, so you can hold the pedal from the
 terminal while playing with both hands. `Ctrl-D` or `quit` disconnects.
 
 What is read is exactly what the `.mid` reader reads — note on and off with
-release velocity, continuous CC 64, CC 66 sostenuto, CC 67 una corda, every
-channel merged into one piano — plus two things a file cannot carry:
+release velocity, continuous CC 64, CC 66 sostenuto, CC 67 una corda, CC 121
+lifting all three, CC 120 and 123, every channel merged into one piano — plus
+two things a file cannot carry:
 
 - **CC 64 is slew-limited over 15 ms.** A 7-bit sustain pedal has 128 positions
   and no LSB partner, and this instrument's dampers are continuous, so a slow
@@ -761,10 +762,10 @@ cargo build --profile dist -p piano-emulator-ffi   # what gets shipped: panic = 
 The header is committed at `ffi/include/piano_emulator.h`, generated from the
 Rust by `ffi/generate-header.sh` (cbindgen) and checked against it by
 `ffi/tests/header.rs`, so the Swift of M2 cannot drift from the library it
-links. Sixteen entry points — the ten below, plus six that only answer
+links. Nineteen entry points — the twelve below, plus seven that only answer
 questions (`pe_abi_version`, `pe_host_sample_rate`, `pe_is_bypassed`,
-`pe_max_frames`, `pe_active_voices`, `pe_output_level`) — and every one of them
-states in the header **which thread it belongs on**, which is the reason the
+`pe_max_frames`, `pe_active_voices`, `pe_output_level`, `pe_latency_frames`) —
+and every one of them states in the header **which thread it belongs on**, which is the reason the
 header is written by hand rather than exported as a flat surface:
 
 | | thread | |
@@ -772,7 +773,8 @@ header is written by hand rather than exported as a flat surface:
 | `pe_create` / `pe_destroy` / `pe_reset` | main | builds the instrument; allocates, and takes its time about it |
 | `pe_load_preset_toml` / `pe_save_state` / `pe_last_error` | main | a preset is parsed **and validated** here, before the audio thread sees a coefficient |
 | `pe_render` | audio | allocation-free, lock-free, syscall-free, any block length |
-| `pe_event` | audio | what a plugin uses: the host hands us MIDI *in* the render block |
+| `pe_render_events` | audio | what a plugin uses: `pe_render` with the host's MIDI, timestamped, for the frames it covers |
+| `pe_event` / `pe_set_pedals_silent` | audio | one event at the start of the next render; the pedals put back after a reset, without their noise |
 | `pe_post_event` | any one thread | what an app uses: the engine's pre-allocated SPSC queue |
 | `pe_set_output_level` | any, even mid-render | the master output level in dB, ahead of the safety limiter; one atomic, ramped over 20 ms |
 
@@ -782,8 +784,11 @@ header is written by hand rather than exported as a flat surface:
 byte-identical to what `render` writes, which is what keeps every number in
 `PHYSICS.md` describing the thing a plugin plays. At 44.1 and 96 kHz a 256-tap
 polyphase sinc runs instead: folded energy below **−104 dB**, transients moved
-by a pure delay of under one engine sample, and 0.7-1.2 % of one core against
-the engine's own 31-40 %.
+by a pure delay of under one engine sample, and 0.7-1.3 % of one core against
+the engine's own 31-40 %. Events are later than the signal: the filter reads
+ahead, so off 48 kHz each timed one sounds a constant `pe_latency_frames` after
+its timestamp (5.7 ms at 44.1 kHz, 5.5 at 96), for the host to compensate
+(`DECISIONS.md` 606).
 
 **The harness.** `ffi/harness/render.c` is 570 lines of C that loads a preset,
 plays a standard MIDI file through the event API and writes a WAV — the ABI
