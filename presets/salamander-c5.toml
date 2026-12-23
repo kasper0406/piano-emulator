@@ -226,7 +226,6 @@ spacing_m = 0.12631701
 height_m = 0.12
 span_m = 1.5
 width = 0.3
-diffuse_coherence = 0.739
 source_extent_m = 0.161
 
 [voicing.mics.unison_field]

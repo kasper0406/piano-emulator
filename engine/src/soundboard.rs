@@ -60,9 +60,6 @@ pub const MAX_MIC_SPACING_M: f32 = 1.0;
 pub const MIC_HEIGHT_M: (f32, f32) = (0.02, 3.0);
 pub const MIC_SPAN_M: (f32, f32) = (0.05, 3.0);
 
-/// Bound on the dimensionless trim `diffuse_coherence`, which nothing reads any more.
-pub const MIC_DIFFUSE_COHERENCE: (f32, f32) = (0.25, 8.0);
-
 /// Bounds the tuner has to hold a fitted preset to as well, so they are stated
 /// once, in the schema crate.
 pub use piano_emulator_schema::{MIC_SOURCE_EXTENT_M, MIC_WIDTH};
@@ -1595,7 +1592,6 @@ mod tests {
             height_m: 0.30,
             span_m: 0.70,
             width: 1.0,
-            diffuse_coherence: 1.0,
             source_extent_m: 0.0,
             position_coloration: 0.0,
             modal: None,
@@ -1697,16 +1693,15 @@ mod tests {
         // exactly the kind of change this invariant exists to catch: the extent
         // moves both capsule gains and the interchannel delay, and the sum of
         // the two channels still may not move by a bit more than rounding.
-        for (spacing, height, span, width, coherence, extent, modal) in [
-            (0.12f32, 0.30f32, 0.70f32, 1.0f32, 1.0f32, 0.0f32, None),
-            (0.60, 0.05, 1.50, 2.0, 4.0, 0.0, lobe),
-            (0.01, 2.00, 0.10, 0.0, 0.25, 0.0, lobe),
+        for (spacing, height, span, width, extent, modal) in [
+            (0.12f32, 0.30f32, 0.70f32, 1.0f32, 0.0f32, None),
+            (0.60, 0.05, 1.50, 2.0, 0.0, lobe),
+            (0.01, 2.00, 0.10, 0.0, 0.0, lobe),
             (
                 0.12,
                 0.12,
                 1.50,
                 1.7,
-                7.86,
                 0.0,
                 Some(ModalBand {
                     lo_hz: MIC_MODAL_HZ.0,
@@ -1714,15 +1709,14 @@ mod tests {
                     lift: MIC_MODAL_LIFT.1,
                 }),
             ),
-            (0.12, 0.30, 0.70, 1.0, 1.0, 0.6, None),
-            (0.60, 0.05, 1.50, 2.0, 4.0, MIC_SOURCE_EXTENT_M.1, lobe),
+            (0.12, 0.30, 0.70, 1.0, 0.6, None),
+            (0.60, 0.05, 1.50, 2.0, MIC_SOURCE_EXTENT_M.1, lobe),
         ] {
             let mv = MicVoicing {
                 spacing_m: spacing,
                 height_m: height,
                 span_m: span,
                 width,
-                diffuse_coherence: coherence,
                 source_extent_m: extent,
                 position_coloration: 0.0,
                 modal,
@@ -2149,7 +2143,7 @@ mod tests {
                 // true is that the pair stops being one signal twice, by a
                 // margin nothing outside this section reaches: the bare pair's
                 // own board field reads above +0.99 through the same probe, and
-                // `width` and `diffuse_coherence` at their rails do not take
+                // `width` at its rail does not take
                 // this band under +0.85 (the row above this test asserts that).
                 assert!(
                     inside < 0.6,

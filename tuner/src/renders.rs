@@ -286,7 +286,6 @@ fn probe_mics() -> MicVoicing {
         height_m: 0.12,
         span_m: 1.1,
         width: 1.3,
-        diffuse_coherence: 2.0,
         // **Zero, and the day a preset installs an extent this probe has to
         // gain a second entry that carries one** (`DECISIONS.md` 468). The key
         // of a cached render is this fingerprint *plus the preset's own TOML*,

@@ -1034,6 +1034,7 @@ fn as_written_before(text: &str) -> String {
          lid_scale = 1.0\n\n",
         "",
     );
+    old = insert(old, "[voicing.mics]\n", "", "diffuse_coherence = 2.0\n");
     insert(old, "[voicing.strike_direction]\n", "", "share_tilt = 0.0\n")
 }
 
@@ -1078,6 +1079,7 @@ fn what_only_the_removed_soundboard_could_play_is_refused() {
         (before.replace("share_tilt = 0.0", "share_tilt = 0.1"), "strike_direction.share_tilt"),
         (before.replace("fdn_hf_hz", "fdn_hz_hf"), "fdn_hz_hf"),
         (before.replace("lid_scale", "lid_scael"), "lid_scael"),
+        (before.replace("diffuse_coherence", "diffuse_coherense"), "diffuse_coherense"),
     ] {
         assert_ne!(text, before);
         let refusal = Preset::from_toml(&text).expect_err(says).to_string();

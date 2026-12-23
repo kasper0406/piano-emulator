@@ -28,7 +28,6 @@ use rustfft::FftPlanner;
 const SFZ: &str = "data/salamander/SalamanderGrandPiano-V3+20200602.sfz";
 const DATA: &str = "data/salamander";
 const SPEED_OF_SOUND: f64 = 343.0;
-const MIC_DIFFUSE_POLE_K: f64 = 0.426_63;
 /// `soundboard::MIC_MODAL_HIGH_Q` and `MIC_MODAL_LOW_Q`, copied because they
 /// are private to the engine. Eighth-order Butterworth highpass as four
 /// sections, fourth-order lowpass as two: the twelve poles of the lobe.
@@ -136,12 +135,9 @@ fn analytic(preset: &Preset) {
     };
     println!("== 1. the pair's per-channel transfer function, from the code ==\n");
     println!(
-        "spacing {:.4} m  height {:.3} m  span {:.2} m  width {:.4}  diffuse {:.4}",
-        mics.spacing_m, mics.height_m, mics.span_m, mics.width, mics.diffuse_coherence
+        "spacing {:.4} m  height {:.3} m  span {:.2} m  width {:.4}",
+        mics.spacing_m, mics.height_m, mics.span_m, mics.width
     );
-    let pole = MIC_DIFFUSE_POLE_K * SPEED_OF_SOUND / f64::from(mics.spacing_m)
-        * f64::from(mics.diffuse_coherence);
-    println!("board-field diffuse corner {pole:.0} Hz");
     if let Some(m) = mics.modal {
         // Scanned rather than read off `lift`, because `B` is complex: the
         // deepest a channel goes is where `|B|` is closest to **one** and

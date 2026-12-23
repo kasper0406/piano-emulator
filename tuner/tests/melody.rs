@@ -147,7 +147,7 @@ fn with_the_mechanism_before_the_refit(mut preset: Preset) -> Preset {
 ///
 /// The three numbers are `melody::M17_MODAL_BAND`, kept beside the metric they
 /// convict rather than hand-written into a fixture file, exactly as
-/// `STRIKE_REFIT_LEVEL_DB` is. The geometry, `width` and `diffuse_coherence`
+/// `STRIKE_REFIT_LEVEL_DB` is. The geometry and `width`
 /// are the shipping preset's, so a column that moves here moves for one reason.
 fn with_the_lobe_before_the_refit(mut preset: Preset) -> Preset {
     let mics = preset
@@ -663,8 +663,8 @@ fn no_note_of_the_line_arrives_from_two_places_at_once() {
 ///
 /// A gate nobody has seen fail is not a gate. The material is whatever preset
 /// ships with `[voicing.mics.modal]` replaced by `melody::M17_MODAL_BAND` and
-/// **nothing else moved** — same geometry, same `width`, same
-/// `diffuse_coherence` — so a column that moves here has moved for one reason.
+/// **nothing else moved** — same geometry, same
+/// `width` — so a column that moves here has moved for one reason.
 /// It asserts the **sign** as well as the size, because which loudspeaker the
 /// tune walks into is the whole attribution: the lobe is `L = m(1 + B)`,
 /// `R = m(1 − B)`, and over 174-456 Hz `Re B > 0`, so it is not a widener but a

@@ -101,8 +101,6 @@ pub const MIN_MIC_HEIGHT_M: f32 = 0.02;
 pub const MAX_MIC_HEIGHT_M: f32 = 3.0;
 pub const MIN_MIC_SPAN_M: f32 = 0.05;
 pub const MAX_MIC_SPAN_M: f32 = 3.0;
-pub const MIN_MIC_DIFFUSE_COHERENCE: f32 = 0.25;
-pub const MAX_MIC_DIFFUSE_COHERENCE: f32 = 8.0;
 pub const MAX_MIC_POSITION_COLORATION: f32 = 1.0;
 /// Bounds on `[voicing.mics.modal]`, the board's mode-controlled band. The
 /// edges are held inside the range a soundboard is plausibly mode-controlled
@@ -343,9 +341,6 @@ pub struct MicVoicing {
     /// Gain on the geometric difference signal; 1.0 is the geometry itself.
     #[serde(serialize_with = "short::scalar")]
     pub width: f32,
-    /// Nothing in the engine reads this any more (`DECISIONS.md` 675).
-    #[serde(serialize_with = "short::scalar")]
-    pub diffuse_coherence: f32,
     /// How long the key's own radiating region is along the keyboard axis,
     /// metres; zero — the default — is the point source every preset before
     /// `DECISIONS.md` 468 describes. See `engine::preset::MicVoicing`.
@@ -1323,12 +1318,6 @@ impl Preset {
                 m.source_extent_m,
                 MIC_SOURCE_EXTENT_M.0,
                 MIC_SOURCE_EXTENT_M.1,
-            )?;
-            within(
-                "voicing.mics.diffuse_coherence",
-                m.diffuse_coherence,
-                MIN_MIC_DIFFUSE_COHERENCE,
-                MAX_MIC_DIFFUSE_COHERENCE,
             )?;
             within(
                 "voicing.mics.position_coloration",
@@ -2896,7 +2885,6 @@ mod tests {
             // the schema accepts, or every row of it passes for the wrong
             // reason.
             width: 0.25,
-            diffuse_coherence: 5.0,
             source_extent_m: 1.2,
             position_coloration: 0.65,
             modal: Some(piano_emulator::preset::ModalBand {
@@ -3018,8 +3006,8 @@ mod tests {
             .expect("the strike direction came through");
         let mics = ours.voicing.mics.expect("the microphone pair came through");
         assert_eq!(
-            (mics.spacing_m, mics.height_m, mics.span_m, mics.width, mics.diffuse_coherence),
-            (0.5, 0.45, 1.0, 0.25, 5.0)
+            (mics.spacing_m, mics.height_m, mics.span_m, mics.width),
+            (0.5, 0.45, 1.0, 0.25)
         );
         assert_eq!(direction.vh_db_at_pp, -2.5);
         assert_eq!(direction.vh_db_at_ff, 3.75);
@@ -3229,7 +3217,6 @@ mod tests {
             // the schema accepts, or every row of it passes for the wrong
             // reason.
             width: 0.25,
-            diffuse_coherence: 5.0,
             source_extent_m: 0.0,
             position_coloration: 0.0,
             modal: Some(ModalBand {
@@ -3262,7 +3249,7 @@ mod tests {
 
     #[test]
     fn both_crates_refuse_the_same_broken_voicing() {
-        let breakages: [fn(&mut Preset); 163] = [
+        let breakages: [fn(&mut Preset); 161] = [
             // The two motion mechanisms, on the same bounds the engine states.
             |p| p.notes.false_beat = vec![Vec::new(); NUM_KEYS - 1],
             // The provenance list: real keys, in order, once each.
@@ -3298,11 +3285,6 @@ mod tests {
                     Some(mics_with(|m| m.source_extent_m = MIC_SOURCE_EXTENT_M.1 + 0.01))
             },
             |p| p.voicing.mics = Some(mics_with(|m| m.source_extent_m = f32::NAN)),
-            |p| p.voicing.mics = Some(mics_with(|m| m.diffuse_coherence = 0.0)),
-            |p| {
-                p.voicing.mics =
-                    Some(mics_with(|m| m.diffuse_coherence = MAX_MIC_DIFFUSE_COHERENCE + 0.01))
-            },
             |p| {
                 p.voicing.mics = Some(mics_with(|m| {
                     m.modal = Some(ModalBand {

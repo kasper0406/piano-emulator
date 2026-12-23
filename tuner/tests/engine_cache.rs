@@ -46,7 +46,6 @@ fn mic_preset() -> Preset {
         // branch of `Mics` in it; what it was before the rail moved is not part
         // of what it tests.
         width: 0.28,
-        diffuse_coherence: 2.5,
         source_extent_m: 0.0,
         position_coloration: 0.0,
         modal: Some(ModalBand {

@@ -59,7 +59,6 @@ spacing_m = 0.36
 height_m = 0.24
 span_m = 1.45
 width = 0.28
-diffuse_coherence = 2.0
 source_extent_m = 0.2
 
 [hammer]

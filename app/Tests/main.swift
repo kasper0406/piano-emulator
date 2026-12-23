@@ -271,8 +271,11 @@ func a_session_with_the_old_soundboards_fields_opens() throws {
         .replacingOccurrences(
             of: "[voicing.strike_direction]\n",
             with: "[voicing.strike_direction]\nshare_tilt = 0.0\n")
+        .replacingOccurrences(
+            of: "[voicing.mics]\n",
+            with: "[voicing.mics]\ndiffuse_coherence = 2.0\n")
     check(
-        ["board_mix", "lid_scale", "share_tilt"].allSatisfy { before.contains($0 + " = ") },
+        ["board_mix", "lid_scale", "share_tilt", "diffuse_coherence"].allSatisfy { before.contains($0 + " = ") },
         "the old fields are in the text")
     saved[Key.presetTOML] = before
     let unit = try makeUnit()

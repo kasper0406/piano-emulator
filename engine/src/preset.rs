@@ -71,8 +71,8 @@ use crate::hammer::{build_velocity_lut, HammerParams};
 use crate::longitudinal::MAX_LONGITUDINAL_GAIN;
 use crate::resonance::{BridgeFilter, MAX_BRIDGE_LOOP_GAIN, MAX_COUPLING};
 use crate::soundboard::{
-    LF_RADIATION_HZ, MAX_MIC_SPACING_M, MAX_PAN_SPREAD, MIC_DIFFUSE_COHERENCE, MIC_HEIGHT_M,
-    MIC_MODAL_HZ, MIC_MODAL_LIFT, MIC_POSITION_COLORATION, MIC_SOURCE_EXTENT_M, MIC_SPAN_M,
+    LF_RADIATION_HZ, MAX_MIC_SPACING_M, MAX_PAN_SPREAD, MIC_HEIGHT_M, MIC_MODAL_HZ,
+    MIC_MODAL_LIFT, MIC_POSITION_COLORATION, MIC_SOURCE_EXTENT_M, MIC_SPAN_M,
     MIC_UNISON_FIELD_DEPTH, MIC_UNISON_FIELD_HZ, MIC_UNISON_FIELD_TILT, MIC_WIDTH,
 };
 use crate::string::{
@@ -303,11 +303,6 @@ pub struct MicVoicing {
     /// only the side.
     #[serde(serialize_with = "short::scalar")]
     pub width: f32,
-    /// Nothing reads this any more. It was the coherence length of the diffuse
-    /// field of the soundboard that `DECISIONS.md` 675 removed, against an
-    /// isotropic field's; the open plate has a stereo image of its own.
-    #[serde(serialize_with = "short::scalar")]
-    pub diffuse_coherence: f32,
     /// How long the key's own radiating region is along the keyboard axis,
     /// metres — the line the two capsule pressures are averaged over before the
     /// pair reads a level and a time off them.
@@ -1832,12 +1827,6 @@ impl Preset {
                     m.width, MIC_WIDTH.0, MIC_WIDTH.1, 2.0_f32
                 )));
             }
-            within(
-                "voicing.mics.diffuse_coherence",
-                m.diffuse_coherence,
-                MIC_DIFFUSE_COHERENCE.0,
-                MIC_DIFFUSE_COHERENCE.1,
-            )?;
             within(
                 "voicing.mics.source_extent_m",
                 m.source_extent_m,
@@ -3449,7 +3438,6 @@ mod tests {
             // the schema accepts, or every row of it passes for the wrong
             // reason.
             width: 0.25,
-            diffuse_coherence: 5.0,
             source_extent_m: 0.0,
             position_coloration: 0.0,
             modal: Some(ModalBand {
@@ -3505,7 +3493,7 @@ mod tests {
 
         // Every one of these would reach the DSP as a divide by zero, a NaN,
         // or a resonator pole outside the unit circle.
-        let breakages: [fn(&mut Preset); 178] = [
+        let breakages: [fn(&mut Preset); 176] = [
             |p: &mut Preset| p.notes.f0_hz[3] = 0.0,
             |p: &mut Preset| p.notes.sigma0[3] = -1.0,
             |p: &mut Preset| p.notes.inharmonicity_b[3] = -1e-4,
@@ -3909,13 +3897,6 @@ mod tests {
                 p.voicing.mics = Some(mics_with(|m| m.width = MIC_WIDTH.1 + 0.01))
             },
             |p: &mut Preset| p.voicing.mics = Some(mics_with(|m| m.width = f32::NAN)),
-            |p: &mut Preset| {
-                p.voicing.mics = Some(mics_with(|m| m.diffuse_coherence = 0.0))
-            },
-            |p: &mut Preset| {
-                p.voicing.mics =
-                    Some(mics_with(|m| m.diffuse_coherence = MIC_DIFFUSE_COHERENCE.1 + 0.01))
-            },
             // The source's own length (`DECISIONS.md` 468): zero is legal and
             // is the point source, so only the two ends are refusals.
             |p: &mut Preset| {
@@ -4283,7 +4264,6 @@ mod tests {
             // the schema accepts, or every row of it passes for the wrong
             // reason.
             width: 0.25,
-            diffuse_coherence: 5.0,
             source_extent_m: 0.0,
             position_coloration: 0.0,
             modal: Some(ModalBand {
@@ -4298,7 +4278,7 @@ mod tests {
         let text = preset.to_toml();
         assert!(text.contains("[voicing.mics]"));
         assert!(text.contains("spacing_m = 0.5"));
-        assert!(text.contains("diffuse_coherence = 5.0"));
+        assert!(text.contains("height_m = 0.45"));
         let back = Preset::from_toml(&text).expect("round trip parses");
         assert_eq!(back, preset);
         assert_eq!(back.voicing.mics, Some(mics));
@@ -4311,7 +4291,6 @@ mod tests {
                 height_m: MIC_HEIGHT_M.1,
                 span_m: MIC_SPAN_M.1,
                 width: MIC_WIDTH.1,
-                diffuse_coherence: MIC_DIFFUSE_COHERENCE.1,
                 source_extent_m: MIC_SOURCE_EXTENT_M.1,
                 position_coloration: MIC_POSITION_COLORATION.1,
                 modal: Some(ModalBand {
@@ -4326,7 +4305,6 @@ mod tests {
                 height_m: MIC_HEIGHT_M.0,
                 span_m: MIC_SPAN_M.0,
                 width: MIC_WIDTH.0,
-                diffuse_coherence: MIC_DIFFUSE_COHERENCE.0,
                 source_extent_m: MIC_SOURCE_EXTENT_M.0,
                 position_coloration: MIC_POSITION_COLORATION.0,
                 modal: None,

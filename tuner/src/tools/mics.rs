@@ -45,13 +45,12 @@
 //! two capsules hear a source and nothing else: move the pair and every
 //! interchannel delay moves with it, whatever the board is doing. `width` is
 //! **how much** of the resulting difference reaches the output, and moves no
-//! delay. (`diffuse_coherence`, which shaped the old soundboard's difference, is
-//! read by nothing since `DECISIONS.md` 675 and is carried over as it is.) So the first stage can be inverted from
-//! the recording alone, in closed physical terms, with no engine in the loop at
-//! all; and the second cannot, because how coherent the engine's two channels
-//! end up is a property of the whole chain (how much of the sound arrives
-//! through the diffuse path, what the polarization spread is doing, where the
-//! duplex sits) and this crate would have to mirror all of it to predict.
+//! delay. So the first stage can be inverted from the recording alone, in closed
+//! physical terms, with no engine in the loop at all; and the second cannot,
+//! because how coherent the engine's two channels end up is a property of the
+//! whole chain (how much of the sound arrives through the diffuse path, what the
+//! polarization spread is doing, where the duplex sits) and this crate would
+//! have to mirror all of it to predict.
 //! `estimate::directivity`'s header makes the same argument about the same
 //! boundary, and this tool is where it is acted on twice.
 //!
@@ -149,9 +148,9 @@ const SEARCH_STEP: f64 = 0.5;
 /// instrument rather than anything about the recording, and a search with no
 /// such floor walks a flat direction to whichever bound it is pointed at —
 /// which is exactly what the first run of this fit did with
-/// `diffuse_coherence`, riding it from 5.0 to the ceiling for a total gain of
-/// 0.08 bars spread over twenty accepted steps. A fitted preset should not
-/// carry a number at its rail unless the rail is what the material asked for.
+/// `diffuse_coherence` (removed since, `DECISIONS.md` 675), riding it from 5.0
+/// to the ceiling for a total gain of 0.08 bars spread over twenty accepted
+/// steps. A fitted preset should not carry a number at its rail unless the rail is what the material asked for.
 const SEARCH_EPSILON: f64 = 0.02;
 
 /// Fraction of a band's bar the objective stops pushing at.
@@ -404,19 +403,19 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             "--stage" => stages.push(args.next().ok_or("--stage needs a name")?),
             "--no-holdout" => holdout = false,
             "--set" => {
-                let text = args.next().ok_or("--set needs five comma-separated numbers")?;
+                let text = args.next().ok_or("--set needs four comma-separated numbers or more")?;
                 let n: Vec<f32> = text
                     .split(',')
                     .map(|f| f.trim().parse::<f32>())
                     .collect::<Result<Vec<f32>, _>>()?;
-                // Five is the geometry and the two trims; six adds the source
+                // Four is the geometry and the width; five adds the source
                 // extent (`DECISIONS.md` 468); either may be followed by the
                 // band's three numbers.
                 let (head, extent) = match n.len() {
-                    5 | 8 => (5, 0.0),
-                    6 | 9 => (6, n[5]),
+                    4 | 7 => (4, 0.0),
+                    5 | 8 => (5, n[4]),
                     _ => {
-                        return Err("--set takes spacing,height,span,width,coherence, \
+                        return Err("--set takes spacing,height,span,width, \
                                     optionally source_extent_m, and optionally modal \
                                     lo_hz,hi_hz,lift"
                             .into())
@@ -427,7 +426,6 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                     height_m: n[1],
                     span_m: n[2],
                     width: n[3],
-                    diffuse_coherence: n[4],
                     source_extent_m: extent,
                     position_coloration: 0.0,
                     modal: (n.len() > head).then(|| ModalBand {
@@ -739,7 +737,6 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         height_m: geometry.height_m as f32,
         span_m: geometry.span_m as f32,
         width: base.voicing.mics.map_or(1.0, |m| m.width),
-        diffuse_coherence: base.voicing.mics.map_or(1.0, |m| m.diffuse_coherence),
         source_extent_m: base.voicing.mics.map_or(0.0, |m| m.source_extent_m),
         position_coloration: base.voicing.mics.map_or(0.0, |m| m.position_coloration),
         modal: base.voicing.mics.and_then(|m| m.modal),
@@ -976,13 +973,13 @@ rather than at its own optimum {:.1}-{:.1} Hz x{:.3})",
         let scored = batch(&[voicing, placed], &objective);
         println!(
             "  as the band stage left it: spacing {:.4} span {:.4} width {:.4} \
-coherence {:.4} -> {:.3} bars out",
-            voicing.spacing_m, voicing.span_m, voicing.width, voicing.diffuse_coherence, scored[0]
+-> {:.3} bars out",
+            voicing.spacing_m, voicing.span_m, voicing.width, scored[0]
         );
         println!(
             "  after moving the pair:     spacing {:.4} span {:.4} width {:.4} \
-coherence {:.4} -> {:.3} bars out",
-            placed.spacing_m, placed.span_m, placed.width, placed.diffuse_coherence, scored[1]
+-> {:.3} bars out",
+            placed.spacing_m, placed.span_m, placed.width, scored[1]
         );
         if scored[1] < scored[0] {
             voicing = placed;
@@ -1093,7 +1090,6 @@ geometry held, {free:.3} with it free"
     println!("  height_m          {:.4}   (held: readme.txt)", voicing.height_m);
     println!("  span_m            {:.4}", voicing.span_m);
     println!("  width             {:.4}", voicing.width);
-    println!("  diffuse_coherence {:.4}", voicing.diffuse_coherence);
     println!(
         "  source_extent_m   {:.4}{}",
         voicing.source_extent_m,
@@ -2035,7 +2031,7 @@ impl Feasible {
 }
 
 /// A total order on a candidate, used only to break ties deterministically.
-fn key_of(v: MicVoicing) -> [f32; 8] {
+fn key_of(v: MicVoicing) -> [f32; 7] {
     let b = v.modal.unwrap_or(ModalBand {
         lo_hz: 0.0,
         hi_hz: 0.0,
@@ -2046,7 +2042,6 @@ fn key_of(v: MicVoicing) -> [f32; 8] {
         v.height_m,
         v.span_m,
         v.width,
-        v.diffuse_coherence,
         b.lo_hz,
         b.hi_hz,
         b.lift,
@@ -2161,9 +2156,8 @@ fn choose_band_or_none(
     let (with, without) = (scored[0], scored[1]);
     let describe = |v: MicVoicing, score: f64| {
         format!(
-            "width {:.4} x coherence {:.4}, {} -> {score:.3} bars out",
+            "width {:.4}, {} -> {score:.3} bars out",
             v.width,
-            v.diffuse_coherence,
             v.modal.map_or_else(
                 || "no [modal] band".to_string(),
                 |b| format!("{:.1}-{:.1} Hz x{:.4}", b.lo_hz, b.hi_hz, b.lift)
@@ -2362,12 +2356,11 @@ fn compass(
             step *= 0.5;
         }
         println!(
-            "  step {step:.4}: spacing {:.3} span {:.3} width {:.3} coherence {:.3} \
+            "  step {step:.4}: spacing {:.3} span {:.3} width {:.3} \
 extent {:.3} modal {} -> {score:.3} bars out ({evaluations} sets rendered)",
             best.spacing_m,
             best.span_m,
             best.width,
-            best.diffuse_coherence,
             best.source_extent_m,
             best.modal.map_or_else(
                 || "absent".to_string(),
@@ -2412,12 +2405,11 @@ fn polish(
     let polished = voicing_at(&minimum.point);
     let value = objective(polished);
     println!(
-        "  polish: spacing {:.3} span {:.3} width {:.3} coherence {:.3} modal {} \
+        "  polish: spacing {:.3} span {:.3} width {:.3} modal {} \
 -> {value:.3} bars out ({} more sets rendered)",
         polished.spacing_m,
         polished.span_m,
         polished.width,
-        polished.diffuse_coherence,
         polished.modal.map_or_else(
             || "absent".to_string(),
             |b| format!("{:.0}-{:.0} Hz x{:.3}", b.lo_hz, b.hi_hz, b.lift)

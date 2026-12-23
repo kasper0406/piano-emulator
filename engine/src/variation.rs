@@ -18,8 +18,8 @@ use crate::preset::{
 };
 use crate::resonance::MAX_COUPLING;
 use crate::soundboard::{
-    LF_RADIATION_HZ, MAX_MIC_SPACING_M, MIC_DIFFUSE_COHERENCE, MIC_HEIGHT_M,
-    MIC_POSITION_COLORATION, MIC_UNISON_FIELD_DEPTH, MIC_WIDTH,
+    LF_RADIATION_HZ, MAX_MIC_SPACING_M, MIC_HEIGHT_M, MIC_POSITION_COLORATION,
+    MIC_UNISON_FIELD_DEPTH, MIC_WIDTH,
 };
 use crate::string::{
     StringParams, MAX_CONTACT_WIDTH, MAX_PARTIAL_SIGMA_SCALE, MIN_MODE_SIGMA,
@@ -746,7 +746,9 @@ impl Preset {
         let mut s_mics = Stream::new(ver, seed, "mics");
         let z_mic_sp = s_mics.signed();
         let z_mic_h = s_mics.signed();
-        let z_mic_coh = s_mics.signed();
+        // Varied a setting `DECISIONS.md` 675 removed. Still drawn, so that a seed
+        // gives the next one what it always did.
+        s_mics.signed();
         let z_mic_uf = s_mics.signed();
 
         if let Some(ref mut m) = out.voicing.mics {
@@ -781,16 +783,6 @@ impl Preset {
                 m.width =
                     (base_w * (a * 0.22 * z_stereo_eff).exp()).clamp(w_lo, w_hi) as f32;
             }
-
-            let base_coh = f64::from(m.diffuse_coherence);
-            let coh_lo = if low_corner_guard {
-                base_coh
-            } else {
-                f64::from(MIC_DIFFUSE_COHERENCE.0)
-            };
-            m.diffuse_coherence =
-                (base_coh * (a * (-0.15 * z_stereo_eff + 0.12 * z_mic_coh)).exp())
-                    .clamp(coh_lo, f64::from(MIC_DIFFUSE_COHERENCE.1)) as f32;
 
             if let Some(ref mut uf) = m.unison_field {
                 let base_depth = f64::from(uf.depth);

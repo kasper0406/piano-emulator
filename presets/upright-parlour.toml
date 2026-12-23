@@ -226,7 +226,6 @@ spacing_m = 0.44
 height_m = 0.2
 span_m = 1.32
 width = 0.3
-diffuse_coherence = 1.9
 source_extent_m = 0.18
 position_coloration = 0.65
 

@@ -7,8 +7,9 @@ use std::fmt;
 use toml::{Table, Value};
 
 /// Only the old soundboard read these.
-const UNREAD: [&str; 4] = ["board_level", "fdn_t60_lf", "fdn_t60_hf", "fdn_hf_hz"];
+const UNREAD_BOARD: [&str; 4] = ["board_level", "fdn_t60_lf", "fdn_t60_hf", "fdn_hf_hz"];
 const UNREAD_EARLY_REFLECTIONS: [&str; 4] = ["dispersion", "mix", "hf_hz", "lid_scale"];
+const UNREAD_MICS: [&str; 1] = ["diffuse_coherence"];
 
 /// Why a preset file could not be read.
 #[derive(Debug)]
@@ -59,9 +60,9 @@ fn drop_retired(file: &mut Table) -> Result<bool, ReadError> {
                     .into(),
             ));
         }
-        dropped |= drop_unread(board, UNREAD);
+        dropped |= drop_unread(board, &UNREAD_BOARD);
         if let Some(early) = board.get_mut("early_reflections").and_then(Value::as_table_mut) {
-            drop_unread(early, UNREAD_EARLY_REFLECTIONS);
+            drop_unread(early, &UNREAD_EARLY_REFLECTIONS);
             if let Some(name) = early.keys().next() {
                 return Err(ReadError::Retired(format!(
                     "unknown field `{name}` in [soundboard.early_reflections]"
@@ -71,17 +72,18 @@ fn drop_retired(file: &mut Table) -> Result<bool, ReadError> {
         }
         dropped |= drop_constant(board, "soundboard", "board_mix", 1.0)?;
     }
-    if let Some(direction) = file
-        .get_mut("voicing")
-        .and_then(|voicing| voicing.get_mut("strike_direction"))
-        .and_then(Value::as_table_mut)
-    {
-        dropped |= drop_constant(direction, "voicing.strike_direction", "share_tilt", 0.0)?;
+    if let Some(voicing) = file.get_mut("voicing").and_then(Value::as_table_mut) {
+        if let Some(mics) = voicing.get_mut("mics").and_then(Value::as_table_mut) {
+            dropped |= drop_unread(mics, &UNREAD_MICS);
+        }
+        if let Some(direction) = voicing.get_mut("strike_direction").and_then(Value::as_table_mut) {
+            dropped |= drop_constant(direction, "voicing.strike_direction", "share_tilt", 0.0)?;
+        }
     }
     Ok(dropped)
 }
 
-fn drop_unread(table: &mut Table, names: [&str; 4]) -> bool {
+fn drop_unread(table: &mut Table, names: &[&str]) -> bool {
     let before = table.len();
     // `lid_scale.x = 1.0` was never one of these.
     table.retain(|name, value| value.is_table() || !names.contains(&name));
@@ -121,7 +123,13 @@ mod tests {
     #[derive(Debug, Deserialize, PartialEq)]
     #[serde(deny_unknown_fields)]
     struct Voicing {
+        mics: Mics,
         strike_direction: Direction,
+    }
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    struct Mics {
+        width: f32,
     }
     #[derive(Debug, Deserialize, PartialEq)]
     #[serde(deny_unknown_fields)]
@@ -141,6 +149,9 @@ mod tests {
     }
 
     const NOW: &str = "\
+[voicing.mics]
+width = 0.28
+
 [voicing.strike_direction]
 vh_db_at_pp = -4.1
 
@@ -151,6 +162,10 @@ body_mix = 0.7
 plate_mix = 0.88
 ";
     const BEFORE: &str = "\
+[voicing.mics]
+width = 0.28
+diffuse_coherence = 2.0
+
 [voicing.strike_direction]
 vh_db_at_pp = -4.1
 share_tilt = 0.0
@@ -216,6 +231,7 @@ plate_mix = 0.88
             ("lid_scale = 1.0", "lid_scael = 1.0"),
             ("plate_mix = 0.88", "plate_mix = 0.88\nmix = 0.46"),
             ("lid_scale = 1.0", "lid_scale.x = 1.0"),
+            ("width = 0.28", "width = 0.28\ndiffuse_coherense = 2.0"),
         ] {
             for text in [NOW, BEFORE] {
                 let edited = text.replace(is, typo);
