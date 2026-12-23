@@ -102,7 +102,9 @@
 //! [`Voicing`].
 
 use crate::modal::ModalBank;
-use crate::preset::{FalseBeat, StrikeDirection, UnisonField, Voicing, NOMINAL_STRIKE_VELOCITY};
+use crate::preset::{
+    FalseBeat, StrikeDirection, UnisonField, Voicing, MAX_SHARE_TILT, NOMINAL_STRIKE_VELOCITY,
+};
 use crate::resonance::BridgeFilter;
 use crate::types::{
     db_to_amp, velocity_from_midi, BLOCK, MAX_PARTIALS, MAX_PARTIAL_RATIO, MAX_UNISON, SAMPLE_RATE,
@@ -885,7 +887,8 @@ fn strike_vector(
                 share = if mean > 0.0 { share / mean } else { 1.0 };
             }
             *slot = Cx::new(share * gain_k, 0.0);
-            *dslot = Cx::new((share - 1.0) * gain_k, 0.0);
+            // No tilt may take a share below nothing: a hammer does not pull.
+            *dslot = Cx::new((share - 1.0).max(-share / f64::from(MAX_SHARE_TILT)) * gain_k, 0.0);
         } else {
             *slot = Cx::ZERO;
             *dslot = Cx::ZERO;
@@ -2679,11 +2682,14 @@ mod tests {
     #[test]
     fn a_lopsided_group_is_never_pulled_by_the_hammer() {
         let mut voicing = preset().voicing;
-        for row in [[0.1, 2.8, 0.1], [0.0, 0.0, 3.0], [1.0, 1.0, 1.0]] {
+        let tilt = f64::from(MAX_SHARE_TILT);
+        for row in [[0.2, 2.6, 0.2], [0.1, 2.8, 0.1], [0.0, 0.0, 3.0], [1.0, 1.0, 1.0]] {
             voicing.unison_layout[2].share = row.to_vec();
             let (mut u, mut d) = ([Cx::ZERO; MAX_UNISON], [Cx::ZERO; MAX_UNISON]);
             strike_vector(&voicing, 3, 1.0, 2, &mut u, &mut d);
-            assert!(u.iter().all(|f| f.re >= 0.0), "{row:?}");
+            for tau in [-tilt, 0.0, tilt] {
+                assert!(u.iter().zip(&d).all(|(f, df)| f.re + tau * df.re >= -1.0e-12), "{row:?}");
+            }
             assert!((u.iter().map(|f| f.re).sum::<f64>() - 3.0).abs() < 1.0e-6, "{row:?}");
         }
     }
