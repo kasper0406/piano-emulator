@@ -76,8 +76,8 @@
 use crate::motion::Motion;
 use crate::numeric::median;
 use crate::preset::{
-    FalseBeat, StrikeDirection, MAX_FALSE_BEATS_PER_KEY, MAX_FALSE_BEAT_DB, MAX_FALSE_BEAT_HZ,
-    MAX_STRIKE_DIRECTION_DB, MIN_FALSE_BEAT_DB, MIN_FALSE_BEAT_HZ,
+    max_false_beat_hz, FalseBeat, StrikeDirection, MAX_FALSE_BEATS_PER_KEY, MAX_FALSE_BEAT_DB,
+    MAX_FALSE_BEAT_HZ, MAX_STRIKE_DIRECTION_DB, MIN_FALSE_BEAT_DB, MIN_FALSE_BEAT_HZ,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -611,6 +611,8 @@ struct LoopState {
     hi_db: f64,
     db: f64,
     hz: f64,
+    /// The widest split the engine plays on this partial, Hz.
+    max_hz: f64,
     /// What the render read with this key's row cleared: the depth the engine's
     /// own unison already produces without any wire defect.
     baseline_depth_db: f64,
@@ -667,6 +669,7 @@ struct LoopState {
 /// motion the ear is shown to detect (`docs/history/FUNDAMENTALS.md` §II.1: coherent slow FM
 /// at 3–5 cents of threshold), not the one that reproduces the envelope line,
 /// and `DECISIONS.md` 250 records the choice with the number that forced it.
+/// A step to a rate the engine would not play is refused, not clamped.
 ///
 /// # Cost
 ///
@@ -713,6 +716,11 @@ impl FalseBeatLoop {
     /// and the deviation is a slow drift.
     pub const MIN_FITTED_HZ: f64 = 1.0 / (crate::motion::WINDOW_HI_S - crate::motion::WINDOW_LO_S);
 
+    /// Whether a rate is one that can be measured and played, and not a rail.
+    fn fits(hz: f64, max_hz: f64) -> bool {
+        hz > Self::MIN_FITTED_HZ && hz < max_hz
+    }
+
     /// Seeds the loop from the recording's own reading of the key.
     ///
     /// `rows` is [`fit_false_beat`]'s answer — which partials this key writes at
@@ -725,6 +733,10 @@ impl FalseBeatLoop {
             .filter_map(|row| {
                 let k = u32::from(row.k);
                 let target = targets.iter().find(|(t, _)| *t == k).map(|(_, m)| *m)?;
+                let max_hz = max_false_beat_hz(target.mean_hz);
+                if !Self::fits(f64::from(row.hz), max_hz) {
+                    return None;
+                }
                 Some(LoopState {
                     k,
                     target_depth_db: target.beat_depth_db,
@@ -733,6 +745,7 @@ impl FalseBeatLoop {
                     hi_db: f64::from(MAX_FALSE_BEAT_DB),
                     db: f64::from(row.db),
                     hz: f64::from(row.hz),
+                    max_hz,
                     baseline_depth_db: f64::NAN,
                     baseline_cents: f64::NAN,
                     best: None,
@@ -756,7 +769,7 @@ impl FalseBeatLoop {
             .filter(|s| !s.dropped)
             .map(|s| FalseBeat {
                 k: s.k as u16,
-                hz: s.hz.clamp(Self::MIN_FITTED_HZ, f64::from(MAX_FALSE_BEAT_HZ)) as f32,
+                hz: s.hz as f32,
                 db: s.db.clamp(f64::from(MIN_FALSE_BEAT_DB), f64::from(MAX_FALSE_BEAT_DB)) as f32,
             })
             .collect()
@@ -811,8 +824,12 @@ impl FalseBeatLoop {
                 // does not describe.
                 let step = (state.target_cents / seen.floored_cents())
                     .clamp(1.0 / Self::MAX_RATE_STEP, Self::MAX_RATE_STEP);
-                state.hz =
-                    (state.hz * step).clamp(Self::MIN_FITTED_HZ, f64::from(MAX_FALSE_BEAT_HZ));
+                // Refused, not clamped: a deviation that asks for a rate outside
+                // the range is not this mechanism's (`DECISIONS.md` 625).
+                let stepped = state.hz * step;
+                if Self::fits(stepped, state.max_hz) {
+                    state.hz = stepped;
+                }
                 state.lo_db = (state.db - Self::REOPEN_DB).max(f64::from(MIN_FALSE_BEAT_DB));
                 state.hi_db = (state.db + Self::REOPEN_DB).min(f64::from(MAX_FALSE_BEAT_DB));
             }
@@ -839,7 +856,7 @@ impl FalseBeatLoop {
                 let (db, hz) = s.best?;
                 Some(FalseBeat {
                     k: s.k as u16,
-                    hz: hz.clamp(Self::MIN_FITTED_HZ, f64::from(MAX_FALSE_BEAT_HZ)) as f32,
+                    hz: hz as f32,
                     db: db.clamp(f64::from(MIN_FALSE_BEAT_DB), f64::from(MAX_FALSE_BEAT_DB)) as f32,
                 })
             })
@@ -1162,12 +1179,12 @@ mod tests {
     /// same depth, four times the deviation, four times the rate.
     #[test]
     fn the_rate_is_solved_against_the_deviation_the_depth_cannot_reach() {
-        let f = 110.0;
+        let f = 440.0;
         let depth = 0.81;
         let mut want = motion(depth, 0.59);
-        want.band_cents = 1.44;
-        want.raw_cents = 2.0;
-        want.weighted_cents = 1.4;
+        want.band_cents = 0.29;
+        want.raw_cents = 0.4;
+        want.weighted_cents = 0.28;
         let seed = [FalseBeat { k: 1, hz: 0.59, db: -20.0 }];
         let solved = run(&seed, &[(1, want)], 0.02, f).solved();
         assert_eq!(solved.len(), 1);
@@ -1178,7 +1195,7 @@ mod tests {
             rendered[0].1.beat_depth_db
         );
         assert!(
-            (rendered[0].1.band_cents - 1.44).abs() < 0.25,
+            (rendered[0].1.band_cents - 0.29).abs() < 0.05,
             "cents {:.3} at {} Hz",
             rendered[0].1.band_cents,
             solved[0].hz
@@ -1187,6 +1204,25 @@ mod tests {
         // reproduces its *frequency* motion is several times that, which is the
         // measurement saying the recording's fundamental is not two components.
         assert!(f64::from(solved[0].hz) > 2.0, "{}", solved[0].hz);
+    }
+
+    /// The Knight's B2 fundamental: its pitch drifts by more than any split of
+    /// it can, and the loop used to answer with the 3.0 Hz rail, 41 cents of it.
+    /// The rate its envelope beats at stands instead.
+    #[test]
+    fn a_deviation_no_split_can_make_does_not_rail_the_rate() {
+        let f = 123.5;
+        let mut want = motion(9.0, 0.6);
+        want.mean_hz = f;
+        want.band_cents = 60.0;
+        want.raw_cents = 60.0;
+        want.weighted_cents = 60.0;
+        let seed = |hz| [FalseBeat { k: 1, hz, db: -6.0 }];
+        let solved = run(&seed(0.6), &[(1, want)], 0.02, f).solved();
+        assert_eq!(solved.len(), 1, "a real beat is still written");
+        assert_eq!(solved[0].hz, 0.6);
+        // An envelope already faster than any split the engine plays is not one.
+        assert!(run(&seed(1.0), &[(1, want)], 0.02, f).solved().is_empty());
     }
 
     /// Nothing the loop writes can leave the schema, whatever it is asked for.
