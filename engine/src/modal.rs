@@ -513,12 +513,10 @@ impl ModalBank {
 
     /// Runs one block. `input` is the common excitation x[n]; the summed mode
     /// output is **added** into `out`, which lets a caller accumulate several
-    /// banks into one buffer without a scratch copy.
+    /// banks into one buffer without a scratch copy. More than [`BLOCK`]
+    /// samples, which the engine never asks for, allocate.
     pub fn process_add(&mut self, input: &[f32], out: &mut [f32]) {
-        debug_assert_eq!(input.len(), out.len());
-        for (input, out) in input.chunks(BLOCK).zip(out.chunks_mut(BLOCK)) {
-            self.run::<false>(input, out, &mut []);
-        }
+        self.run::<false>(input, out, &mut []);
     }
 
     /// [`ModalBank::process_add`], also adding every mode's side read-out
@@ -538,11 +536,10 @@ impl ModalBank {
             debug_assert_eq!(side.len(), out.len());
             self.run::<true>(input, out, side);
         } else {
-            self.process_add(input, out);
+            self.run::<false>(input, out, &mut []);
         }
     }
 
-    /// At most [`BLOCK`] samples.
     fn run<const SIDE: bool>(&mut self, input: &[f32], out: &mut [f32], side: &mut [f32]) {
         debug_assert_eq!(input.len(), out.len());
         let n = input.len();
@@ -566,10 +563,16 @@ impl ModalBank {
             Vec::new()
         };
 
-        // The same for `out`. Chunks are added to both in the order of the bank,
-        // paired or not, so the pairing cannot be heard, to the bit.
-        let mut mid = [[0.0f32; LANES]; BLOCK];
-        let mid = &mut mid[..n];
+        // The same for `out`, on the stack. Chunks are added to it in the order of
+        // the bank, paired or not, so the pairing cannot be heard, to the bit.
+        // (In `acc` a side's tail goes ahead of a waiting chunk.)
+        let (mut block, mut longer) = ([[0.0f32; LANES]; BLOCK], Vec::new());
+        let mid = if n <= BLOCK {
+            &mut block[..n]
+        } else {
+            longer.resize(n, [0.0; LANES]);
+            &mut longer[..]
+        };
         // A coupled chunk waiting for the next one, to be stepped beside it.
         let mut waiting = None;
 
@@ -1266,6 +1269,24 @@ mod tests {
         assert!(step < 0.1, "discontinuity of {step} across the ramp");
     }
 
+    /// The ramp spans the call, however long: a longer slice is not a run of
+    /// blocks.
+    #[test]
+    fn a_ramp_spans_a_call_longer_than_a_block() {
+        let mut bank = ModalBank::with_capacity(1);
+        bank.push_mode(440.0, 1.0, 1.0);
+        impulse_response(&mut bank, BLOCK);
+        let (before, from) = (bank.mode_amplitude(0), bank.pole_radius(0));
+        bank.set_damping_scale(0..1, 300.0);
+        let n = 4 * BLOCK;
+        bank.process_add(&vec![0.0; n], &mut vec![0.0; n]);
+        let to = bank.pole_radius(0);
+        let radius = |i: usize| from + (to - from) * i as f32 / n as f32;
+        let want = (1..=n).fold(before, |a, i| a * radius(i));
+        let got = bank.mode_amplitude(0);
+        assert!((got / want - 1.0).abs() < 0.01, "{got}, expected {want}");
+    }
+
     #[test]
     fn silent_bank_reports_idle() {
         let mut bank = ModalBank::with_capacity(4);
@@ -1888,6 +1909,7 @@ mod tests {
                 }
 
                 let what = format!("{modes} modes, side {sided}, block {block}");
+                assert!(out.iter().chain(&side).all(|v| v.is_finite()), "{what}");
                 assert_eq!(out, out_plain, "{what}");
                 assert_eq!(bank.is_idle(), plain.is_idle(), "{what}");
                 assert_eq!(bank.is_idle(), bank.energy() < IDLE_ENERGY, "{what}");
