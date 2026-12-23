@@ -92,7 +92,7 @@ fn cells_over_the_bar(name: &str, preset: &Preset) -> Vec<String> {
     over
 }
 
-/// The gate. Fails on the code before `DECISIONS.md` 625 at 55 partials.
+/// The gate. Fails on the code before `DECISIONS.md` 625 at 59 partials.
 #[test]
 fn every_partial_of_every_shipped_preset_keeps_its_pitch() {
     let over: Vec<String> = shipped()
