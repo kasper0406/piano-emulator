@@ -336,7 +336,8 @@ impl Hammer {
                 // strike, so solving the step for y instead of stepping it
                 // explicitly is what keeps the integration bounded without
                 // paying for 100x oversampling. The felt's own loss takes up
-                // part of that stiffness, as it does of the force.
+                // part of that stiffness, as it does of the force (not when the
+                // factor is at its ceiling; ignored, it is 0.04 % of the peak).
                 let felt_stiffness =
                     if c > 0.0 { p * f * two_z / (c * resistance) } else { 0.0 };
                 let contact_velocity = (f - string_reaction) / (two_z + felt_stiffness * dt);
