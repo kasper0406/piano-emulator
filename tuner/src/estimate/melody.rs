@@ -1228,15 +1228,24 @@ pub fn measure_line(
                         sample_rate,
                     ),
                 },
-                loudness_db: match window {
-                    // From the strike and not from `from_s`: the other head
-                    // metrics start past the hammer on purpose, and how loud a
-                    // note is is mostly its attack.
-                    Window::Head => {
-                        let from = ((strike * sample_rate) as usize).min(hi);
-                        a_weighted_db(&mono[from..hi], sample_rate, Taper::Onset)
-                    }
-                    Window::Tail => a_weighted_db(slice, sample_rate, Taper::Sustain),
+                // Per channel, as the level stage reads a key: the fold-down of
+                // the recorded C5 is 7 dB under its two channels.
+                loudness_db: {
+                    let (from, taper) = match window {
+                        // From the strike and not from `from_s`: the other head
+                        // metrics start past the hammer on purpose, and how loud a
+                        // note is is mostly its attack.
+                        Window::Head => {
+                            (((strike * sample_rate) as usize).min(hi), Taper::Onset)
+                        }
+                        Window::Tail => (lo, Taper::Sustain),
+                    };
+                    let cut: Vec<&[f32]> = audio
+                        .channels
+                        .iter()
+                        .map(|c| &c[from.min(c.len())..hi.min(c.len())])
+                        .collect();
+                    a_weighted_channels_db(&cut, sample_rate, taper)
                 },
                 split_db: match stereo {
                     // A mono signal puts every partial in the same place, which
