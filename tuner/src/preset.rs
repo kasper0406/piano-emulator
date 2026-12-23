@@ -79,6 +79,15 @@ pub const MIN_FALSE_BEAT_HZ: f32 = 0.2;
 pub const MAX_FALSE_BEAT_HZ: f32 = 3.0;
 pub const MIN_FALSE_BEAT_DB: f32 = -40.0;
 pub const MAX_FALSE_BEAT_DB: f32 = 0.0;
+/// Furthest over its partial the engine lets a companion sound, in cents. A row
+/// over it loads and is played at the bound (`DECISIONS.md` 625).
+pub const MAX_FALSE_BEAT_CENTS: f32 = 10.0;
+
+/// The fastest split a fit may step to on a partial at `partial_hz`, in hertz.
+pub fn max_false_beat_hz(partial_hz: f64) -> f64 {
+    let ratio = (f64::from(MAX_FALSE_BEAT_CENTS) / 1200.0).exp2();
+    f64::from(MAX_FALSE_BEAT_HZ).min(partial_hz * (ratio - 1.0))
+}
 /// Bounds on `[voicing.strike_direction]` (`engine::preset`): the velocity law
 /// for the *direction* of the hammer's excitation vector, which is the one place
 /// velocity enters a linear string model.
