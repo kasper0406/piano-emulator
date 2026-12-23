@@ -23,6 +23,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
+use rayon::prelude::*;
+
 use piano_tuner::estimate::decay::{DecayConfig, DecayCurve};
 use piano_tuner::estimate::directivity::{balance_drift, pan_spread_for_drift, DirectivityConfig};
 use piano_tuner::estimate::hammer::HammerConfig;
@@ -527,7 +529,7 @@ fn survey(args: &[String]) -> Result<()> {
     let pan_spread = report_directivity(&library, &options.config);
     let noise = report_mechanism(&library, &base);
 
-    let hammers = report_hammer(&survey, &base);
+    let hammers = report_hammer(&survey, &base, options.config.worker_count())?;
     let map = pooled_velocity_map(&hammers).ok();
     if let Some(map) = &map {
         println!(
@@ -877,33 +879,52 @@ fn report_directivity(library: &piano_tuner::SampleLibrary, config: &SurveyConfi
     Some(spread)
 }
 
-/// The felt fit, note by note. Reported rather than written: the recording has
-/// no newtons in it (see `survey`'s module header).
-fn report_hammer(survey: &Survey, base: &Preset) -> Vec<HammerReport> {
+/// The felt fit, note by note, each number with its standard error, which knows
+/// nothing of other minima; how far the halves are apart does. Reported
+/// rather than written (see `survey`'s module header).
+fn report_hammer(survey: &Survey, base: &Preset, workers: usize) -> Result<Vec<HammerReport>> {
     let config = HammerConfig::default();
+    println!(
+        "\n key    felt p          of each half   base p   mass g, known to       K known to  \
+         softest..loudest m/s, known to  residual"
+    );
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .build()
+        .map_err(|error| Error::Config(format!("--threads: {error}")))?;
+    let fits: Vec<_> = pool.install(|| {
+        survey.notes.par_iter().map(|note| survey.hammer(note.key, base, &config)).collect()
+    });
     let mut reports = Vec::new();
-    println!("\n key    felt p   base p     mass g   softest..loudest m/s   residual");
-    for note in &survey.notes {
-        match survey.hammer(note.key, base, &config) {
+    for (note, fit) in survey.notes.iter().zip(fits) {
+        match fit {
             Ok(report) => {
                 let index = key_index(note.key).expect("a surveyed key");
-                let speeds = &report.fit.velocities;
+                let (fit, error) = (&report.fit, &report.fit.error);
+                let half = |i: usize| report.halves[i].map_or("-".into(), |p| format!("{p:.2}"));
                 println!(
-                    "{:>4}  {:>7.3}  {:>7.3}  {:>9.2}  {:>9.3}..{:<9.3}  {:>6.2} dB",
+                    "{:>4}  {:>6.2} +- {:<5.2}  {:>5} {:>5}  {:>6.2}  {:>7.2} x/÷ {:<8.1e}  \
+                     x/÷ {:<8.1e}  {:>6.2}..{:<6.2} x/÷ {:<8.1e}  {:>6.2} dB",
                     note.key,
-                    report.fit.felt.exponent,
+                    fit.felt.exponent,
+                    error.exponent,
+                    half(0),
+                    half(1),
                     base.notes.hammer_exponent[index],
-                    1000.0 * report.fit.felt.mass,
-                    speeds.first().copied().unwrap_or(f64::NAN),
-                    speeds.last().copied().unwrap_or(f64::NAN),
-                    report.fit.residual_db
+                    1000.0 * fit.felt.mass,
+                    error.mass.exp(),
+                    error.stiffness.exp(),
+                    fit.velocities.first().copied().unwrap_or(f64::NAN),
+                    fit.velocities.last().copied().unwrap_or(f64::NAN),
+                    error.velocity.exp(),
+                    fit.shape_residual_db
                 );
                 reports.push(report);
             }
             Err(error) => println!("{:>4}  no felt fit: {error}", note.key),
         }
     }
-    reports
+    Ok(reports)
 }
 
 fn value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str> {

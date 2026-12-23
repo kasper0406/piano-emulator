@@ -76,7 +76,7 @@ pub use halo::{
 pub use decay::{DecayConfig, DecayCurve, DecayFit, DecayReport, Exponential, PolarizationSplit};
 pub use hammer::{
     contact_pulse, fit_hammer, fit_velocity_map, ContactConfig, FeltParams, ForcePulse, HammerConfig,
-    HammerFit, LayerSpectrum, SpectrumPoint, SpectrumWeighting, VelocityMap,
+    HammerFit, LayerSpectrum, SpectrumPoint, VelocityMap,
 };
 pub use inharmonic::{fit_inharmonic, BandRatio, InharmonicConfig, InharmonicFit};
 pub use noise::{fit_noise, EventMetrics, MechanismMeasurements, NoiseConfig};
