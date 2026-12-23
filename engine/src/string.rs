@@ -887,8 +887,10 @@ fn strike_vector(
                 share = if mean > 0.0 { share / mean } else { 1.0 };
             }
             *slot = Cx::new(share * gain_k, 0.0);
-            // No tilt may take a share below nothing: a hammer does not pull.
-            *dslot = Cx::new((share - 1.0).max(-share / f64::from(MAX_SHARE_TILT)) * gain_k, 0.0);
+            // Under una corda no tilt takes a share below nothing. Where that
+            // binds, the total moves with the tilt, by a tenth at most.
+            let floor = if struck < n { -share / f64::from(MAX_SHARE_TILT) } else { -1.0 };
+            *dslot = Cx::new((share - 1.0).max(floor) * gain_k, 0.0);
         } else {
             *slot = Cx::ZERO;
             *dslot = Cx::ZERO;
@@ -2691,6 +2693,10 @@ mod tests {
                 assert!(u.iter().zip(&d).all(|(f, df)| f.re + tau * df.re >= -1.0e-12), "{row:?}");
             }
             assert!((u.iter().map(|f| f.re).sum::<f64>() - 3.0).abs() < 1.0e-6, "{row:?}");
+
+            // A normal strike's total does not know the tilt at all.
+            strike_vector(&voicing, 3, 1.0, 3, &mut u, &mut d);
+            assert!(d.iter().map(|df| df.re).sum::<f64>().abs() < 1.0e-6, "{row:?}");
         }
     }
 
