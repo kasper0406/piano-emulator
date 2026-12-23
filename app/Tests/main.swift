@@ -13,6 +13,7 @@
 import AVFoundation
 import AudioToolbox
 import CPianoEmulator
+import Combine
 import CoreMIDI
 import Foundation
 
@@ -986,11 +987,53 @@ func an_unplugged_keyboard_lets_go() throws {
     staying.unplug()
 }
 
-@MainActor
-func the_app_follows_the_hardware() throws {
-    // A component of our own, so that an installed appex is not what answers.
+/// A component of our own, so that an installed appex is not what answers.
+var testComponent: AudioComponentDescription {
     var description = PianoIdentity.componentDescription
     description.componentSubType = 0x5465_7374
+    return description
+}
+
+/// The peak of the next `seconds` of an engine in manual rendering mode.
+func offlinePeak(_ engine: AVAudioEngine, seconds: Double) throws -> Float {
+    let format = engine.manualRenderingFormat
+    let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 512)!
+    var peak: Float = 0
+    for _ in 0..<Int(seconds * format.sampleRate / 512) {
+        _ = try engine.renderOffline(512, to: buffer)
+        for frame in 0..<512 { peak = max(peak, abs(buffer.floatChannelData![0][frame])) }
+    }
+    return peak
+}
+
+/// The window closes and opens again while the piano is being strung: the start
+/// the closing overtook is not the new window's.
+@MainActor
+func a_window_reopened_early_waits_for_its_own_start() throws {
+    let engine = AVAudioEngine()
+    try engine.enableManualRenderingMode(
+        .offline, format: AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)!,
+        maximumFrameCount: 512)
+    let host = AudioHost(engine: engine, description: testComponent)
+    var started = 0
+    let watching = host.$statusLine.sink { if $0.contains(" Hz") { started += 1 } }
+    host.start()
+    check(wait { host.statusLine.hasPrefix("stringing") }, "the piano is being strung")
+    host.stop()
+    host.start()
+    check(wait { host.controller != nil }, "the app starts: \(host.statusLine)")
+    wait(2) { started > 1 }
+    check(started == 1, "once (\(started))")
+    host.controller?.noteOn(key: 60, velocity: 100)
+    let level = try offlinePeak(engine, seconds: 0.3)
+    check(level > 0.001, "and a key sounds: \(db(level)) dBFS")
+    watching.cancel()
+    host.stop()
+    wait(1) { false }
+}
+
+@MainActor
+func the_app_follows_the_hardware() throws {
     let engine = AVAudioEngine()
     func output(_ rate: Double) throws {
         engine.stop()
@@ -998,16 +1041,7 @@ func the_app_follows_the_hardware() throws {
             .offline, format: AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2)!,
             maximumFrameCount: 512)
     }
-    func peak(seconds: Double) throws -> Float {
-        let format = engine.manualRenderingFormat
-        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 512)!
-        var peak: Float = 0
-        for _ in 0..<Int(seconds * format.sampleRate / 512) {
-            _ = try engine.renderOffline(512, to: buffer)
-            for frame in 0..<512 { peak = max(peak, abs(buffer.floatChannelData![0][frame])) }
-        }
-        return peak
-    }
+    func peak(seconds: Double) throws -> Float { try offlinePeak(engine, seconds: seconds) }
     func units() -> [AVAudioUnit] {
         engine.attachedNodes.compactMap { $0 as? AVAudioUnit }
             .filter { $0.auAudioUnit is PianoAudioUnit }
@@ -1019,7 +1053,7 @@ func the_app_follows_the_hardware() throws {
     }
 
     try output(44100)
-    let host = AudioHost(engine: engine, description: description)
+    let host = AudioHost(engine: engine, description: testComponent)
     host.start()
     host.start()  // a second window
     check(wait { host.controller != nil }, "the app starts: \(host.statusLine)")
@@ -1239,6 +1273,10 @@ let tests: [(String, () throws -> Void)] = [
     ("the_factory_presets_are_all_there", the_factory_presets_are_all_there),
     ("a_source_that_leaves_lets_go", a_source_that_leaves_lets_go),
     ("an_unplugged_keyboard_lets_go", an_unplugged_keyboard_lets_go),
+    (
+        "a_window_reopened_early_waits_for_its_own_start",
+        { try MainActor.assumeIsolated(a_window_reopened_early_waits_for_its_own_start) }
+    ),
     ("the_app_follows_the_hardware", { try MainActor.assumeIsolated(the_app_follows_the_hardware) }),
     (
         "the_window_shows_a_refused_state",
