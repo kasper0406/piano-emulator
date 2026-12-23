@@ -253,6 +253,46 @@ func the_text_outranks_the_preset_number() throws {
     check(unit.currentPreset?.number == 1, "the real one, saved and restored, is")
 }
 
+func a_session_with_the_old_soundboards_fields_opens() throws {
+    let saver = try makeUnit()
+    saver.currentPreset = saver.factoryPresets?[2]
+    var saved = saver.fullState!
+    let now = saved[Key.presetTOML] as! String
+    // As the versions before `DECISIONS.md` 675 saved it.
+    let before = now
+        .replacingOccurrences(
+            of: "\n[soundboard]\n",
+            with: "\n[soundboard]\nboard_mix = 1.0\nboard_level = 1.44\nfdn_t60_lf = 0.45\n"
+                + "fdn_t60_hf = 0.12\nfdn_hf_hz = 8000.0\n")
+        .replacingOccurrences(
+            of: "[soundboard.open_plate]\n",
+            with: "[soundboard.early_reflections]\ndispersion = 0.6\nmix = 0.46\n"
+                + "hf_hz = 4400.0\nlid_scale = 1.0\n\n[soundboard.open_plate]\n")
+        .replacingOccurrences(
+            of: "[voicing.strike_direction]\n",
+            with: "[voicing.strike_direction]\nshare_tilt = 0.0\n")
+    check(
+        ["board_mix", "lid_scale", "share_tilt"].allSatisfy { before.contains($0 + " = ") },
+        "the old fields are in the text")
+    saved[Key.presetTOML] = before
+    let unit = try makeUnit()
+    unit.fullState = saved
+    let player = try Player(unit)
+    check(
+        unit.presetError == nil && unit.currentPreset?.number == 2,
+        "it is preset 2 still: \(unit.presetError ?? "no error")")
+    player.midi(0x90, 60, 100)
+    check(player.render(seconds: 0.2) > 0.001, "and it plays")
+
+    // One that played the old soundboard itself.
+    saved[Key.presetTOML] = before.replacingOccurrences(of: "board_mix = 1.0", with: "board_mix = 0.35")
+    unit.fullState = saved
+    check(
+        unit.presetError?.contains("board_mix") == true
+            && unit.fullState?[Key.presetTOML] as? String == saved[Key.presetTOML] as? String,
+        "a mix no preset can set is refused and kept: \(unit.presetError ?? "nil")")
+}
+
 func a_number_without_a_preset_is_kept() throws {
     for allocated in [false, true] {
         let unit = try makeUnit()
@@ -1405,6 +1445,10 @@ let tests: [(String, () throws -> Void)] = [
     ("released_while_allocated", released_while_allocated),
     ("a_refused_preset_is_kept", a_refused_preset_is_kept),
     ("the_text_outranks_the_preset_number", the_text_outranks_the_preset_number),
+    (
+        "a_session_with_the_old_soundboards_fields_opens",
+        a_session_with_the_old_soundboards_fields_opens
+    ),
     ("a_number_without_a_preset_is_kept", a_number_without_a_preset_is_kept),
     ("the_new_piano_starts_with_an_empty_queue", the_new_piano_starts_with_an_empty_queue),
     ("a_render_leaves_what_comes_after_it", a_render_leaves_what_comes_after_it),
