@@ -1,4 +1,4 @@
-//! Stage 7 of `fit`, last: **every key's presence, closed on the render**
+//! Stage 7 of `fit`: **every key's presence, closed on the render**
 //! against the recording of the same key, read per channel, over the strike,
 //! the sustain and the tail, at four velocities (`DECISIONS.md` 560-563).
 //! `piano_tuner::estimate::presence` holds the measurement and the argument;
@@ -20,8 +20,9 @@
 //! per-key level (`DECISIONS.md` 457) is not this stage's to move. [`PASSES`]
 //! closures.
 //!
-//! **Order, and opt-in.** It runs only when `--stage presence` names it, last,
-//! on the finished preset: after `level` (whose reading it pins), and in
+//! **Order, and opt-in.** It runs only when `--stage presence` names it,
+//! on the finished preset: after `level` (whose reading it pins), before
+//! `segments` (which is read against the note this leaves), and in
 //! place of `colour` (whose rows it closes again on more windows and more
 //! velocities; running `colour` after it would put the 100 ms mono reading
 //! back). It is not a no-op on its own output: it continues the closure.

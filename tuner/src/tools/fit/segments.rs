@@ -10,9 +10,11 @@
 //! of every layer, and the most it is over counts: one recording stands for a
 //! whole layer, and the knock that launches a segment grows faster than the note.
 //!
-//! It only ever lowers, and closes in [`PASSES`] to a few tenths of a dB: two
-//! segments a few hertz apart are read together, so another run can still take
-//! that much off such a pair. Run it after whatever moves the note itself
+//! It only ever lowers, and closes in [`PASSES`] to a few tenths of a dB. Two
+//! segments a few hertz apart are read together and each is charged with both,
+//! so every further run takes a little more off such a pair, and can take one
+//! out: start from the table `sympathetic` wrote, not from this stage's own
+//! output. Run it after whatever moves the note itself
 //! (`presence`, `level`), because the measurement is against the note's own
 //! level. A key with segments and no recording is named and left alone; a
 //! recording that is declared and does not read is an error.

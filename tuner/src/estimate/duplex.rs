@@ -701,6 +701,7 @@ pub fn segment_excess_db(
 /// would have to go under [`MIN_DUPLEX_GAIN_DB`] taken out. A segment is never
 /// raised, and one that did not read is left as it is.
 pub fn capped_row(row: &[DuplexMode], excess_db: &[f64]) -> Vec<DuplexMode> {
+    assert_eq!(row.len(), excess_db.len(), "one reading for each segment");
     row.iter()
         .zip(excess_db)
         .filter_map(|(mode, &excess)| {

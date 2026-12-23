@@ -81,3 +81,12 @@ fn no_segment_of_the_upright_is_louder_than_its_recording_has_it() {
         "vcsl-knight-upright/vcsl-knight-upright.sfz",
     );
 }
+
+#[test]
+#[cfg_attr(not(bitklavier), ignore = "needs data/bitklavier-piano-bar")]
+fn no_segment_of_the_grand_is_louder_than_its_recording_has_it() {
+    no_segment_is_over(
+        "concert-grand-d",
+        "bitklavier-piano-bar/bitklavier-piano-bar.sfz",
+    );
+}

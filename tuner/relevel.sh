@@ -5,15 +5,15 @@
 #
 #   tuner/relevel.sh [out-dir]        # default: presets/, in place
 #
-# Needs data/salamander and data/vcsl-knight-upright. concert-grand-d is evened
-# against its own neighbours, because its library is rarely in a checkout; with
-# data/bitklavier-piano-bar fetched, `piano-tuner level` on that is better.
+# Needs data/salamander and data/vcsl-knight-upright. concert-grand-d is levelled
+# on data/bitklavier-piano-bar when that is here (2.6 GB, so it rarely is), and
+# evened against its own neighbours when it is not.
 #
 # Then, from the root of the repository:
 #   1. Empty the known gaps of salamander-c5, concert-grand-d and upright-parlour
 #      in SHIPPED, tuner/tests/level.rs. A key that is still over its bar goes
 #      back in, with its number.
-#   2. cargo test --release -p piano-tuner --test level --test register --test melody
+#   2. cargo test --release -p piano-tuner --test level --test register --test melody --test segments
 #
 # Not a stage here, and not to be added after it: `fit --stage presence`. Run on
 # the shipped salamander-c5 it puts C4 over the melody board's `hf` bar.
@@ -38,4 +38,8 @@ tuner=${CARGO_TARGET_DIR:-target}/release/piano-tuner
 # No velocity law: `noise` refuses this library (DECISIONS.md 528).
 "$tuner" level data/vcsl-knight-upright presets/upright-parlour.toml --passes 3 --out "$out/upright-parlour.toml"
 
-"$tuner" level --neighbours presets/concert-grand-d.toml --out "$out/concert-grand-d.toml"
+if [ -f data/bitklavier-piano-bar/bitklavier-piano-bar.sfz ]; then
+    "$tuner" level data/bitklavier-piano-bar presets/concert-grand-d.toml --passes 3 --out "$out/concert-grand-d.toml"
+else
+    "$tuner" level --neighbours presets/concert-grand-d.toml --out "$out/concert-grand-d.toml"
+fi

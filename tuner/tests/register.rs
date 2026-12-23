@@ -644,20 +644,14 @@ fn every_recorded_keys_strike_presence_is_inside_its_bar() {
     assert!(failed.is_empty(), "{}\n{report}", failed.join("\n"));
 }
 
-/// The upright's second partial stands where its recordings have it against the
-/// fundamental, over the strike: within 4 dB on average in each register. Fitted
-/// on the mono sum of a spaced pair it was 12.8 dB off in the treble, 4.7 in the
-/// tenor and 5.2 in the bass; it is 3.0, 1.3 and 1.5 (`DECISIONS.md` 671).
-#[test]
-#[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
-#[cfg_attr(
-    all(not(vcsl), not(debug_assertions)),
-    ignore = "needs data/vcsl-knight-upright"
-)]
-fn the_uprights_fundamentals_hold_their_place() {
+/// A preset's second partial stands where its recordings have it against the
+/// fundamental, over the strike, within 4 dB on average in each register. Fitted
+/// on the mono sum of a spaced pair these were up to 16 dB off (`DECISIONS.md`
+/// 671, 674).
+fn the_fundamentals_hold_their_place(name: &str, sfz: &str) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
-    let preset = Preset::load(&root.join("presets/upright-parlour.toml")).expect("loads");
-    let sfz = root.join("data/vcsl-knight-upright/vcsl-knight-upright.sfz");
+    let preset = Preset::load(&root.join(format!("presets/{name}.toml"))).expect("loads");
+    let sfz = root.join("data").join(sfz);
     let board = measure_presence_uncached(&preset, &sfz, &VELOCITIES).expect("the board measures");
     let read: Vec<PresenceVerdict> = board
         .all()
@@ -667,9 +661,37 @@ fn the_uprights_fundamentals_hold_their_place() {
         .collect();
     assert_eq!(read.len(), 3);
     for v in &read {
-        println!("{}", presence_line(v));
+        println!("{name}, {}", presence_line(v));
     }
-    assert!(read.iter().all(|v| v.read > 0 && v.value < 4.0));
+    assert!(read.iter().all(|v| v.read > 0 && v.value < 4.0), "{name}");
+}
+
+/// The mono fit read 5.2, 4.7 and 12.8 dB here, bass to treble; now 1.5, 1.3, 3.0.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+#[cfg_attr(
+    all(not(vcsl), not(debug_assertions)),
+    ignore = "needs data/vcsl-knight-upright"
+)]
+fn the_uprights_fundamentals_hold_their_place() {
+    the_fundamentals_hold_their_place(
+        "upright-parlour",
+        "vcsl-knight-upright/vcsl-knight-upright.sfz",
+    );
+}
+
+/// The mono fit read 1.9, 6.3 and 16.5 dB here; now 0.4, 0.3 and 2.6.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+#[cfg_attr(
+    all(not(bitklavier), not(debug_assertions)),
+    ignore = "needs data/bitklavier-piano-bar"
+)]
+fn the_grands_fundamentals_hold_their_place() {
+    the_fundamentals_hold_their_place(
+        "concert-grand-d",
+        "bitklavier-piano-bar/bitklavier-piano-bar.sfz",
+    );
 }
 
 #[test]
