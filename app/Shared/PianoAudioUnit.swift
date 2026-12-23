@@ -894,7 +894,6 @@ public final class PianoAudioUnit: AUAudioUnit {
         var rendered: AUAudioFrameCount = 0
         var maxQueuedOffset: AUAudioFrameCount = 0
         var cursor: UnsafePointer<AURenderEvent>? = events
-        var keyboardPlayed = false
 
         while true {
             let event = cursor
@@ -903,25 +902,18 @@ public final class PianoAudioUnit: AUAudioUnit {
                 offset = eventOffset(
                     event.pointee.head.eventSampleTime, now: now, frameCount: frameCount)
             }
-            // The plugin's own keyboard comes after the pedals the host moved
-            // and its events for the first frame. So a key that went down before
-            // sostenuto, but in the same render, is not caught by it.
-            if !keyboardPlayed, event == nil || offset > 0 {
-                keyboardPlayed = true
-                var posted = pe_event_t()
-                while pe_live_take(live, postedEnd, &posted) {
-                    recordMidiPedalState(posted, state: state)
-                    appendEvent(
-                        posted, offset: 0, rendered: &rendered, maxQueuedOffset: &maxQueuedOffset,
-                        engine: engine, left: left, right: right, scratch: scratch,
-                        eventCount: &eventCount)
-                }
+            if event == nil || offset > 0 {
+                playKeyboard(
+                    live: live, end: postedEnd, state: state, engine: engine, left: left,
+                    right: right, rendered: &rendered, maxQueuedOffset: &maxQueuedOffset,
+                    scratch: scratch, eventCount: &eventCount)
             }
             guard let event else { break }
             let head = event.pointee.head
             collect(
-                event: event, head: head, offset: offset, state: state, engine: engine,
-                left: left, right: right, rendered: &rendered, maxQueuedOffset: &maxQueuedOffset,
+                event: event, head: head, offset: offset, live: live, postedEnd: postedEnd,
+                state: state, engine: engine, left: left, right: right, rendered: &rendered,
+                maxQueuedOffset: &maxQueuedOffset,
                 scratch: scratch, eventCount: &eventCount, eventListOffset: eventListOffset,
                 packetWordsOffset: packetWordsOffset)
             cursor = UnsafePointer(head.next)
@@ -1173,11 +1165,69 @@ public final class PianoAudioUnit: AUAudioUnit {
         }
     }
 
+    /// Plays what the plugin's own keyboard has posted; nothing, if that is done
+    /// already. It comes after the pedals the host moved and its events for the
+    /// first frame, so a key that went down before sostenuto, but in the same
+    /// render, is not caught by it. Only a host's panic comes after the keys.
+    @inline(__always)
+    private static func playKeyboard(
+        live: UnsafeMutablePointer<pe_live_engine>,
+        end: UInt32,
+        state: UnsafeMutablePointer<pe_render_state>,
+        engine: OpaquePointer,
+        left: UnsafeMutablePointer<Float>,
+        right: UnsafeMutablePointer<Float>,
+        rendered: inout AUAudioFrameCount,
+        maxQueuedOffset: inout AUAudioFrameCount,
+        scratch: UnsafeMutablePointer<pe_timed_event_t>,
+        eventCount: inout Int
+    ) {
+        var posted = pe_event_t()
+        while pe_live_take(live, end, &posted) {
+            recordMidiPedalState(posted, state: state)
+            appendEvent(
+                posted, offset: 0, rendered: &rendered, maxQueuedOffset: &maxQueuedOffset,
+                engine: engine, left: left, right: right, scratch: scratch,
+                eventCount: &eventCount)
+        }
+    }
+
+    @inline(__always)
+    private static func collectMIDI(
+        _ peEvent: pe_event_t,
+        offset: AUAudioFrameCount,
+        live: UnsafeMutablePointer<pe_live_engine>,
+        postedEnd: UInt32,
+        state: UnsafeMutablePointer<pe_render_state>,
+        engine: OpaquePointer,
+        left: UnsafeMutablePointer<Float>,
+        right: UnsafeMutablePointer<Float>,
+        rendered: inout AUAudioFrameCount,
+        maxQueuedOffset: inout AUAudioFrameCount,
+        scratch: UnsafeMutablePointer<pe_timed_event_t>,
+        eventCount: inout Int
+    ) {
+        if peEvent.kind == MIDITranslation.Kind.allNotesOff
+            || peEvent.kind == MIDITranslation.Kind.allSoundOff
+        {
+            playKeyboard(
+                live: live, end: postedEnd, state: state, engine: engine, left: left, right: right,
+                rendered: &rendered, maxQueuedOffset: &maxQueuedOffset, scratch: scratch,
+                eventCount: &eventCount)
+        }
+        recordMidiPedalState(peEvent, state: state)
+        appendEvent(
+            peEvent, offset: offset, rendered: &rendered, maxQueuedOffset: &maxQueuedOffset,
+            engine: engine, left: left, right: right, scratch: scratch, eventCount: &eventCount)
+    }
+
     @inline(__always)
     private static func collect(
         event: UnsafePointer<AURenderEvent>,
         head: AURenderEventHeader,
         offset: AUAudioFrameCount,
+        live: UnsafeMutablePointer<pe_live_engine>,
+        postedEnd: UInt32,
         state: UnsafeMutablePointer<pe_render_state>,
         engine: OpaquePointer,
         left: UnsafeMutablePointer<Float>,
@@ -1217,11 +1267,10 @@ public final class PianoAudioUnit: AUAudioUnit {
                 statusByte: midi.data.0, d1: midi.data.1,
                 d2: midi.length >= 3 ? midi.data.2 : 0
             ) {
-                recordMidiPedalState($0, state: state)
-                appendEvent(
-                    $0, offset: offset, rendered: &rendered,
-                    maxQueuedOffset: &maxQueuedOffset, engine: engine, left: left, right: right,
-                    scratch: scratch, eventCount: &eventCount)
+                collectMIDI(
+                    $0, offset: offset, live: live, postedEnd: postedEnd, state: state,
+                    engine: engine, left: left, right: right, rendered: &rendered,
+                    maxQueuedOffset: &maxQueuedOffset, scratch: scratch, eventCount: &eventCount)
             }
 
         case .midiEventList:
@@ -1233,11 +1282,11 @@ public final class PianoAudioUnit: AUAudioUnit {
                     .advanced(by: packetWordsOffset)
                     .assumingMemoryBound(to: UInt32.self)
                 MIDITranslation.parseUMP(words, count: Int(packet.pointee.wordCount)) {
-                    recordMidiPedalState($0, state: state)
-                    appendEvent(
-                        $0, offset: offset, rendered: &rendered,
-                        maxQueuedOffset: &maxQueuedOffset, engine: engine, left: left,
-                        right: right, scratch: scratch, eventCount: &eventCount)
+                    collectMIDI(
+                        $0, offset: offset, live: live, postedEnd: postedEnd, state: state,
+                        engine: engine, left: left, right: right, rendered: &rendered,
+                        maxQueuedOffset: &maxQueuedOffset, scratch: scratch,
+                        eventCount: &eventCount)
                 }
             }
 

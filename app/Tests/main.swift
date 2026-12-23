@@ -62,6 +62,15 @@ final class Player {
         pending.append(event)
     }
 
+    /// The same as a universal MIDI packet.
+    func ump(_ status: UInt8, _ d1: UInt8, _ d2: UInt8) {
+        var event = AURenderEvent()
+        event.MIDIEventsList.eventSampleTime = AUEventSampleTime(time)
+        event.MIDIEventsList.eventType = .midiEventList
+        withEventList(status, d1, d2) { event.MIDIEventsList.eventList = $0.pointee }
+        pending.append(event)
+    }
+
     func parameter(_ address: AUParameterAddress, _ value: Float) {
         var event = AURenderEvent()
         event.parameter.eventSampleTime = AUEventSampleTime(time)
@@ -465,6 +474,20 @@ func the_plugin_view_plays_in_order() throws {
         check(caught > 0.001, "sostenuto \(way), then a release: \(db(caught)) dBFS")
         controller.panic()
         player.render()
+    }
+
+    // The host's panic is for a key played before it, too.
+    for cc: UInt8 in [120, 123] {
+        for (form, send) in [("bytes", player.midi), ("UMP", player.ump)] {
+            controller.noteOn(key: 48, velocity: 100)
+            player.render(seconds: 0.2)
+            controller.noteOff(key: 48)
+            check(left() < 0.001, "a key and its release, before CC \(cc)")
+            controller.noteOn(key: 48, velocity: 100)
+            send(0xB0, cc, 0)
+            let after = left()
+            check(after < 0.001, "a key, then CC \(cc) in \(form): \(db(after)) dBFS")
+        }
     }
 
     // No render for as long as it takes to work the slider a lot.
