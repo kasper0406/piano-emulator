@@ -908,6 +908,10 @@ pub const MAX_FALSE_BEAT_HZ: f32 = 3.0;
 ///
 /// A row over it is **played at the bound, not refused**: presets written before
 /// the bound carry such rows and still have to load.
+///
+/// It bounds the split string, not every mode the split drives: with a group far
+/// more lossy and more detuned than any shipped one, a sibling can still end the
+/// partial sharp, 40 dB down.
 pub const MAX_FALSE_BEAT_CENTS: f32 = 10.0;
 pub const MIN_FALSE_BEAT_DB: f32 = -40.0;
 pub const MAX_FALSE_BEAT_DB: f32 = 0.0;
