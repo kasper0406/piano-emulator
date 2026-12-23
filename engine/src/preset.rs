@@ -1162,7 +1162,8 @@ pub struct BodyMode {
     pub hz: f32,
     #[serde(serialize_with = "short::scalar")]
     pub q: f32,
-    /// Peak gain relative to the board's drive signal.
+    /// Peak gain relative to the board's drive signal. With `open_plate`, the mode's weight
+    /// in the ring after the blow, before the ring's own band (`DECISIONS.md` 660).
     #[serde(serialize_with = "short::scalar")]
     pub gain: f32,
 }
