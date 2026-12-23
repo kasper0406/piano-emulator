@@ -182,3 +182,70 @@ fn a_level_at_the_first_frame_is_there_before_the_first_note() {
         }
     }
 }
+
+/// More events than the timeline holds do not push a waiting note out ahead of
+/// its latency, when they are controllers repeating the value they have.
+#[test]
+fn a_flood_of_unchanged_controllers_does_not_bring_a_note_forward() {
+    let still = [
+        event(pe_event_kind::PE_EVENT_SUSTAIN, 0, 0, 0.0),
+        event(pe_event_kind::PE_EVENT_SOSTENUTO, 0, 0, 0.0),
+        event(pe_event_kind::PE_EVENT_UNA_CORDA, 0, 0, 0.0),
+        event(pe_event_kind::PE_EVENT_OUTPUT_LEVEL, 0, 0, 0.0),
+    ];
+    for rate in [44_100.0, 96_000.0] {
+        let engine = pe_create(rate, 512);
+        let fresh = |events: &[pe_event_t], direct: bool, buffer: usize| unsafe {
+            pe_reset(engine);
+            let mut timed = Vec::new();
+            for &event in events {
+                if direct {
+                    pe_event(engine, event);
+                } else {
+                    timed.push((0, event));
+                }
+            }
+            play(engine, &timed, 2000, &[buffer])
+        };
+        let alone = fresh(&[note(60)], false, 512);
+        // One controller over and over, and all of them by turns.
+        for controllers in [&still[..1], &still[..]] {
+            let flood = controllers.iter().cycle().take(4 * 8193).copied();
+            let events: Vec<pe_event_t> = std::iter::once(note(60)).chain(flood).collect();
+            for (direct, buffer) in [(false, 512), (false, 64), (true, 512)] {
+                assert!(
+                    fresh(&events, direct, buffer) == alone,
+                    "{rate} Hz, {} controllers, pe_event: {direct}, {buffer} frames",
+                    controllers.len()
+                );
+            }
+        }
+        unsafe { pe_destroy(engine) };
+    }
+}
+
+/// A pedal pressed again after an all-off at the same moment is not a repeat:
+/// the all-off let it up.
+#[test]
+fn a_pedal_pressed_again_after_an_all_off_of_the_same_frame_is_down() {
+    let down = event(pe_event_kind::PE_EVENT_SUSTAIN, 0, 0, 1.0);
+    let off = event(pe_event_kind::PE_EVENT_ALL_OFF, 0, 0, 0.0);
+    let release = event(pe_event_kind::PE_EVENT_NOTE_OFF, 60, 64, 0.0);
+    for rate in [44_100.0, 48_000.0, 96_000.0] {
+        let engine = pe_create(rate, 512);
+        let after = |first: &[pe_event_t]| unsafe {
+            pe_reset(engine);
+            let mut events: Vec<_> = first.iter().map(|&e| (0, e)).collect();
+            events.extend([(0, note(60)), (4000, release)]);
+            play(engine, &events, 30_000, &[512])
+        };
+        // The held string against the damped one: the end of the render tells.
+        let end = |first: &[pe_event_t]| {
+            after(first)[24_000..].iter().map(|v| v * v).sum::<f32>().sqrt()
+        };
+        let (again, once, up) = (end(&[down, off, down]), end(&[off, down]), end(&[off]));
+        assert!((again / once - 1.0).abs() < 0.01, "{rate} Hz: {again} for {once}");
+        assert!(up < 0.1 * once, "the damper made no difference: {up}, {once}");
+        unsafe { pe_destroy(engine) };
+    }
+}
