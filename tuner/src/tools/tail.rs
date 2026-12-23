@@ -298,7 +298,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let detail: Option<u8> = flag("--key").and_then(|v| v.parse().ok());
     let out: Option<PathBuf> = flag("--out").map(PathBuf::from);
     let passes: usize = flag("--passes").and_then(|v| v.parse().ok()).unwrap_or(0);
-    let sfz = data.join("SalamanderGrandPiano-V3+20200602.sfz");
+    let sfz = piano_tuner::adapter::instrument_path(&data)?;
     if !sfz.exists() {
         eprintln!("the reference piano is not here: {}", sfz.display());
         std::process::exit(2);
