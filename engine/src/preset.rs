@@ -243,7 +243,8 @@ pub struct Voicing {
     pub strike_direction: Option<StrikeDirection>,
     /// The virtual microphone pair the instrument is heard through.
     ///
-    /// Absent — the default — is the pan-pot, bit for bit. See [`MicVoicing`] and `soundboard::Mics`.
+    /// Absent — the default — is the pan-pot, bit for bit. See [`MicVoicing`]
+    /// and `soundboard::Mics`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mics: Option<MicVoicing>,
     /// One-way bass longitudinal mode coupling gain (`<= A3`, `PHYSICS.md` §1).
@@ -466,16 +467,12 @@ pub struct ModalBand {
 /// into the plane parallel to it.
 ///
 /// It is not a second velocity law on the note's loudness: it moves a component
-/// that starts 27.6 dB down. What it changes is the **mixture** `V^-1 u` — the one thing §7.3 proved a velocity-independent
-/// direction cannot change.
+/// that starts 27.6 dB down. What it changes is the **mixture** `V^-1 u` — the one
+/// thing §7.3 proved a velocity-independent direction cannot change.
 ///
 /// Both fields zero is the fitted, velocity-independent strike vector at
-/// every velocity, bit for bit; that is the neutrality contract, and it is what
-/// `presets/default.toml` and `presets/salamander-c5.toml` both get by leaving
-/// the section out.
-///
-/// Nothing here can be fitted yet — `docs/history/FUNDAMENTALS.md` §7.7's last row is the
-/// estimator that would do it, and it is the next milestone.
+/// every velocity, bit for bit; that is the neutrality contract, and a preset
+/// that leaves the section out gets the same.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StrikeDirection {

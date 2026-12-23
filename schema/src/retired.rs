@@ -59,19 +59,15 @@ fn drop_retired(file: &mut Table) -> Result<bool, ReadError> {
                     .into(),
             ));
         }
-        for name in UNREAD {
-            dropped |= board.remove(name).is_some();
-        }
+        dropped |= drop_unread(board, UNREAD);
         if let Some(early) = board.get_mut("early_reflections").and_then(Value::as_table_mut) {
-            for name in UNREAD_EARLY_REFLECTIONS {
-                dropped |= early.remove(name).is_some();
-            }
+            drop_unread(early, UNREAD_EARLY_REFLECTIONS);
             if let Some(name) = early.keys().next() {
                 return Err(ReadError::Retired(format!(
                     "unknown field `{name}` in [soundboard.early_reflections]"
                 )));
             }
-            board.remove("early_reflections");
+            dropped |= board.remove("early_reflections").is_some();
         }
         dropped |= drop_constant(board, "soundboard", "board_mix", 1.0)?;
     }
@@ -83,6 +79,13 @@ fn drop_retired(file: &mut Table) -> Result<bool, ReadError> {
         dropped |= drop_constant(direction, "voicing.strike_direction", "share_tilt", 0.0)?;
     }
     Ok(dropped)
+}
+
+fn drop_unread(table: &mut Table, names: [&str; 4]) -> bool {
+    let before = table.len();
+    // `lid_scale.x = 1.0` was never one of these.
+    table.retain(|name, value| value.is_table() || !names.contains(&name));
+    table.len() < before
 }
 
 fn drop_constant(
@@ -212,6 +215,7 @@ plate_mix = 0.88
             ("board_level = 1.44", "board_levle = 1.44"),
             ("lid_scale = 1.0", "lid_scael = 1.0"),
             ("plate_mix = 0.88", "plate_mix = 0.88\nmix = 0.46"),
+            ("lid_scale = 1.0", "lid_scale.x = 1.0"),
         ] {
             for text in [NOW, BEFORE] {
                 let edited = text.replace(is, typo);
@@ -219,7 +223,7 @@ plate_mix = 0.88
                     continue;
                 }
                 let said = refusal(&edited);
-                let name = typo.lines().last().unwrap().split(" = ").next().unwrap();
+                let name = typo.lines().last().unwrap().split([' ', '.']).next().unwrap();
                 assert!(said.contains(&format!("unknown field `{name}`")), "{typo}: {said}");
             }
         }

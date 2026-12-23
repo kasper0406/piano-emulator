@@ -871,7 +871,7 @@ from the shipped values: {value:.3}"
         let knobs = if joint { BAND_KNOBS } else { MODAL_KNOBS };
         if joint {
             println!(
-                "\nband: the board's mode-controlled band and the two trims together, \
+                "\nband: the board's mode-controlled band and the width together, \
 geometry held"
             );
         } else {
