@@ -133,6 +133,8 @@ fn line(preset: &Preset, keys: std::ops::RangeInclusive<u8>, vel: u16) -> Vec<[V
     let mut events = Vec::new();
     for (i, key) in keys.clone().enumerate() {
         let t = i as f32;
+        // The top octave has no dampers: what still rings goes with the board.
+        events.push(RenderEvent::new(t, Event::AllSoundOff));
         events.push(RenderEvent::new(t, Event::NoteOn { key, vel }));
         events.push(RenderEvent::new(t + 0.6, Event::NoteOff { key, vel: 64 }));
     }
