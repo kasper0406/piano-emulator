@@ -187,10 +187,9 @@ impl Description {
 /// bus, soundboard and master chain, and nothing else.
 ///
 /// The velocities climb to 104 at C6, and C7 is struck at 88 because the
-/// hammer's contact integration amplifies rounding on hard treble strikes: from
-/// about `v100` at C7 a relative change of 1e-6 in hammer speed moves the force
-/// pulse by up to 18 % of its peak, so no two platforms agree on those strikes
-/// (`DECISIONS.md` 601).
+/// hammer's contact integration used to amplify rounding on harder treble
+/// strikes (`DECISIONS.md` 601). It no longer does (635), so a harder C7 can be
+/// pinned the next time the references are regenerated.
 fn probe(preset: &Preset) -> (Vec<f32>, Vec<f32>) {
     let events: Vec<RenderEvent> = [21u8, 33, 45, 57, 60, 64, 67, 72, 84, 96]
         .into_iter()

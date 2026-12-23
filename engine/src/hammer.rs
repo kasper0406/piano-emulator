@@ -50,7 +50,7 @@ pub const MAX_HAMMER_SPEED: f32 = 25.0;
 /// spring is the fastest thing in the instrument (~20 krad/s at a fortissimo
 /// C8) and needs several steps per cycle; it also sets the resolution of the
 /// reflection delay line, which is only 1.6 audio samples long at the top of
-/// the compass. A note-on costs 6-60 us of the audio thread's budget.
+/// the compass. A note-on costs 5-130 us of the audio thread's budget.
 const OVERSAMPLE: usize = 8;
 
 /// Largest delayed-reflection loop gain `k_felt t_ref / 2Z` the contact model
@@ -271,6 +271,7 @@ impl Hammer {
         };
         let m = self.params.mass;
         let p = self.params.exponent;
+        let hysteresis = self.params.hysteresis;
         let met = if self.una_corda {
             (self.params.strings - 1.0).max(1.0)
         } else {
@@ -298,7 +299,6 @@ impl Hammer {
         let mut x = 0.0f32;
         let mut y = 0.0f32;
         let mut v = velocity;
-        let mut compression_rate = v;
         let mut touched = false;
 
         self.history.fill(0.0);
@@ -308,21 +308,23 @@ impl Hammer {
             let mut separated = false;
             for _ in 0..OVERSAMPLE {
                 let c = x - y;
-                // Hysteresis may not pull the felt into tension, hence the max.
-                let f = if c > 0.0 {
-                    let hysteresis =
-                        (1.0 + self.params.hysteresis * compression_rate)
-                            .clamp(0.0, MAX_HYSTERESIS_FACTOR);
-                    k * c.powf(p) * hysteresis
-                } else {
-                    0.0
-                };
-                touched |= f > 0.0;
-                acc += f;
-
                 // What the string pushes back with: the inverted reflection on
                 // its way home, plus the stiffness standing in for the rest of it.
                 let string_reaction = delayed * self.history[read] + string_stiffness * y;
+
+                // The force sets the rate it depends on, `dc/dt = v - (F -
+                // reaction) / 2Z`, so the two are solved together. Taking the
+                // rate from the substep before closes that loop one step late
+                // with a gain of `felt lambda / 2Z`; past 1, on a hard treble
+                // strike, the force then alternates however short the step.
+                let felt = if c > 0.0 { k * c.powf(p) } else { 0.0 };
+                let resistance = two_z + felt * hysteresis;
+                let compression_rate = (two_z * v + string_reaction - felt) / resistance;
+                // Hysteresis may not pull the felt into tension, hence the zero.
+                let f = felt * (1.0 + hysteresis * compression_rate).clamp(0.0, MAX_HYSTERESIS_FACTOR);
+                touched |= f > 0.0;
+                acc += f;
+
                 self.history[read] = f;
                 read += 1;
                 if read == self.history.len() {
@@ -333,10 +335,12 @@ impl Hammer {
                 // stiffness dF/dc = p F / c passes 1e6 N/m at a hard treble
                 // strike, so solving the step for y instead of stepping it
                 // explicitly is what keeps the integration bounded without
-                // paying for 100x oversampling.
-                let felt_stiffness = if c > 0.0 { p * f / c } else { 0.0 };
+                // paying for 100x oversampling. The felt's own loss takes up
+                // part of that stiffness, as it does of the force (not when the
+                // factor is at its ceiling; ignored, it is 0.04 % of the peak).
+                let felt_stiffness =
+                    if c > 0.0 { p * f * two_z / (c * resistance) } else { 0.0 };
                 let contact_velocity = (f - string_reaction) / (two_z + felt_stiffness * dt);
-                compression_rate = v - contact_velocity;
                 v -= f / m * dt;
                 x += v * dt;
                 y += contact_velocity * dt;
@@ -546,6 +550,36 @@ mod tests {
                     "key {key} vel {vel}: impulse {impulse} vs m v {}",
                     m * v
                 );
+            }
+        }
+    }
+
+    /// The pulse is a smooth function of the hammer's speed: a change in its
+    /// last digits does not show in the force, and a harder strike never peaks
+    /// lower.
+    #[test]
+    fn a_strike_does_not_depend_on_the_last_digits_of_its_speed() {
+        for key in LOWEST_KEY..=HIGHEST_KEY {
+            let mut h = hammer_for(key);
+            for una_corda in [false, true] {
+                h.set_una_corda(una_corda);
+                let mut softer = 0.0;
+                for vel in 1..=127u16 {
+                    let speed = h.params().hammer_velocity(vel);
+                    h.strike(speed);
+                    let (pulse, top) = (h.pulse().to_vec(), peak(&h));
+                    let at = format!("key {key} vel {vel} una corda {una_corda}");
+                    assert!(top > softer, "{at}: peak {top} N after {softer} N");
+                    softer = top;
+                    if vel % 3 == 1 {
+                        h.strike(speed * (1.0 + 1e-6));
+                        for n in 0..pulse.len().max(h.pulse().len()) {
+                            let f = |p: &[f32]| p.get(n).copied().unwrap_or(0.0);
+                            let moved = (f(h.pulse()) - f(&pulse)).abs() / top;
+                            assert!(moved < 1e-3, "{at}: sample {n} moved {moved} of the peak");
+                        }
+                    }
+                }
             }
         }
     }

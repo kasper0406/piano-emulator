@@ -80,7 +80,6 @@ use piano_tuner::estimate::directivity::{
 use piano_tuner::estimate::duplex::{DuplexConfig, DUPLEX_LEVEL_OFFSET_DB};
 use piano_tuner::estimate::hammer::{
     fit_hammer, fit_velocity_map, ContactConfig, FeltParams, HammerConfig, LayerSpectrum,
-    SpectrumWeighting,
 };
 use piano_tuner::estimate::motion::{
     fit_false_beat, fit_strike_direction, strike_direction_for, MotionConfig, SwingLine,
@@ -362,8 +361,6 @@ struct Truth {
     strings: usize,
     felt: FeltParams,
     contact: ContactConfig,
-    /// Newtons on the string group to signal amplitude, for this key.
-    gain: f64,
     sigma0: f64,
     sigma1: f64,
     horizontal_gain: f64,
@@ -398,13 +395,6 @@ impl Truth {
                 ..ContactConfig::default()
             }
             .for_note(f0, strike, strings as f64, f64::from(n.impedance[i])),
-            // Mode `k` of the string reaches the bridge with gain
-            // `excitation_scale * bridge_gain * f0 / f0(C4)` per newton-second
-            // of hammer impulse (`string.rs`), and both polarizations are in
-            // phase at the strike, which is where an excitation spectrum is
-            // read.
-            gain: f64::from(v.excitation_scale) * f64::from(n.bridge_gain[i]) * f0 / 261.6256
-                * (1.0 + horizontal_gain),
             sigma0: f64::from(n.sigma0[i]),
             sigma1: f64::from(n.sigma1[i]),
             horizontal_gain,
@@ -738,31 +728,16 @@ fn the_unison_detuning_comes_back() {
 
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "the fit extrapolates to the strike, and lands elsewhere on another libm"
-)]
 fn the_felt_and_the_velocity_map_come_back_from_a_velocity_ladder() {
     // One note at five velocities is the shape of a sample library's layers,
     // with the difference that here the mapping from layer to hammer speed is
     // known and can be checked.
     let preset = gate_preset();
     let chain = MasterChain::measure(&preset);
-    let key = 60u8;
-    let truth = Truth::of(&preset, key);
     let velocities: [u8; 5] = [30, 55, 80, 100, 120];
     let config = NoteConfig {
-        // An excitation spectrum is an extrapolation back to the strike from
-        // the first frame that measured the partial, so it wants the shortest
-        // window that still separates the partials. That used to be *half* of
-        // what the decays want; under the coupled construction it is the same
-        // window, because a partial is now `2N` eigenmodes and an 85 ms
-        // transform reads their moving sum rather than the partial. Measured
-        // here, at 85 / 170 / 683 ms: the felt exponent comes back **-19.9 % /
-        // -10.4 % / -28.0 %** and the fit's own residual **3.47 / 1.90 /
-        // 2.46 dB**, so the middle window is both the best answer and the one
-        // the fit itself says is best. Four seconds is likewise all a spectrum
-        // needs.
+        // The shortest window that still separates the partials, and four
+        // seconds: the layers are compared over the first third of a second.
         tracker: TrackerConfig {
             stft: StftConfig::padded(WINDOW, HOP, 1).expect("a valid transform"),
             ..TrackerConfig::default()
@@ -775,132 +750,118 @@ fn the_felt_and_the_velocity_map_come_back_from_a_velocity_ladder() {
         },
         ..NoteConfig::default()
     };
-    // Five independent layers of one note.
-    let analyses: Vec<NoteAnalysis> = velocities
-        .par_iter()
-        .map(|&vel| analyze_with(&preset, key, vel, 4.0, &config))
-        .collect();
-
-    // The strike point is taken from the sustained render of the same note, not
-    // from the ladder: it is where the hammer sits on the string, the same
-    // whatever it was struck at, and the long record measures it an order of
-    // magnitude better than four seconds at one velocity does.
-    let strike = case(key)
-        .analysis
-        .strike
-        .clone()
-        .expect("C4 has a strike position");
-    let layers: Vec<LayerSpectrum> = analyses
-        .iter()
-        .enumerate()
-        .map(|(i, analysis)| {
-            let mut layer = LayerSpectrum::from_decays(
-                i as u8,
-                &analysis.decays,
-                &strike,
-                &SpectrumWeighting::default(),
+    // A2, E3, C4, G4, C5.
+    [45u8, 52, 60, 67, 72].par_iter().for_each(|&key| {
+        let truth = Truth::of(&preset, key);
+        let analyses: Vec<NoteAnalysis> = velocities
+            .par_iter()
+            .map(|&vel| analyze_with(&preset, key, vel, 4.0, &config))
+            .collect();
+        let strike = analyses[4].strike.clone().expect("a strike position");
+        let tracks: Vec<_> = analyses.iter().map(|a| (&a.trajectories, &a.decays)).collect();
+        let mut layers = LayerSpectrum::ladder(&tracks, &strike);
+        // Out of dBFS and back into newtons.
+        for point in layers.iter_mut().flat_map(|l| &mut l.points) {
+            point.amplitude /= chain.magnitude_at(point.frequency_hz);
+        }
+        let fit = |layers: &[LayerSpectrum], range_error: f64| {
+            let config = HammerConfig { contact: truth.contact, ..HammerConfig::default() };
+            let fit = fit_hammer(layers, &config).expect("a felt fit");
+            println!(
+                "key {key}: range {:+.1} %, mass {:+.1} %, ln K {:+.2} +- {:.2}, p {:+.1} +- {:.1} % \
+                 (residual {:.2} dB, {:.2} dB between layers), speeds {:.2?}",
+                100.0 * (fit.velocities[4] / fit.velocities[0]
+                    / (truth.hammer_velocity(&preset, 120) / truth.hammer_velocity(&preset, 30))
+                    - 1.0),
+                100.0 * (fit.felt.mass / truth.felt.mass - 1.0),
+                (fit.felt.stiffness / truth.felt.stiffness).ln(),
+                fit.error.stiffness,
+                100.0 * (fit.felt.exponent / truth.felt.exponent - 1.0),
+                100.0 * fit.error.exponent / truth.felt.exponent,
+                fit.residual_db,
+                fit.shape_residual_db,
+                fit.velocities
             );
-            // Out of dBFS and back into newtons.
-            for point in &mut layer.points {
-                point.amplitude /= chain.magnitude_at(point.frequency_hz);
+            assert!(
+                (fit.felt.exponent / truth.felt.exponent - 1.0).abs() < 0.15,
+                "key {key}: p {:.3} vs {:.3}",
+                fit.felt.exponent,
+                truth.felt.exponent
+            );
+            // The mass is only bounded: it has to stay a hammer's.
+            let mass_ratio = fit.felt.mass / truth.felt.mass;
+            assert!(
+                (0.2..5.0).contains(&mass_ratio),
+                "key {key}: mass {:.5} kg vs {:.5}",
+                fit.felt.mass,
+                truth.felt.mass
+            );
+            // The absolute speeds are not determined; how they stand to each
+            // other is.
+            assert!(
+                fit.velocities.windows(2).all(|w| w[0] <= w[1]),
+                "key {key}: layer speeds are not monotone: {:?}",
+                fit.velocities
+            );
+            let range = truth.hammer_velocity(&preset, 120) / truth.hammer_velocity(&preset, 30);
+            let fitted = fit.velocities[4] / fit.velocities[0];
+            assert!(
+                (fitted / range - 1.0).abs() < range_error,
+                "key {key}: {fitted:.2} vs {range:.2}"
+            );
+            fit
+        };
+        let clean = fit(&layers, 0.15);
+
+        // Half a decibel RMS on every level.
+        let noisy = |seed: u64| {
+            let (mut state, mut layers) = (seed, layers.clone());
+            for point in layers.iter_mut().flat_map(|l| &mut l.points) {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let uniform = (state >> 33) as f64 / 2f64.powi(31) - 0.5;
+                point.amplitude *= 10f64.powf(0.5 * 12f64.sqrt() * uniform / 20.0);
             }
-            layer
-        })
-        .collect();
-
-    let fit = fit_hammer(
-        &layers,
-        &FeltParams {
-            mass: truth.felt.mass * 1.3,
-            stiffness: truth.felt.stiffness * 0.7,
-            exponent: 2.4,
-        },
-        &HammerConfig {
-            contact: truth.contact,
-            gain: Some(truth.gain),
-            ..HammerConfig::default()
-        },
-    )
-    .expect("a felt fit");
-    println!(
-        "felt: mass {:+.1} %, K {:+.1} %, p {:+.1} % (residual {:.2} dB)",
-        100.0 * (fit.felt.mass / truth.felt.mass - 1.0),
-        100.0 * (fit.felt.stiffness / truth.felt.stiffness - 1.0),
-        100.0 * (fit.felt.exponent / truth.felt.exponent - 1.0),
-        fit.residual_db
-    );
-
-    // The exponent is `TUNING.md`'s 10 %, met: it is fixed by how the pulse's
-    // shape moves from layer to layer, and a shape survives the spectral errors
-    // that a level does not. The mass and the stiffness do not survive them —
-    // `DECISIONS.md` item 84 (d).
-    assert!(
-        (fit.felt.exponent / truth.felt.exponent - 1.0).abs() < 0.15,
-        "p {:.3} vs {:.3}",
-        fit.felt.exponent,
-        truth.felt.exponent
-    );
-    // The mass is not measured here, only bounded: it comes back a factor of
-    // three light, which is a statement about the excitation spectra it was
-    // fitted from and not about the hammer. What the bound is worth is that it
-    // stays a hammer.
-    let mass_ratio = fit.felt.mass / truth.felt.mass;
-    assert!(
-        (0.2..5.0).contains(&mass_ratio),
-        "mass {:.5} kg vs {:.5}",
-        fit.felt.mass,
-        truth.felt.mass
-    );
-
-    // The layer speeds carry the same error as the felt they were fitted with,
-    // in the direction the degeneracy runs: a hammer three times too light,
-    // struck twice as fast, delivers nearly the same spectrum. What survives is
-    // the ordering — which is what a sample library needs from this fit, since
-    // its layers arrive unlabelled — and the fact that the answer stays a
-    // hammer.
-    assert!(
-        fit.velocities.windows(2).all(|w| w[0] <= w[1]),
-        "layer speeds are not monotone: {:?}",
-        fit.velocities
-    );
-    for (&vel, &fitted) in velocities.iter().zip(&fit.velocities) {
-        let expected = truth.hammer_velocity(&preset, vel);
-        println!(
-            "  MIDI {vel:>3}: {fitted:.3} m/s vs {expected:.3} ({:+.1} %)",
-            100.0 * (fitted / expected - 1.0)
+            layers
+        };
+        // The stiffness is not determined then, and the fit says so, while the
+        // error it states for the exponent is one it keeps to.
+        let once = fit(&noisy(12345), 0.15);
+        assert!(once.error.stiffness > 1.0, "key {key}: {:?}", once.error);
+        assert!(
+            (once.felt.exponent - truth.felt.exponent).abs() < 3.0 * once.error.exponent,
+            "key {key}: {once:?}"
         );
-    }
+        // Four more draws. The exponent keeps its limit. The range of the
+        // speeds scatters by 7 % RMS over all of these fits and is held to
+        // three times that and a little.
+        for seed in [1000, 2000, 3000, 4000] {
+            let again = fit(&noisy(seed), 0.25);
+            assert!(again.error.stiffness > 0.5, "key {key}: {:?}", again.error);
+        }
 
-    // ... and the two-point exponential map through them, which is what the
-    // preset stores.
-    let pairs: Vec<(u8, f64)> = velocities
-        .iter()
-        .copied()
-        .zip(fit.velocities.iter().copied())
-        .collect();
-    let map = fit_velocity_map(&pairs).expect("a velocity map");
-    let hp = preset.hammer_params(60);
-    println!(
-        "velocity map: {:.3}..{:.3} m/s vs {:.3}..{:.3}",
-        map.velocity_min, map.velocity_max, hp.velocity_min(), hp.velocity_max()
-    );
-    assert!(map.velocity_min < map.velocity_max);
-    assert!(
-        (0.05..12.0).contains(&map.velocity_min) && (0.05..12.0).contains(&map.velocity_max),
-        "velocity map {:.3}..{:.3} m/s is not a pianist's dynamic range",
-        map.velocity_min,
-        map.velocity_max
-    );
-    // A preset made of it is one the engine will play.
-    PresetBuilder::new(
-        Preset::load(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../presets/default.toml"),
+        // The two-point exponential map through the speeds, which is what the
+        // preset stores.
+        let pairs: Vec<(u8, f64)> =
+            velocities.iter().copied().zip(clean.velocities.iter().copied()).collect();
+        let map = fit_velocity_map(&pairs).expect("a velocity map");
+        assert!(map.velocity_min < map.velocity_max);
+        assert!(
+            (0.05..12.0).contains(&map.velocity_min) && (0.05..12.0).contains(&map.velocity_max),
+            "key {key}: velocity map {:.3}..{:.3} m/s is not a pianist's dynamic range",
+            map.velocity_min,
+            map.velocity_max
+        );
+        // A preset made of it is one the engine will play.
+        PresetBuilder::new(
+            Preset::load(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../presets/default.toml"),
+            )
+            .expect("the base preset"),
         )
-        .expect("the base preset"),
-    )
-    .velocity_map(map)
-    .build()
-    .expect("the velocity map makes a valid preset");
+        .velocity_map(map)
+        .build()
+        .expect("the velocity map makes a valid preset");
+    });
 }
 
 // ------------------------------------------------ the refinements of Phase E
@@ -1259,32 +1220,16 @@ fn a_known_contact_width_comes_back_and_takes_the_felt_with_it() {
     // the same comb: the taper belongs on the comb's side of the division, so
     // fitting it changes what the felt is asked to explain.
     let felt_residual = |strike: &piano_tuner::estimate::StrikeFit| {
-        let layers: Vec<LayerSpectrum> = analyses
-            .iter()
-            .enumerate()
-            .map(|(i, analysis)| {
-                let mut layer = LayerSpectrum::from_decays(
-                    i as u8,
-                    &analysis.decays,
-                    strike,
-                    &SpectrumWeighting::default(),
-                );
-                for point in &mut layer.points {
-                    point.amplitude /= chain.magnitude_at(point.frequency_hz);
-                }
-                layer
-            })
-            .collect();
+        let tracks: Vec<_> = analyses.iter().map(|a| (&a.trajectories, &a.decays)).collect();
+        let mut layers = LayerSpectrum::ladder(&tracks, strike);
+        // Out of dBFS and back into newtons.
+        for point in layers.iter_mut().flat_map(|l| &mut l.points) {
+            point.amplitude /= chain.magnitude_at(point.frequency_hz);
+        }
         fit_hammer(
             &layers,
-            &FeltParams {
-                mass: truth.felt.mass * 1.3,
-                stiffness: truth.felt.stiffness * 0.7,
-                exponent: 2.4,
-            },
             &HammerConfig {
                 contact: truth.contact,
-                gain: Some(truth.gain),
                 ..HammerConfig::default()
             },
         )
