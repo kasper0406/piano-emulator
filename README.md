@@ -362,8 +362,8 @@ piano-tuner fit          data/bitklavier-piano-bar/bitklavier-piano-bar.sfz ...
 piano-tuner tail         data/bitklavier-piano-bar presets/concert-grand-d.toml ...
 piano-tuner noise        data/bitklavier-piano-bar presets/concert-grand-d.toml ...
 piano-tuner mics         data/bitklavier-piano-bar presets/concert-grand-d.toml ...
-piano-tuner fit          data/bitklavier-piano-bar/bitklavier-piano-bar.sfz --stage presence ...   # per channel
 piano-tuner level        data/bitklavier-piano-bar presets/concert-grand-d.toml ...
+piano-tuner fit          data/bitklavier-piano-bar/bitklavier-piano-bar.sfz --stage presence ...   # per channel
 piano-tuner fit          data/bitklavier-piano-bar/bitklavier-piano-bar.sfz --stage segments ...   # last: read against the note
 piano-tuner bench        data/bitklavier-piano-bar renders/realism-grand presets/concert-grand-d.toml
 piano-tuner compass      data/bitklavier-piano-bar renders/compass-grand presets/concert-grand-d.toml
@@ -445,7 +445,7 @@ Its seventh stage, `--stage presence`, opt-in and run in place of `colour` on sa
 exists because every stage before it read the recordings on the **mono fold-down**, and the spaced
 pair Salamander was recorded with cancels partials there — C5's fundamental by 12 dB, F#3's by 18 —
 so the rows put those holes into the source: C5's partials 2-4 stood 15-22 dB too strong against
-its fundamental per channel. The stage renders every key from A1 up at velocities 40-100, reads
+its fundamental per channel. The stage renders every key from A1 up at velocities 35, 55, 75 and 95, reads
 **each channel's** power over 0-100 ms, 200-1000 ms and 1-2 s, and closes each partial's gain on the
 strike and its decay rate on what is left later, against the key's own recording (or its recorded
 neighbours, by partial number), holding each key's level where the level stage put it. What one gain
