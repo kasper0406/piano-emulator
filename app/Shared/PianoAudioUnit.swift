@@ -890,22 +890,35 @@ public final class PianoAudioUnit: AUAudioUnit {
         // replayed into a freshly allocated / swapped / reset engine).
         applyParameterChanges(
             state: state, engine: engine, scratch: scratch, eventCount: &eventCount)
-        // Then the plugin's own keyboard, so a key that went down before
-        // sostenuto, but in the same render, is not caught by it.
-        var posted = pe_event_t()
-        while pe_live_take(live, postedEnd, &posted) {
-            recordMidiPedalState(posted, state: state)
-            scratch[eventCount] = pe_timed_event_t(frame_offset: 0, event: posted)
-            eventCount += 1
-        }
 
         var rendered: AUAudioFrameCount = 0
         var maxQueuedOffset: AUAudioFrameCount = 0
         var cursor: UnsafePointer<AURenderEvent>? = events
+        var keyboardPlayed = false
 
-        while let event = cursor {
+        while true {
+            let event = cursor
+            var offset: AUAudioFrameCount = 0
+            if let event {
+                offset = eventOffset(
+                    event.pointee.head.eventSampleTime, now: now, frameCount: frameCount)
+            }
+            // The plugin's own keyboard comes after the pedals the host moved
+            // and its events for the first frame. So a key that went down before
+            // sostenuto, but in the same render, is not caught by it.
+            if !keyboardPlayed, event == nil || offset > 0 {
+                keyboardPlayed = true
+                var posted = pe_event_t()
+                while pe_live_take(live, postedEnd, &posted) {
+                    recordMidiPedalState(posted, state: state)
+                    appendEvent(
+                        posted, offset: 0, rendered: &rendered, maxQueuedOffset: &maxQueuedOffset,
+                        engine: engine, left: left, right: right, scratch: scratch,
+                        eventCount: &eventCount)
+                }
+            }
+            guard let event else { break }
             let head = event.pointee.head
-            let offset = eventOffset(head.eventSampleTime, now: now, frameCount: frameCount)
             collect(
                 event: event, head: head, offset: offset, state: state, engine: engine,
                 left: left, right: right, rendered: &rendered, maxQueuedOffset: &maxQueuedOffset,

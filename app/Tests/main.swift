@@ -39,7 +39,7 @@ final class Player {
     private let block: AUInternalRenderBlock
     private let buffer: AVAudioPCMBuffer
     private let events = UnsafeMutablePointer<AURenderEvent>.allocate(capacity: 8)
-    private var pending: [(UInt8, UInt8, UInt8)] = []
+    private var pending: [AURenderEvent] = []
     private var time = 0.0
 
     init(_ unit: PianoAudioUnit, rate: Double = 48000, frames: Int = 512) throws {
@@ -53,7 +53,23 @@ final class Player {
         buffer.frameLength = AVAudioFrameCount(frames)
     }
 
-    func midi(_ status: UInt8, _ d1: UInt8, _ d2: UInt8) { pending.append((status, d1, d2)) }
+    func midi(_ status: UInt8, _ d1: UInt8, _ d2: UInt8) {
+        var event = AURenderEvent()
+        event.MIDI.eventSampleTime = AUEventSampleTime(time)
+        event.MIDI.eventType = .MIDI
+        event.MIDI.length = 3
+        event.MIDI.data = (status, d1, d2)
+        pending.append(event)
+    }
+
+    func parameter(_ address: AUParameterAddress, _ value: Float) {
+        var event = AURenderEvent()
+        event.parameter.eventSampleTime = AUEventSampleTime(time)
+        event.parameter.eventType = .parameter
+        event.parameter.parameterAddress = address
+        event.parameter.value = value
+        pending.append(event)
+    }
 
     /// Renders one buffer and returns its peak.
     @discardableResult
@@ -70,13 +86,8 @@ final class Player {
     }
 
     func render(at stamp: UnsafePointer<AudioTimeStamp>) -> Float {
-        for (index, data) in pending.enumerated() {
-            var event = AUMIDIEvent()
-            event.eventSampleTime = AUEventSampleTime(time)
-            event.eventType = .MIDI
-            event.length = 3
-            event.data = data
-            events[index].MIDI = event
+        for (index, event) in pending.enumerated() {
+            events[index] = event
             if index > 0 { events[index - 1].head.next = events + index }
         }
         var flags = AudioUnitRenderActionFlags()
@@ -428,6 +439,8 @@ func the_plugin_view_plays_in_order() throws {
     let ways: [(String, () -> Void)] = [
         ("on screen", { controller.sostenuto = true }),
         ("by the host", { parameter(PianoParameter.sostenuto).value = 1 }),
+        ("scheduled by the host", { player.parameter(PianoParameter.sostenuto, 1) }),
+        ("by CC 66", { player.midi(0xB0, 66, 127) }),
     ]
     for (way, sostenuto) in ways {
         player.render()
