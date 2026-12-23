@@ -13,8 +13,8 @@
 //!   (`tuner/tests/melody.rs`'s own rule);
 //! * **the known gap** — the body band at 200-500 ms, `#[ignore]`d with its
 //!   distance in the reason, as `melody.rs` carries D488's — plus the guard that
-//!   *is* asserted on it: with nothing changed but the body modes damped in
-//!   0.4 s where they ring for 0.65, the board must sit further from the recording
+//!   *is* asserted on it: with nothing changed but the body modes' ring cut to
+//!   three fifths of its length, the board must sit further from the recording
 //!   there, by more than the register's own floor, so the body's decay is
 //!   pinned by a measurement and not only by numbers in the preset.
 //!
