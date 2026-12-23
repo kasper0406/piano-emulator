@@ -175,11 +175,12 @@ impl Levelled {
     /// `notes.synthesized_texture`: its level may be measured, its shape is not,
     /// and the texture stage must not read it as a recorded key's. Unless it has
     /// a split of its own in `notes.false_beat`: that list speaks for both
-    /// tables, and the texture stage clears what it names.
+    /// tables, and the texture stage clears what it names. (That stage then
+    /// counts the flat row as a measured one.)
     ///
-    /// A row a fit wrote keeps its length, which the texture and brilliance
-    /// stages read as how far up the recording was measured. The partials past
-    /// it are not levelled.
+    /// A row that is there keeps its length, which the texture and brilliance
+    /// stages read as how far up the key was fitted. The partials past it are not
+    /// levelled.
     fn lift(&mut self, key: u8, db: f64) {
         let index = usize::from(key - FIRST_KEY);
         self.lift_db[index] += db;
@@ -193,7 +194,7 @@ impl Levelled {
             named.push(key);
             named.sort_unstable();
         }
-        if row.len() < cells && (row.is_empty() || named.contains(&key)) {
+        if row.is_empty() {
             row.resize(cells, 1.0);
         }
         for cell in &mut row {
@@ -590,12 +591,14 @@ mod tests {
     fn a_key_without_a_row_reaches_its_target() {
         let mut preset = Preset::default();
         assert!(preset.notes.partial_gains.iter().all(Vec::is_empty));
-        // One fitted row, 30 of the key's 80 partials, and none at C8, whose
-        // bank is two partials long.
+        // Two rows of 30 of the key's 80 or so partials, one of them drawn, and
+        // none at C8, whose bank is two partials long.
         let fitted: Vec<f32> = (0..30).map(|k| if k % 2 == 0 { 1.2 } else { 0.8 }).collect();
         preset.notes.partial_gains = vec![Vec::new(); KEYS];
         preset.notes.partial_gains[usize::from(48 - FIRST_KEY)] = fitted.clone();
-        let wants = [(48u8, -4.0), (60, 5.0), (108, 6.0)];
+        preset.notes.partial_gains[usize::from(50 - FIRST_KEY)] = fitted.clone();
+        preset.notes.synthesized_texture = vec![50];
+        let wants = [(48u8, -4.0), (50, -4.0), (60, 5.0), (108, 6.0)];
         let keys = wants.map(|(key, _)| key);
         let target = |key: u8| wants.iter().find(|w| w.0 == key).expect("one of them").1;
         let mut levelled = Levelled::new(preset);
@@ -606,15 +609,17 @@ mod tests {
             assert!(missed.abs() < 0.3, "key {key} stops {missed:+.2} dB from its target");
         }
         let preset = &levelled.preset;
-        // The fitted row is what it was times one gain, and no longer: its
-        // length is how far the recording was measured.
-        let row = &preset.notes.partial_gains[usize::from(48 - FIRST_KEY)];
-        assert_eq!(row.len(), fitted.len());
-        for (cell, was) in row.iter().zip(&fitted) {
-            assert!((cell / row[0] - was / fitted[0]).abs() < 1e-4, "{cell} from {was}");
+        // A row that was there is what it was times one gain, and no longer:
+        // its length is how far the key was fitted.
+        for key in [48, 50] {
+            let row = &preset.notes.partial_gains[usize::from(key - FIRST_KEY)];
+            assert_eq!(row.len(), fitted.len());
+            for (cell, was) in row.iter().zip(&fitted) {
+                assert!((cell / row[0] - was / fitted[0]).abs() < 1e-4, "{cell} from {was}");
+            }
         }
         // A level is not a fitted shape: the two that had no row say so.
-        assert_eq!(preset.notes.synthesized_texture, [60, 108]);
+        assert_eq!(preset.notes.synthesized_texture, [50, 60, 108]);
     }
 
     /// A cut that drives a weak partial into the gain floor and is then taken

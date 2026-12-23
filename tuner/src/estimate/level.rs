@@ -91,7 +91,8 @@ pub const NEIGHBOUR_REACH: u8 = 9;
 ///
 /// The neighbourhood is every other key within [`NEIGHBOUR_REACH`], and what is
 /// compared against is their Theil-Sen line, so neither a compass that tilts
-/// nor another outlier among the neighbours reads as this key's departure.
+/// nor another outlier among the neighbours reads as this key's departure. NaN
+/// for a key with fewer than three of them.
 pub fn departures_db(levels: &[(u8, f64)]) -> Vec<(u8, f64)> {
     levels
         .iter()
@@ -101,7 +102,7 @@ pub fn departures_db(levels: &[(u8, f64)]) -> Vec<(u8, f64)> {
                 .filter(|&&(k, _)| k != key && k.abs_diff(key) <= NEIGHBOUR_REACH)
                 .map(|&(k, l)| (f64::from(k) - f64::from(key), l))
                 .collect();
-            (key, level - theil_sen(&near).1)
+            (key, if near.len() < 3 { f64::NAN } else { level - theil_sen(&near).1 })
         })
         .collect()
 }
@@ -597,6 +598,9 @@ mod tests {
             };
             assert!((d - want).abs() < 0.01, "key {key} departs {d:+.3}");
         }
+        // Three keys an octave apart have no neighbours, and set no limit.
+        let sparse = vec![(48, -40.0), (60, -40.0), (72, -40.0)];
+        assert!(worst_departure_db(&[sparse]).is_nan());
     }
 
     /// By its worst velocity; and a key as far over at one velocity as it is
