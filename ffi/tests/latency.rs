@@ -223,3 +223,29 @@ fn a_flood_of_unchanged_controllers_does_not_bring_a_note_forward() {
         unsafe { pe_destroy(engine) };
     }
 }
+
+/// A pedal pressed again after an all-off at the same moment is not a repeat:
+/// the all-off let it up.
+#[test]
+fn a_pedal_pressed_again_after_an_all_off_of_the_same_frame_is_down() {
+    let down = event(pe_event_kind::PE_EVENT_SUSTAIN, 0, 0, 1.0);
+    let off = event(pe_event_kind::PE_EVENT_ALL_OFF, 0, 0, 0.0);
+    let release = event(pe_event_kind::PE_EVENT_NOTE_OFF, 60, 64, 0.0);
+    for rate in [44_100.0, 48_000.0, 96_000.0] {
+        let engine = pe_create(rate, 512);
+        let after = |first: &[pe_event_t]| unsafe {
+            pe_reset(engine);
+            let mut events: Vec<_> = first.iter().map(|&e| (0, e)).collect();
+            events.extend([(0, note(60)), (4000, release)]);
+            play(engine, &events, 30_000, &[512])
+        };
+        // The held string against the damped one: the end of the render tells.
+        let end = |first: &[pe_event_t]| {
+            after(first)[24_000..].iter().map(|v| v * v).sum::<f32>().sqrt()
+        };
+        let (again, once, up) = (end(&[down, off, down]), end(&[off, down]), end(&[off]));
+        assert!((again / once - 1.0).abs() < 0.01, "{rate} Hz: {again} for {once}");
+        assert!(up < 0.1 * once, "the damper made no difference: {up}, {once}");
+        unsafe { pe_destroy(engine) };
+    }
+}
