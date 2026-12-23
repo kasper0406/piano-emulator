@@ -957,13 +957,14 @@ fn partial_modes(
         if horizontal {
             if let Some(fb) = split {
                 // This plane decays slower, so the companion ends up carrying
-                // the partial. What is bounded is where it sounds: the split,
-                // and the pull the compensation has already added back.
+                // the partial. What is bounded is therefore where it sounds:
+                // the string's own detuning, the bridge's pull and the split.
                 let tau = f64::from(std::f32::consts::TAU);
-                let pulled = compensation - c.im;
-                let bound = tau * f64::from(max_false_beat_hz(params.partial_freq(k)));
+                let hz = params.partial_freq(k);
+                let unsplit = plane_omegas[SPLIT_STRING] - c.im;
+                let highest = tau * f64::from(hz + max_false_beat_hz(hz));
                 plane_omegas[SPLIT_STRING] +=
-                    (tau * f64::from(fb.hz)).min((bound - pulled).max(0.0));
+                    (tau * f64::from(fb.hz)).min((highest - unsplit).max(0.0));
             }
         }
         let found = block_solve(&plane_omegas[..n], sigma_int, c, &mut block);

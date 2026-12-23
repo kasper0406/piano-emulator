@@ -8,8 +8,8 @@
 use std::path::PathBuf;
 
 use piano_emulator::preset::{
-    max_false_beat_hz, FalseBeat, Preset, StrikeDirection, MAX_FALSE_BEATS_PER_KEY,
-    MAX_FALSE_BEAT_DB, MAX_FALSE_BEAT_HZ, MIN_FALSE_BEAT_DB,
+    FalseBeat, Preset, StrikeDirection, MAX_FALSE_BEATS_PER_KEY, MAX_FALSE_BEAT_DB,
+    MAX_FALSE_BEAT_HZ, MIN_FALSE_BEAT_DB,
 };
 use piano_emulator::string::{PianoString, StringMode};
 use piano_emulator::types::{HIGHEST_KEY, LOWEST_KEY, NUM_KEYS};
@@ -156,25 +156,44 @@ fn no_row_the_schema_accepts_can_move_a_partials_pitch() {
     }
 }
 
+/// ... nor with the split on the sharpest string of its group, which no shipped
+/// layout has.
+#[test]
+fn a_split_on_the_sharp_string_keeps_its_pitch_too() {
+    let mut preset = Preset::default();
+    for row in &mut preset.voicing.unison_layout {
+        row.detune.reverse();
+    }
+    preset.notes.detune_cents[26] = 12.0;
+    preset.notes.false_beat = vec![Vec::new(); NUM_KEYS];
+    preset.notes.false_beat[26] = vec![FalseBeat {
+        k: 1,
+        hz: MAX_FALSE_BEAT_HZ,
+        db: -3.0,
+    }];
+    preset.validate().expect("a legal preset");
+    let over = cells_over_the_bar("default", &preset);
+    assert!(over.is_empty(), "{}", over.join("\n"));
+}
+
 /// A preset written before the bound existed still loads, unchanged, and is
-/// played at the bound.
+/// played at the bound: rows over it all sound the same.
 #[test]
 fn a_row_over_the_bound_loads_and_plays_at_the_bound() {
-    let mut old = Preset::default();
-    old.notes.false_beat = vec![Vec::new(); NUM_KEYS];
-    let row = |hz: f32| FalseBeat { k: 1, hz, db: -6.0 };
-    old.notes.false_beat[26] = vec![row(MAX_FALSE_BEAT_HZ)];
-    let loaded = Preset::from_toml(&old.to_toml()).expect("an old preset");
-    assert_eq!(loaded.notes.false_beat[26], vec![row(MAX_FALSE_BEAT_HZ)]);
-
-    let mut held = old.clone();
-    let bound = max_false_beat_hz(old.string_params(47).partial_freq(1));
-    assert!(bound < MAX_FALSE_BEAT_HZ);
-    held.notes.false_beat[26] = vec![row(bound)];
-    let modes = |p: &Preset| {
-        PianoString::new(p.string_params(47), &p.voicing, p.partial_shaping(47)).partial_modes(1)
+    let with_row = |hz: f32| {
+        let mut p = Preset::default();
+        p.notes.false_beat = vec![Vec::new(); NUM_KEYS];
+        p.notes.false_beat[26] = vec![FalseBeat { k: 1, hz, db: -6.0 }];
+        let loaded = Preset::from_toml(&p.to_toml()).expect("an old preset loads");
+        assert_eq!(loaded, p);
+        PianoString::new(
+            loaded.string_params(47),
+            &loaded.voicing,
+            loaded.partial_shaping(47),
+        )
+        .partial_modes(1)
     };
-    for (a, b) in modes(&loaded).iter().zip(&modes(&held)) {
+    for (a, b) in with_row(MAX_FALSE_BEAT_HZ).iter().zip(&with_row(2.0)) {
         assert_eq!((a.hz, a.sigma, a.gain_re), (b.hz, b.sigma, b.gain_re));
     }
 }

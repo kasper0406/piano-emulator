@@ -83,7 +83,7 @@ pub const MAX_FALSE_BEAT_DB: f32 = 0.0;
 /// over it loads and is played at the bound (`DECISIONS.md` 625).
 pub const MAX_FALSE_BEAT_CENTS: f32 = 10.0;
 
-/// The fastest split a fit may write on a partial at `partial_hz`, in hertz.
+/// The fastest split a fit may step to on a partial at `partial_hz`, in hertz.
 pub fn max_false_beat_hz(partial_hz: f64) -> f64 {
     let ratio = (f64::from(MAX_FALSE_BEAT_CENTS) / 1200.0).exp2();
     f64::from(MAX_FALSE_BEAT_HZ).min(partial_hz * (ratio - 1.0))

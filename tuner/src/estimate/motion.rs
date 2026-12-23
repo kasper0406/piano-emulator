@@ -716,25 +716,24 @@ impl FalseBeatLoop {
     /// and the deviation is a slow drift.
     pub const MIN_FITTED_HZ: f64 = 1.0 / (crate::motion::WINDOW_HI_S - crate::motion::WINDOW_LO_S);
 
-    /// Whether a rate is one that can be measured and played, and not a rail.
-    fn fits(hz: f64, max_hz: f64) -> bool {
-        hz > Self::MIN_FITTED_HZ && hz < max_hz
-    }
-
     /// Seeds the loop from the recording's own reading of the key.
     ///
     /// `rows` is [`fit_false_beat`]'s answer — which partials this key writes at
     /// all, and the rate each one's envelope beats at, which is where the search
     /// starts. `targets` is the same recording's [`Motion`] per partial, which
-    /// is what the search runs against.
-    pub fn new(rows: &[FalseBeat], targets: &[(u32, Motion)]) -> FalseBeatLoop {
+    /// is what the search runs against. `partial_hz` is where the preset puts
+    /// partial `k`, which is what the engine bounds its split by.
+    pub fn new(
+        rows: &[FalseBeat],
+        targets: &[(u32, Motion)],
+        partial_hz: impl Fn(u32) -> f64,
+    ) -> FalseBeatLoop {
         let states = rows
             .iter()
             .filter_map(|row| {
                 let k = u32::from(row.k);
                 let target = targets.iter().find(|(t, _)| *t == k).map(|(_, m)| *m)?;
-                let max_hz = max_false_beat_hz(target.mean_hz);
-                if !Self::fits(f64::from(row.hz), max_hz) {
+                if f64::from(row.hz) <= Self::MIN_FITTED_HZ {
                     return None;
                 }
                 Some(LoopState {
@@ -745,7 +744,7 @@ impl FalseBeatLoop {
                     hi_db: f64::from(MAX_FALSE_BEAT_DB),
                     db: f64::from(row.db),
                     hz: f64::from(row.hz),
-                    max_hz,
+                    max_hz: max_false_beat_hz(partial_hz(k)),
                     baseline_depth_db: f64::NAN,
                     baseline_cents: f64::NAN,
                     best: None,
@@ -824,10 +823,10 @@ impl FalseBeatLoop {
                 // does not describe.
                 let step = (state.target_cents / seen.floored_cents())
                     .clamp(1.0 / Self::MAX_RATE_STEP, Self::MAX_RATE_STEP);
-                // Refused, not clamped: a deviation that asks for a rate outside
-                // the range is not this mechanism's (`DECISIONS.md` 625).
+                // Refused, not clamped: a deviation that asks for a rate the
+                // engine would not play is not this mechanism's.
                 let stepped = state.hz * step;
-                if Self::fits(stepped, state.max_hz) {
+                if stepped > Self::MIN_FITTED_HZ && stepped < state.max_hz {
                     state.hz = stepped;
                 }
                 state.lo_db = (state.db - Self::REOPEN_DB).max(f64::from(MIN_FALSE_BEAT_DB));
@@ -1119,7 +1118,7 @@ mod tests {
     }
 
     fn run(seed: &[FalseBeat], targets: &[(u32, Motion)], baseline: f64, f_hz: f64) -> FalseBeatLoop {
-        let mut loops = FalseBeatLoop::new(seed, targets);
+        let mut loops = FalseBeatLoop::new(seed, targets, |k| f64::from(k) * f_hz);
         while loops.running() {
             let rendered = engine(baseline, &loops.rows(), f_hz);
             loops.observe(&rendered);
@@ -1213,16 +1212,17 @@ mod tests {
     fn a_deviation_no_split_can_make_does_not_rail_the_rate() {
         let f = 123.5;
         let mut want = motion(9.0, 0.6);
-        want.mean_hz = f;
         want.band_cents = 60.0;
         want.raw_cents = 60.0;
         want.weighted_cents = 60.0;
-        let seed = |hz| [FalseBeat { k: 1, hz, db: -6.0 }];
-        let solved = run(&seed(0.6), &[(1, want)], 0.02, f).solved();
-        assert_eq!(solved.len(), 1, "a real beat is still written");
-        assert_eq!(solved[0].hz, 0.6);
-        // An envelope already faster than any split the engine plays is not one.
-        assert!(run(&seed(1.0), &[(1, want)], 0.02, f).solved().is_empty());
+        // B2 itself beats at 0.91 Hz, faster than the engine plays there. It is
+        // still a measurement, and is written as measured.
+        for hz in [0.6, 0.91] {
+            let seed = [FalseBeat { k: 1, hz, db: -6.0 }];
+            let solved = run(&seed, &[(1, want)], 0.02, f).solved();
+            assert_eq!(solved.len(), 1, "a real beat is still written");
+            assert_eq!(solved[0].hz, hz);
+        }
     }
 
     /// Nothing the loop writes can leave the schema, whatever it is asked for.

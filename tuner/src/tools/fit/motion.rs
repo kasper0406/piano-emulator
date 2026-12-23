@@ -1646,7 +1646,11 @@ fn solve_on_the_render(
     config: &MotionConfig,
 ) -> (Vec<FalseBeat>, usize) {
     let mut probe = preset.clone();
-    let mut loops = FalseBeatLoop::new(seed, recorded);
+    let engine = piano_emulator::preset::Preset::from_toml(&preset.to_toml());
+    let params = engine.expect("the tuner's preset loads").string_params(key);
+    let mut loops = FalseBeatLoop::new(seed, recorded, |k| {
+        f64::from(params.partial_freq(k as usize))
+    });
     while loops.running() {
         set_false_beat(&mut probe, key, &loops.rows());
         let signal = render(&probe, key, REFERENCE_VELOCITY, RENDER_S);
