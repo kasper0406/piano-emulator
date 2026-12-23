@@ -1066,8 +1066,10 @@ impl Audio {
 ///
 /// The host's position, the resampler's chunk and the block grid come round to
 /// where they started, within 2352 host frames at 44.1 kHz and 256 at 96, so one
-/// cycle is run and measured. A rate whose cycle is too long to run gets both
-/// worst cases added, a few frames more. Leaves the boundary reset.
+/// cycle is run and measured. Where the ratio of the rates is not exact in
+/// binary, `rubato`'s position drifts, and after hours it can ask for its input
+/// one frame sooner: one more frame covers that. A rate whose cycle is too long to
+/// run gets both worst cases added. Leaves the boundary reset.
 fn event_latency(boundary: &mut Boundary, host_rate: f64) -> u64 {
     if matches!(boundary, Boundary::Bypass) {
         return 0;
@@ -1086,12 +1088,18 @@ fn event_latency(boundary: &mut Boundary, host_rate: f64) -> u64 {
         let free = pulled.next_multiple_of(block);
         least = least.max(free - position.ceil() as u64);
         if host % MAX_SINC_CHUNK as u64 == 0 && position % block as f64 == 0.0 {
-            latency = least;
+            latency = least + u64::from(!ratio_is_exact(host_rate));
             break;
         }
     }
     boundary.reset();
     latency
+}
+
+/// Whether the engine frames per host frame are a short binary fraction, as at
+/// 96 and 32 kHz but not at 44.1, so that the resampler steps without rounding.
+fn ratio_is_exact(host_rate: f64) -> bool {
+    (PE_ENGINE_SAMPLE_RATE as f64 / host_rate * 1024.0).fract() == 0.0
 }
 
 /// An engine, its boundary resampler and its preset. Opaque to C.
@@ -1824,7 +1832,7 @@ pub unsafe extern "C" fn pe_host_sample_rate(engine: *const pe_engine) -> f64 {
 }
 
 /// Host frames from an event's timestamp to the sound it makes, for the host's
-/// latency compensation: 0 at 48000 Hz, 249 (5.6 ms) at 44100, 510 (5.3 ms) at
+/// latency compensation: 0 at 48000 Hz, 250 (5.7 ms) at 44100, 510 (5.3 ms) at
 /// 96000.
 ///
 /// Off 48 kHz the resampler has to have rendered past the host's position, so
@@ -1928,7 +1936,8 @@ mod tests {
     }
 
     /// No event is put in audio already pulled, and some event is put in the
-    /// very next block: a constant one frame shorter would be too short.
+    /// very next block with no frame to spare: or with one, at a rate where the
+    /// resampler drifts by that much (at 44.1 kHz first after 387,047,457 frames).
     #[test]
     fn the_latency_is_the_least_that_is_safe() {
         for rate in [22_050.0, 44_100.0, 48_048.0, 88_200.0, 96_000.0, 192_000.0] {
@@ -1943,7 +1952,8 @@ mod tests {
                 assert!(frame >= free, "{rate} Hz: an event at {host} is in the past");
                 spare = spare.min(frame - free);
             }
-            assert_eq!(spare, 0, "{rate} Hz");
+            let exact = [96_000.0, 192_000.0].contains(&rate);
+            assert_eq!(spare, if exact { 0 } else { 1 }, "{rate} Hz");
         }
     }
 

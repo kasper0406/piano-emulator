@@ -583,7 +583,7 @@ double pe_host_sample_rate(const struct pe_engine *engine);
 
 /**
  * Host frames from an event's timestamp to the sound it makes, for the host's
- * latency compensation: 0 at 48000 Hz, 249 (5.6 ms) at 44100, 510 (5.3 ms) at
+ * latency compensation: 0 at 48000 Hz, 250 (5.7 ms) at 44100, 510 (5.3 ms) at
  * 96000.
  *
  * Off 48 kHz the resampler has to have rendered past the host's position, so

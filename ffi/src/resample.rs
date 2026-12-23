@@ -47,7 +47,7 @@ pub const OVERSAMPLING: usize = 256;
 /// it is event latency: small, but not so small that `rubato`'s per-call history
 /// copy shows up next to the filter itself.
 const MIN_SINC_CHUNK: usize = 16;
-pub const MAX_SINC_CHUNK: usize = 16;
+pub(super) const MAX_SINC_CHUNK: usize = 16;
 
 /// A source of engine audio: `Engine::process`, or a test signal.
 pub trait Source {
