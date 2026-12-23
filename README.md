@@ -787,7 +787,7 @@ polyphase sinc runs instead: folded energy below **−104 dB**, transients moved
 by a pure delay of under one engine sample, and 0.7-1.3 % of one core against
 the engine's own 31-40 %. Events are later than the signal: the filter reads
 ahead, so off 48 kHz each timed one sounds a constant `pe_latency_frames` after
-its timestamp (5.7 ms at 44.1 kHz, 5.5 at 96), for the host to compensate
+its timestamp (5.6 ms at 44.1 kHz, 5.3 at 96), for the host to compensate
 (`DECISIONS.md` 606).
 
 **The harness.** `ffi/harness/render.c` is 570 lines of C that loads a preset,

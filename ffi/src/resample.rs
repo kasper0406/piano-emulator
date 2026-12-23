@@ -18,9 +18,9 @@
 //! look-ahead does not delay the *signal*: it pulls further ahead instead. But
 //! the engine then runs `sinc_len/2` engine frames (2.7 ms) and more ahead of
 //! the host clock, and an event cannot be played in audio that already exists.
-//! [`Boundary::max_lead_frames`] is the most it can be ahead; the ABI schedules
-//! every timed event behind the host by a constant made from it and reports that
-//! as latency (`pe_latency_frames`, `DECISIONS.md` 606).
+//! The ABI schedules every timed event behind the host by the least constant that
+//! avoids it, and reports that as latency (`pe_latency_frames`, `DECISIONS.md`
+//! 606).
 
 use piano_emulator::SAMPLE_RATE;
 use rubato::{
@@ -47,7 +47,7 @@ pub const OVERSAMPLING: usize = 256;
 /// it is event latency: small, but not so small that `rubato`'s per-call history
 /// copy shows up next to the filter itself.
 const MIN_SINC_CHUNK: usize = 16;
-const MAX_SINC_CHUNK: usize = 16;
+pub const MAX_SINC_CHUNK: usize = 16;
 
 /// A source of engine audio: `Engine::process`, or a test signal.
 pub trait Source {

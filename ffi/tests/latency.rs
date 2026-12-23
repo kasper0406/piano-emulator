@@ -61,7 +61,7 @@ fn onset(out: &[f32]) -> f64 {
 #[test]
 fn the_reported_latency_is_a_property_of_the_host_rate() {
     assert_eq!(unsafe { pe_latency_frames(std::ptr::null()) }, 0);
-    for (rate, frames) in [(44_100.0, 251), (48_000.0, 0), (96_000.0, 528)] {
+    for (rate, frames) in [(44_100.0, 249), (48_000.0, 0), (96_000.0, 510)] {
         for max_frames in [32, 4096] {
             unsafe {
                 let engine = pe_create(rate, max_frames);

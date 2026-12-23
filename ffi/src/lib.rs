@@ -53,7 +53,7 @@ use piano_emulator::engine::{Engine, EventSender};
 use piano_emulator::preset::Preset;
 use piano_emulator::types::FlushToZero;
 use piano_emulator::{Event, PedalEvent, BLOCK};
-use resample::Boundary;
+use resample::{Boundary, MAX_SINC_CHUNK};
 use std::cell::UnsafeCell;
 use std::ffi::{c_char, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -1059,19 +1059,39 @@ impl Audio {
     }
 }
 
-/// Engine frames a timed event is scheduled behind its host timestamp.
+/// Engine frames a timed event is scheduled behind its host timestamp: the least
+/// that never puts an event, moved back to the start of its block, in audio the
+/// boundary has already pulled. Onsets fall `(-BLOCK, 0]` engine frames from
+/// timestamp + latency, the spread the bypass has about no latency at all.
 ///
-/// The boundary may have pulled `max_lead_frames` past the host's position, and
-/// an event moves back to the start of its block. With both added no event falls
-/// in audio already pulled, at any rate; where the two worst cases cannot meet it
-/// is a few frames more than needed (2 at 44.1 kHz, 9 at 96). Onsets fall
-/// `(-BLOCK, 0]` engine frames from timestamp + latency, the spread the bypass
-/// has about no latency at all.
-fn event_latency(boundary: &Boundary) -> u64 {
-    match boundary {
-        Boundary::Bypass => 0,
-        Boundary::Sinc(_) => (boundary.max_lead_frames() + BLOCK - 1) as u64,
+/// The host's position, the resampler's chunk and the block grid come round to
+/// where they started, within 2352 host frames at 44.1 kHz and 256 at 96, so one
+/// cycle is run and measured. A rate whose cycle is too long to run gets both
+/// worst cases added, a few frames more. Leaves the boundary reset.
+fn event_latency(boundary: &mut Boundary, host_rate: f64) -> u64 {
+    if matches!(boundary, Boundary::Bypass) {
+        return 0;
     }
+    let block = BLOCK as u64;
+    let mut latency = (boundary.max_lead_frames() + BLOCK - 1) as u64;
+    let (mut pulled, mut least) = (0u64, 0u64);
+    for host in 1..=16_384u64 {
+        let mut count = |l: &mut [f32], r: &mut [f32]| {
+            l.fill(0.0);
+            r.fill(0.0);
+            pulled += l.len() as u64;
+        };
+        boundary.render(&mut count, &mut [0.0], &mut [0.0]);
+        let position = host as f64 * PE_ENGINE_SAMPLE_RATE as f64 / host_rate;
+        let free = pulled.next_multiple_of(block);
+        least = least.max(free - position.ceil() as u64);
+        if host % MAX_SINC_CHUNK as u64 == 0 && position % block as f64 == 0.0 {
+            latency = least;
+            break;
+        }
+    }
+    boundary.reset();
+    latency
 }
 
 /// An engine, its boundary resampler and its preset. Opaque to C.
@@ -1107,9 +1127,9 @@ const MAX_HOST_RATE: f64 = 768_000.0;
 
 impl pe_engine {
     fn build(preset: Preset, toml: String, host_sample_rate: f64, max_frames: u32) -> Option<Self> {
-        let boundary = Boundary::new(host_sample_rate, max_frames)?;
+        let mut boundary = Boundary::new(host_sample_rate, max_frames)?;
         let bypassed = matches!(boundary, Boundary::Bypass);
-        let latency = event_latency(&boundary);
+        let latency = event_latency(&mut boundary, host_sample_rate);
         let latency_frames =
             (latency as f64 * host_sample_rate / PE_ENGINE_SAMPLE_RATE as f64).ceil() as u32;
         let (engine, sender) = Engine::new(&preset);
@@ -1804,7 +1824,7 @@ pub unsafe extern "C" fn pe_host_sample_rate(engine: *const pe_engine) -> f64 {
 }
 
 /// Host frames from an event's timestamp to the sound it makes, for the host's
-/// latency compensation: 0 at 48000 Hz, 251 (5.7 ms) at 44100, 528 (5.5 ms) at
+/// latency compensation: 0 at 48000 Hz, 249 (5.6 ms) at 44100, 510 (5.3 ms) at
 /// 96000.
 ///
 /// Off 48 kHz the resampler has to have rendered past the host's position, so
@@ -1904,6 +1924,26 @@ mod tests {
                 assert_eq!(audio.host_to_engine_ceil(k * host), k * engine, "{rate} Hz");
             }
             unsafe { pe_destroy(handle) };
+        }
+    }
+
+    /// No event is put in audio already pulled, and some event is put in the
+    /// very next block: a constant one frame shorter would be too short.
+    #[test]
+    fn the_latency_is_the_least_that_is_safe() {
+        for rate in [22_050.0, 44_100.0, 48_048.0, 88_200.0, 96_000.0, 192_000.0] {
+            let mut boundary = Boundary::new(rate, 512).unwrap();
+            let latency = event_latency(&mut boundary, rate);
+            let (mut pulled, mut spare) = (0u64, u64::MAX);
+            for host in 1..=40_000u64 {
+                let mut count = |l: &mut [f32], _: &mut [f32]| pulled += l.len() as u64;
+                boundary.render(&mut count, &mut [0.0], &mut [0.0]);
+                let frame = (host * 48_000).div_ceil(rate as u64) + latency;
+                let free = pulled.next_multiple_of(BLOCK as u64);
+                assert!(frame >= free, "{rate} Hz: an event at {host} is in the past");
+                spare = spare.min(frame - free);
+            }
+            assert_eq!(spare, 0, "{rate} Hz");
         }
     }
 

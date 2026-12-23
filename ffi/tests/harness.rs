@@ -285,16 +285,17 @@ fn the_c_harness_sets_the_output_level_the_cli_sets() {
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
-/// Reset All Controllers lifts the pedals in C as it does in `midi.rs`: a note
-/// held by the pedal alone, in a file whose pedal only CC 121 lifts.
+/// Reset All Controllers lifts all three pedals in C as it does in `midi.rs`: a
+/// note held by the first two alone, and one struck afterwards without the third.
 #[test]
 fn the_c_harness_lifts_the_pedals_on_cc_121_as_the_file_reader_does() {
     let scratch = scratch("cc121");
     let binary = build_harness(&scratch);
     #[rustfmt::skip]
     let track = [
-        0, 0xb0, 64, 127, 0, 0x90, 60, 100, 0x60, 0x80, 60, 64, // pedal, C4 on, C4 off
-        0x81, 0x40, 0xb0, 121, 0, 0, 0xff, 0x2f, 0,
+        0, 0x90, 60, 100, 0, 0xb0, 64, 127, 0, 66, 127, 0, 67, 127, // C4, three pedals
+        0x60, 0x80, 60, 64, 0x81, 0x40, 0xb0, 121, 0, // C4 off, and the reset at 1.5 s
+        0x82, 0x40, 0x90, 64, 100, 0, 0xff, 0x2f, 0,
     ];
     let mut file = b"MThd\0\0\0\x06\0\0\0\x01\0\x60MTrk\0\0\0".to_vec();
     file.push(track.len() as u8);
@@ -313,7 +314,7 @@ fn the_c_harness_lifts_the_pedals_on_cc_121_as_the_file_reader_does() {
     );
     let reference: Vec<f32> = l.iter().zip(&r).flat_map(|(&l, &r)| [l, r]).collect();
     assert!(read_wav(&out).1 == reference, "C and Rust read CC 121 apart");
-    // 1.5 s is the reset; a second later the dampers have long landed.
+    // A second after the reset the dampers have long landed.
     let tail = &reference[2 * 48_000 * 5 / 2..2 * 48_000 * 3];
     assert!(tail.iter().all(|v| v.abs() < 1.0e-3), "the pedal is still down");
     let _ = std::fs::remove_dir_all(&scratch);

@@ -1184,7 +1184,7 @@ fn pe_render_events_agrees_with_pe_event_and_has_exact_44_1_boundaries() {
         unsafe {
             let batched = pe_create(rate, 512);
             let direct = pe_create(rate, 512);
-            // Longer than the 528-frame event latency at 96 kHz.
+            // Longer than the 510-frame event latency at 96 kHz.
             let (mut bl, mut br) = (vec![0.0f32; 1024], vec![0.0f32; 1024]);
             let (mut dl, mut dr) = (vec![0.0f32; 1024], vec![0.0f32; 1024]);
             let ev = [pe_timed_event_t {
@@ -1207,8 +1207,8 @@ fn pe_render_events_agrees_with_pe_event_and_has_exact_44_1_boundaries() {
 
     // 588 host frames are 640 engine frames exactly. With the latency on top
     // neither it nor 587 is at a block boundary, so they sound together; the
-    // conversion itself is held by a unit test beside it. 101 and 102 are where
-    // a boundary does fall: 110 + 273 and 112 + 273 engine frames, about 384.
+    // conversion itself is held by a unit test beside it. 102 and 103 are where
+    // a boundary does fall: 112 + 271 and 113 + 271 engine frames, about 384.
     let onset_at_44_1 = |offset: u32| -> usize {
         unsafe {
             let engine = pe_create(44_100.0, 2048);
@@ -1228,7 +1228,7 @@ fn pe_render_events_agrees_with_pe_event_and_has_exact_44_1_boundaries() {
         o587, o588,
         "44.1 kHz exact boundary 588 jumped blocks from 587: {o587} vs {o588}"
     );
-    let block = onset_at_44_1(102) - onset_at_44_1(101);
+    let block = onset_at_44_1(103) - onset_at_44_1(102);
     assert!(
         (117..=118).contains(&block),
         "a block boundary moved the onset by {block} host frames, not 128 of the engine's"
