@@ -621,6 +621,13 @@ fn the_pedals_rumble_ends_with_the_pedal_and_does_not_chatter() {
             db(held)
         );
 
+        // Sostenuto holds up what the sustain pedal raised, until it goes too.
+        let sostenuto = |on: bool| Event::Pedal(PedalEvent::Sostenuto(on));
+        let caught = [(0, sustain(127.0)), (100, sostenuto(true)), (190, sustain(0.0))];
+        assert!((db(late(&caught)) - db(held)).abs() < 1.0, "no damper came back");
+        let dropped = [caught[0], caught[1], caught[2], (191, sostenuto(false))];
+        assert!(db(late(&dropped)) < db(held) - 40.0, "every damper came back");
+
         let once = play(&preset, &[(0, sustain(64.0))], 200);
         let flicker: Vec<(usize, Event)> = (0..100)
             .map(|b| (b, sustain(if b % 2 == 0 { 64.0 } else { 63.0 })))

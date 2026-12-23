@@ -53,9 +53,10 @@
 //! its next note off, however often it strikes the key in between, and the key
 //! comes up when no part holds it. Within one tick, a note off that ends an
 //! earlier note comes before the key's new strike, and several note ons of one
-//! key are one strike at the loudest velocity. A note off from a part that does
-//! not hold the key ends another part's earlier note, for files that write the
-//! two halves of a note on different tracks. Nothing else moves.
+//! key are one strike at the loudest velocity. A note off between two strikes of
+//! one part in a tick does nothing. A note off from a part that never strikes the
+//! key ends another part's earlier note, for files that write the two halves of a
+//! note on different tracks. Nothing else moves.
 //!
 //! Known limitations:
 //!
@@ -74,6 +75,7 @@ use crate::engine::EventSender;
 use crate::render::RenderEvent;
 use crate::types::{Event, PedalEvent, DEFAULT_RELEASE_VELOCITY, HIGHEST_KEY, LOWEST_KEY};
 use midly::{MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
+use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -235,16 +237,25 @@ struct Message {
     event: Event,
 }
 
-/// The hold a note off ends: its own part's, or another's from an earlier tick.
-fn ended_by(off: &Message, holds: &[(u64, Part)]) -> Option<usize> {
-    let own = holds.iter().position(|&(_, p)| p == off.part);
-    own.or_else(|| holds.iter().position(|&(t, _)| t < off.tick))
+/// The hold a note off ends: its own part's or, if that part never `strikes` the
+/// key, another's from an earlier tick.
+fn ended_by(off: &Message, holds: &[(u64, Part)], strikes: bool) -> Option<usize> {
+    holds
+        .iter()
+        .position(|&(t, p)| p == off.part || (!strikes && t < off.tick))
 }
 
 /// Plays every part of a file, sorted by tick, on the one keyboard. The module
 /// docs give the rules.
 fn merge_parts(messages: &[Message]) -> Vec<(u64, Event)> {
     let all_off = |m: &Message| matches!(m.event, Event::AllNotesOff | Event::AllSoundOff);
+    let strikes: HashSet<(Part, u8)> = messages
+        .iter()
+        .filter_map(|m| match m.event {
+            Event::NoteOn { key, .. } => Some((m.part, key)),
+            _ => None,
+        })
+        .collect();
     let mut out = Vec::with_capacity(messages.len());
     // The holds on each key, oldest first, one a part: when it was last struck,
     // and by whom.
@@ -264,11 +275,9 @@ fn merge_parts(messages: &[Message]) -> Vec<(u64, Event)> {
                     for (m, done) in group.iter().zip(&mut done).skip(i) {
                         match m.event {
                             Event::NoteOff { key: k, .. } if k == key => {
-                                let earlier = |&hold: &usize| {
-                                    let (t, p) = holds[hold];
-                                    t < tick && (p == m.part || !strikers.contains(&m.part))
-                                };
-                                if let Some(hold) = ended_by(m, holds).filter(earlier) {
+                                let strikes = strikes.contains(&(m.part, key));
+                                let earlier = |&hold: &usize| holds[hold].0 < tick;
+                                if let Some(hold) = ended_by(m, holds, strikes).filter(earlier) {
                                     *done = true;
                                     holds.remove(hold);
                                     if holds.is_empty() {
@@ -293,7 +302,17 @@ fn merge_parts(messages: &[Message]) -> Vec<(u64, Event)> {
                 }
                 Event::NoteOff { key, .. } => {
                     let holds = &mut holds[key as usize];
-                    if let Some(hold) = ended_by(&group[i], holds) {
+                    let strikes = strikes.contains(&(part, key));
+                    if let Some(hold) = ended_by(&group[i], holds, strikes) {
+                        // Struck in this tick and to be struck in it again: both
+                        // were played as one, and this note off is between them.
+                        let again = |m: &Message| {
+                            m.part == part
+                                && matches!(m.event, Event::NoteOn { key: k, .. } if k == key)
+                        };
+                        if holds[hold].0 == tick && group[i + 1..].iter().any(again) {
+                            continue;
+                        }
                         holds.remove(hold);
                     }
                     if !holds.is_empty() {

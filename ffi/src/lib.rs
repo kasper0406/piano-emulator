@@ -224,7 +224,7 @@ fn clamp_level_db(level_db: f32) -> f32 {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum ScheduledAction {
     Event(Event),
     OutputLevelDb(f32),
@@ -236,6 +236,17 @@ impl ScheduledAction {
             self,
             ScheduledAction::Event(Event::AllOff | Event::AllSoundOff)
         )
+    }
+
+    /// Which of the controllers this moves: a pedal or the output level.
+    fn controller(self) -> Option<usize> {
+        match self {
+            ScheduledAction::Event(Event::Pedal(PedalEvent::Sustain(_))) => Some(0),
+            ScheduledAction::Event(Event::Pedal(PedalEvent::Sostenuto(_))) => Some(1),
+            ScheduledAction::Event(Event::Pedal(PedalEvent::UnaCorda(_))) => Some(2),
+            ScheduledAction::OutputLevelDb(_) => Some(3),
+            _ => None,
+        }
     }
 }
 
@@ -494,6 +505,8 @@ struct Audio {
     next_seq: u64,
     /// Pre-allocated timeline min-heap for `pe_render_events`.
     scheduled: EventHeap,
+    /// The newest event of each controller to have joined `scheduled`.
+    newest_controllers: [Option<ScheduledItem>; 4],
     /// Pre-allocated staging buffer for copying and sorting incoming batches
     /// before output buffers are mutably borrowed.
     batch: Box<[BatchItem]>,
@@ -511,6 +524,7 @@ impl Audio {
     fn reset_timeline(&mut self, keep_started: bool) {
         self.boundary.reset();
         self.scheduled.clear();
+        self.newest_controllers = [None; 4];
         self.host_frames = 0;
         self.engine_frames = 0;
         self.last_scheduled_engine = 0;
@@ -595,8 +609,23 @@ impl Audio {
     /// Pushes `item` into the min-heap. If the heap is full, evicts and
     /// applies the earliest item (preserving causal and FIFO order) rather
     /// than executing a trailing panic or note-off ahead of earlier events.
+    ///
+    /// Off the bypass that is up to `latency` too soon, so a controller that
+    /// repeats the value still waiting for the same frame, which changes nothing,
+    /// takes no room. What is left to fill the heap is more than 8192 notes and
+    /// changes of controller within the latency (about 5 ms).
     fn push_ordered(&mut self, item: ScheduledItem, level_db_atomic: &AtomicU32) {
         self.last_scheduled_engine = self.last_scheduled_engine.max(item.engine_frame);
+        if let Some(controller) = item.action.controller() {
+            let waiting = self.newest_controllers[controller]
+                .replace(item)
+                .filter(|newest| newest.engine_frame > self.engine_frames);
+            let same =
+                |w: ScheduledItem| w.engine_frame == item.engine_frame && w.action == item.action;
+            if waiting.is_some_and(same) {
+                return;
+            }
+        }
         if self.scheduled.is_full() {
             if let Some(front) = self.scheduled.peek() {
                 if front.key() <= item.key() {
@@ -1157,6 +1186,7 @@ impl pe_engine {
                 last_scheduled_engine: 0,
                 next_seq: 0,
                 scheduled: EventHeap::new(SCHEDULED_EVENT_CAPACITY * 2),
+                newest_controllers: [None; 4],
                 batch: vec![
                     BatchItem {
                         offset: 0,
