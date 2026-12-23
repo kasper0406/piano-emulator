@@ -225,7 +225,8 @@ typedef struct pe_event_t {
      */
     uint32_t vel;
     /**
-     * Pedal position, 0.0..=1.0. Ignored by the key events.
+     * Pedal position (`0.0..=1.0`) or output level in dB for
+     * `PE_EVENT_OUTPUT_LEVEL`. Ignored by key and panic events.
      */
     float value;
 } pe_event_t;
