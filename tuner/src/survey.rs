@@ -172,7 +172,7 @@ impl SurveyConfig {
         })
     }
 
-    fn worker_count(&self) -> usize {
+    pub fn worker_count(&self) -> usize {
         if self.threads > 0 {
             self.threads
         } else {
@@ -610,7 +610,6 @@ impl Survey {
             .iter()
             .map(|l| (&l.analysis.trajectories, &l.analysis.decays))
             .collect();
-        let layers = LayerSpectrum::ladder(&analyses, strike);
         let config = HammerConfig {
             contact: config.contact.for_note(
                 f0,
@@ -620,10 +619,12 @@ impl Survey {
             ),
             ..*config
         };
-        let fit = fit_hammer(&layers, &config)?;
+        let fit_of = |analyses: &[_]| fit_hammer(&LayerSpectrum::ladder(analyses, strike), &config);
+        let fit = fit_of(&analyses)?;
+        // The halves share the note's pitch and strike point and nothing else.
         let halves = [0, 1].map(|first| {
-            let half: Vec<_> = layers.iter().skip(first).step_by(2).cloned().collect();
-            fit_hammer(&half, &config).ok().map(|fit| fit.felt.exponent)
+            let half: Vec<_> = analyses.iter().skip(first).step_by(2).copied().collect();
+            fit_of(&half).ok().map(|fit| fit.felt.exponent)
         });
         let pairs = note
             .layers

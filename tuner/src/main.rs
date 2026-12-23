@@ -529,7 +529,7 @@ fn survey(args: &[String]) -> Result<()> {
     let pan_spread = report_directivity(&library, &options.config);
     let noise = report_mechanism(&library, &base);
 
-    let hammers = report_hammer(&survey, &base);
+    let hammers = report_hammer(&survey, &base, options.config.worker_count())?;
     let map = pooled_velocity_map(&hammers).ok();
     if let Some(map) = &map {
         println!(
@@ -881,14 +881,19 @@ fn report_directivity(library: &piano_tuner::SampleLibrary, config: &SurveyConfi
 
 /// The felt fit, note by note, each number with its standard error. Reported
 /// rather than written (see `survey`'s module header).
-fn report_hammer(survey: &Survey, base: &Preset) -> Vec<HammerReport> {
+fn report_hammer(survey: &Survey, base: &Preset, workers: usize) -> Result<Vec<HammerReport>> {
     let config = HammerConfig::default();
     println!(
         "\n key    felt p          of each half   base p   mass g            K known to  \
          softest..loudest m/s, known to  residual"
     );
-    let fits: Vec<_> =
-        survey.notes.par_iter().map(|note| survey.hammer(note.key, base, &config)).collect();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .build()
+        .map_err(|error| Error::Config(format!("--threads: {error}")))?;
+    let fits: Vec<_> = pool.install(|| {
+        survey.notes.par_iter().map(|note| survey.hammer(note.key, base, &config)).collect()
+    });
     let mut reports = Vec::new();
     for (note, fit) in survey.notes.iter().zip(fits) {
         match fit {
@@ -917,7 +922,7 @@ fn report_hammer(survey: &Survey, base: &Preset) -> Vec<HammerReport> {
             Err(error) => println!("{:>4}  no felt fit: {error}", note.key),
         }
     }
-    reports
+    Ok(reports)
 }
 
 fn value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str> {

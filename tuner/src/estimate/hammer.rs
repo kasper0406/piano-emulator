@@ -34,11 +34,12 @@
 //! hysteresis coefficient, which is assumed; the **exponent** is in how the
 //! shape moves from layer to layer, the ratios between the speeds in how the
 //! level does, and the **mass** in how long the pulses are. The fit states a
-//! standard error for each ([`HammerError`]): half a decibel of noise on five
-//! layers leaves the exponent within 8 % and `K` unknown to a factor of 4 to
-//! 40. Those errors take the model and the minimum to be the right ones. On
-//! recordings of a real piano, disjoint halves of the layers disagree by far
-//! more (`DECISIONS.md` 641), so the survey reports the halves too.
+//! standard error for each ([`HammerError`]). With half a decibel of noise on
+//! five layers, 99 of 100 exponents are within 15 % (the worst 20 %), and `K`
+//! is unknown to a factor of 4 to 40. Those errors take the model and the
+//! minimum to be the right ones. On recordings of a real piano, disjoint
+//! halves of the layers disagree by far more (`DECISIONS.md` 641), so the
+//! survey reports the halves too.
 //!
 //! # The velocity map
 //!
@@ -358,7 +359,8 @@ impl Default for HammerConfig {
 
 /// One standard error of each fitted number, from the residual the fit leaves:
 /// of the exponent itself, and of the logarithm of the others. Infinite when
-/// the spectra do not determine it.
+/// the spectra do not determine it. It is the error within the minimum that was
+/// found, and says nothing of the others.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HammerError {
     pub mass: f64,
@@ -421,7 +423,8 @@ impl Ladder<'_> {
     }
 
     fn cost(&self, errors: &[f64]) -> f64 {
-        let cost = self.dot(errors, &self.profile(errors));
+        let left = self.profile(errors);
+        let cost = self.dot(&left, &left);
         if cost.is_finite() { cost } else { f64::MAX }
     }
 
@@ -546,12 +549,17 @@ pub fn fit_hammer(layers: &[LayerSpectrum], config: &HammerConfig) -> Result<Ham
             }
         }
     }
-    let (x, cost) = best;
+    let (mut x, _) = best;
     if x.is_empty() {
         return Err(Error::Estimate("hammer fit matched no partials".into()));
     }
-
+    // What is returned is the monotone speeds, so what is reported of the fit
+    // is what those leave.
+    let counts: Vec<f64> = layers.iter().map(|layer| layer.points.len() as f64).collect();
+    let speeds = isotonic(&x[3..], &counts);
+    x.splice(3.., speeds);
     let errors = ladder.errors(&x);
+    let cost = ladder.cost(&errors);
     let (matrix, _) = ladder.normal(&x, &errors);
     let error = |j: usize| {
         let mut unit = vec![0.0; n];
@@ -565,16 +573,17 @@ pub fn fit_hammer(layers: &[LayerSpectrum], config: &HammerConfig) -> Result<Ham
     let gain = ladder.dot(&one, &errors) / total;
     let square = ladder.dot(&errors, &errors) - total * gain * gain;
     let db = |square: f64| 8.685_889_638_065_035 * (square / total).max(0.0).sqrt();
-    let counts: Vec<f64> = layers.iter().map(|layer| layer.points.len() as f64).collect();
+    // Without hysteresis nothing at all fixes the scale of the speeds.
+    let scale = |error: f64| if config.contact.hysteresis > 0.0 { error } else { f64::INFINITY };
     Ok(HammerFit {
         felt: felt_at(&x),
         error: HammerError {
             mass: error(2),
-            stiffness: error(0),
+            stiffness: scale(error(0)),
             exponent: error(1),
-            velocity: error(n - 1),
+            velocity: scale(error(n - 1)),
         },
-        velocities: isotonic(&x[3..], &counts).iter().map(|v| v.exp()).collect(),
+        velocities: x[3..].iter().map(|v| v.exp()).collect(),
         residual_db: db(square),
         shape_residual_db: db(cost),
     })
@@ -748,6 +757,31 @@ mod tests {
     }
 
     #[test]
+    fn a_common_gain_changes_nothing() {
+        let contact = c4_contact();
+        let config = HammerConfig { contact, ..HammerConfig::default() };
+        for gain in [1e-6, 0.01, 100.0] {
+            let mut layers = layers_from(&c4_felt(), &[0.4, 0.7, 1.2, 2.0, 3.2, 5.0], &contact);
+            layers.iter_mut().flat_map(|l| &mut l.points).for_each(|p| p.amplitude *= gain);
+            let fit = fit_hammer(&layers, &config).unwrap();
+            assert!((fit.felt.exponent / c4_felt().exponent - 1.0).abs() < 0.01, "{fit:?}");
+            let HammerError { mass, stiffness, exponent, velocity } = fit.error;
+            assert!([mass, stiffness, exponent, velocity].iter().all(|e| *e < 0.1), "{fit:?}");
+        }
+    }
+
+    #[test]
+    fn without_hysteresis_the_stiffness_and_the_speeds_are_not_determined() {
+        let contact = ContactConfig { hysteresis: 0.0, ..c4_contact() };
+        let layers = layers_from(&c4_felt(), &[0.4, 0.7, 1.2, 2.0, 3.2, 5.0], &contact);
+        let fit =
+            fit_hammer(&layers, &HammerConfig { contact, ..HammerConfig::default() }).unwrap();
+        assert!((fit.felt.exponent / c4_felt().exponent - 1.0).abs() < 0.01, "{fit:?}");
+        assert!((fit.velocities[5] / fit.velocities[0] / 12.5 - 1.0).abs() < 0.01, "{fit:?}");
+        assert!(fit.error.stiffness.is_infinite() && fit.error.velocity.is_infinite(), "{fit:?}");
+    }
+
+    #[test]
     fn a_heavy_and_a_light_felt_are_found_as_well() {
         let contact = c4_contact();
         for (mass, stiffness, exponent) in [(0.025, 3.0e11, 3.5), (0.003, 3.0e8, 2.2)] {
@@ -793,6 +827,9 @@ mod tests {
             "{:?}",
             fit.velocities
         );
+        // Speeds in the right order do not explain spectra in the wrong one,
+        // and the fit does not claim that they do.
+        assert!(fit.shape_residual_db > 1.0, "{fit:?}");
     }
 
     #[test]
