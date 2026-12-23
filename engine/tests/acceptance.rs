@@ -872,12 +872,10 @@ fn range(from_s: f32, to_s: f32) -> std::ops::Range<usize> {
 }
 
 /// `docs/history/TUNING_REPORT.md` §5, the second table: a key-off plays at -25 to -39 dB
-/// relative to a velocity-90 strike of the same key, and the engine made no
-/// sound at all. This is that column, measured back out of the finished chain.
+/// relative to a velocity-90 strike of the same key. The shipped presets ask for
+/// less, by ear (`DECISIONS.md` 670).
 ///
-/// What it is asserted against is the level the *preset* asks for, which for
-/// the shipped instrument is §5's own measured column and for an estimated
-/// preset is that piano's. That makes this a claim about the engine — a burst
+/// What it is asserted against is the level the *preset* asks for. That makes this a claim about the engine — a burst
 /// triggered at a level of `x` dB has to arrive at the ear `x` dB under the
 /// strike — rather than about which piano is loaded, and it is the claim that
 /// `calibrate.rs` exists to make true: the levels are quoted against a strike
@@ -891,11 +889,11 @@ fn range(from_s: f32, to_s: f32) -> std::ops::Range<usize> {
 /// which an equal-power pan preserves, so a key at the edge of the stage is
 /// compared with its own strike on equal terms.
 #[test]
-fn a_note_off_thumps_at_the_level_the_recordings_measured() {
+fn a_note_off_thumps_at_the_level_the_preset_asks_for() {
     use piano_emulator::types::{interp_anchors, key_position};
 
-    // key, and what `rel1`/`rel37`/`rel40`/`rel52`/`rel76` measured for it —
-    // the five anchors `presets/default.toml` is written from.
+    // key, and what `rel1`/`rel37`/`rel40`/`rel52`/`rel76` measured for it, for
+    // the printout.
     const MEASURED: [(u8, f32); 5] = [
         (21, -37.3),
         (57, -30.2),
@@ -936,8 +934,10 @@ fn a_note_off_thumps_at_the_level_the_recordings_measured() {
         let thump: f32 = (0..RELEASES)
             .map(|i| peak(&magnitude[range(i as f32 + 0.5, i as f32 + 1.0)]) / RELEASES as f32)
             .sum();
+        // -80 until the tables came down (`DECISIONS.md` 670): A0 then went from -72.4 to
+        // -80.4 dBFS on `bright-stage` and from -67.9 to -81.9 on `felt-intimate`.
         assert!(
-            db(thump) > -80.0,
+            db(thump) > -90.0,
             "key {key}: the note-off made no sound ({:.1} dBFS)",
             db(thump)
         );
@@ -966,6 +966,36 @@ fn a_note_off_thumps_at_the_level_the_recordings_measured() {
         mean.abs() < 1.2,
         "the key-off level is {mean:+.1} dB off what the preset asks across the compass"
     );
+}
+
+/// A key let go after a gentle note thumps gently, whatever release velocity the
+/// keyboard sends; a silent press in between forgets the blow (`DECISIONS.md` 670).
+#[test]
+fn a_note_off_is_quieter_after_a_softer_note() {
+    let preset = preset();
+    let mute = silent_mechanism(preset.clone());
+    // The release alone: the same events with and without the action's noise.
+    let thump = |events: &[RenderEvent]| {
+        let (a, _) = render_to_buffer(&preset, events, 2.0);
+        let (b, _) = render_to_buffer(&mute, events, 2.0);
+        let rest: Vec<f32> = a.iter().zip(&b).map(|(a, b)| a - b).collect();
+        db(peak(&rest[range(1.0, 2.0)]))
+    };
+    let key = 60;
+    let off = RenderEvent::new(1.0, Event::NoteOff { key, vel: 64 });
+    let after = |vel| thump(&[RenderEvent::new(0.0, Event::NoteOn { key, vel }), off]);
+    let (soft, nominal, hard) = (after(30), after(90), after(127));
+    // 20 log10(30 / 90), and the ceiling: the seed is the frame's, so the burst is the same.
+    assert!((soft - nominal + 9.5).abs() < 0.3, "{soft:.1} against {nominal:.1} dB");
+    assert!((hard - nominal - 3.0).abs() < 0.3, "{hard:.1} against {nominal:.1} dB");
+
+    let silent = thump(&[
+        RenderEvent::new(0.0, Event::NoteOn { key, vel: 30 }),
+        RenderEvent::new(0.3, Event::NoteOff { key, vel: 64 }),
+        RenderEvent::new(0.6, Event::KeyDown { key }),
+        off,
+    ]);
+    assert!((silent - nominal).abs() < 0.5, "{silent:.1} against {nominal:.1} dB");
 }
 
 /// `pedalD1` and `pedalU1`: -35.8 dB with a six-second 70 Hz rumble going down,
