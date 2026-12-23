@@ -34,8 +34,8 @@
 //  them to `pe_render_events` before any resampler chunk is pulled: at 48 kHz
 //  this honours the exact 128-frame engine block grid (`DECISIONS.md` 55), and
 //  at 44.1 / 96 kHz every event sounds a constant time after its timestamp,
-//  which `latency` reports. The trim is not an event: it acts at the engine's
-//  next block, that much ahead of a note with the same timestamp.
+//  which `latency` reports. Pedal and trim moves are events too, so that they
+//  keep their order among each other and with the notes.
 //
 //  SPDX-License-Identifier: MIT
 
@@ -888,7 +888,7 @@ public final class PianoAudioUnit: AUAudioUnit {
         // Pedal and trim positions the host moved between render calls (or
         // replayed into a freshly allocated / swapped / reset engine).
         applyParameterChanges(
-            state: state, engine: engine, scratch: scratch, eventCount: &eventCount)
+            state: state, scratch: scratch, eventCount: &eventCount)
 
         var rendered: AUAudioFrameCount = 0
         var maxQueuedOffset: AUAudioFrameCount = 0
@@ -1079,20 +1079,14 @@ public final class PianoAudioUnit: AUAudioUnit {
     @inline(__always)
     private static func applyParameterChanges(
         state: UnsafeMutablePointer<pe_render_state>,
-        engine: OpaquePointer,
         scratch: UnsafeMutablePointer<pe_timed_event_t>,
         eventCount: inout Int
     ) {
-        // The trim goes to the engine on every render, not only when it
-        // changes: it is one atomic store, the engine acts only on a new value,
-        // and an engine swapped in by a preset change gets it on its first
-        // render whatever the applied cache says.
-        _ = pe_set_output_level(engine, pe_state_param(state, PE_PARAM_OUTPUT_TRIM))
         for index in 0..<PE_PARAM_COUNT {
             let value = pe_state_param(state, index)
             guard value.isFinite, value != pe_state_applied(state, index) else { continue }
             pe_state_set_applied(state, index, value)
-            if let event = pedalEvent(index: index, value: value) {
+            if let event = parameterEvent(index: index, value: value) {
                 scratch[eventCount] = pe_timed_event_t(frame_offset: 0, event: event)
                 eventCount += 1
             }
@@ -1100,7 +1094,7 @@ public final class PianoAudioUnit: AUAudioUnit {
     }
 
     @inline(__always)
-    private static func pedalEvent(index: Int32, value: Float) -> pe_event_t? {
+    private static func parameterEvent(index: Int32, value: Float) -> pe_event_t? {
         switch index {
         case PE_PARAM_SUSTAIN:
             return pe_event_t(
@@ -1112,9 +1106,12 @@ public final class PianoAudioUnit: AUAudioUnit {
         case PE_PARAM_UNA_CORDA:
             return pe_event_t(
                 kind: MIDITranslation.Kind.unaCorda, key: 0, vel: 0, value: value >= 0.5 ? 1 : 0)
+        case PE_PARAM_OUTPUT_TRIM:
+            // An event, and not `pe_set_output_level`, which off 48 kHz would
+            // overtake an earlier trim event still waiting out the latency.
+            return pe_event_t(
+                kind: MIDITranslation.Kind.outputLevel, key: 0, vel: 0, value: value)
         default:
-            // The trim is not an engine event: it is the engine's output level,
-            // set above.
             return nil
         }
     }
@@ -1143,22 +1140,11 @@ public final class PianoAudioUnit: AUAudioUnit {
             parameter.value.isFinite
         else { return }
         let index = Int32(parameter.parameterAddress)
-        let previous = pe_state_applied(state, index)
         pe_state_set_param(state, index, parameter.value)
         pe_state_set_applied(state, index, parameter.value)
-        if let pedal = pedalEvent(index: index, value: parameter.value) {
+        if let event = parameterEvent(index: index, value: parameter.value) {
             appendEvent(
-                pedal, offset: offset, rendered: &rendered, maxQueuedOffset: &maxQueuedOffset,
-                engine: engine, left: left, right: right, scratch: scratch,
-                eventCount: &eventCount)
-        } else if index == PE_PARAM_OUTPUT_TRIM, parameter.value != previous {
-            // Schedule output-trim changes on the engine timeline so a
-            // mid-block trim event never forces a partial render that splits a
-            // 128-frame engine block at 48 kHz.
-            let trimEvent = pe_event_t(
-                kind: MIDITranslation.Kind.outputLevel, key: 0, vel: 0, value: parameter.value)
-            appendEvent(
-                trimEvent, offset: offset, rendered: &rendered, maxQueuedOffset: &maxQueuedOffset,
+                event, offset: offset, rendered: &rendered, maxQueuedOffset: &maxQueuedOffset,
                 engine: engine, left: left, right: right, scratch: scratch,
                 eventCount: &eventCount)
         }
