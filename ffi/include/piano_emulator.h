@@ -394,7 +394,8 @@ void pe_render(struct pe_engine *engine,
  * stream and does not depend on how the host cuts its buffers.
  * `PE_EVENT_ALL_OFF` and `PE_EVENT_ALL_SOUND_OFF` are not delayed: they apply
  * what is still waiting and silence the output at their own offset, at every
- * rate.
+ * rate. A `PE_EVENT_OUTPUT_LEVEL` at the first frame of a stream is the level it
+ * starts at.
  *
  * `events` may be null when `event_count == 0`. Allocation-free, lock-free,
  * syscall-free.

@@ -551,8 +551,14 @@ impl Audio {
     /// `latency`, never backwards. Off the bypass that block has never been
     /// pulled yet, so the mapping depends on the timestamp alone and not on the
     /// host's buffer sizes.
+    ///
+    /// A level at frame 0 of a stream is the level it starts at, not a change to
+    /// ramp to, so it does not wait.
     #[inline]
-    fn map_host_to_engine_frame(&self, abs_host: u64, floor: u64) -> u64 {
+    fn map_host_to_engine_frame(&self, abs_host: u64, floor: u64, action: ScheduledAction) -> u64 {
+        if abs_host == 0 && !self.started && matches!(action, ScheduledAction::OutputLevelDb(_)) {
+            return 0;
+        }
         let frame = self
             .host_to_engine_ceil(abs_host)
             .saturating_add(self.latency);
@@ -677,7 +683,7 @@ impl Audio {
                 let b = self.batch[i];
                 let local_off = b.offset.saturating_sub(seg_pos);
                 let abs_host = base_host.saturating_add(local_off);
-                let target_engine = self.map_host_to_engine_frame(abs_host, floor);
+                let target_engine = self.map_host_to_engine_frame(abs_host, floor, b.action);
                 let seq = self.alloc_seq();
                 self.push_ordered(
                     ScheduledItem {
@@ -707,10 +713,13 @@ impl Audio {
             let base_host = self.host_frames;
             let floor = self.floor_engine();
             let local_off = off.saturating_sub(*pos as u64);
-            let target_engine =
-                self.map_host_to_engine_frame(base_host.saturating_add(local_off), floor);
             for i in g..g_end {
                 let b = self.batch[i];
+                let target_engine = self.map_host_to_engine_frame(
+                    base_host.saturating_add(local_off),
+                    floor,
+                    b.action,
+                );
                 if target_engine <= self.engine_frames && self.scheduled.is_empty() {
                     self.last_scheduled_engine = self.last_scheduled_engine.max(target_engine);
                     self.apply_action(b.action, level_db_atomic);
@@ -958,6 +967,7 @@ impl Audio {
                         let target_engine = self.map_host_to_engine_frame(
                             base_host.saturating_add(local_off),
                             floor,
+                            action,
                         );
                         if target_engine <= self.engine_frames {
                             self.drain_due(level_db_atomic);
@@ -1052,8 +1062,9 @@ impl Audio {
 /// Engine frames a timed event is scheduled behind its host timestamp.
 ///
 /// The boundary may have pulled `max_lead_frames` past the host's position, and
-/// an event moves back to the start of its block. Adding both is the least
-/// constant that never puts an event in audio already pulled. Onsets fall
+/// an event moves back to the start of its block. With both added no event falls
+/// in audio already pulled, at any rate; where the two worst cases cannot meet it
+/// is a few frames more than needed (2 at 44.1 kHz, 9 at 96). Onsets fall
 /// `(-BLOCK, 0]` engine frames from timestamp + latency, the spread the bypass
 /// has about no latency at all.
 fn event_latency(boundary: &Boundary) -> u64 {
@@ -1404,7 +1415,8 @@ pub unsafe extern "C" fn pe_render(
 /// stream and does not depend on how the host cuts its buffers.
 /// `PE_EVENT_ALL_OFF` and `PE_EVENT_ALL_SOUND_OFF` are not delayed: they apply
 /// what is still waiting and silence the output at their own offset, at every
-/// rate.
+/// rate. A `PE_EVENT_OUTPUT_LEVEL` at the first frame of a stream is the level it
+/// starts at.
 ///
 /// `events` may be null when `event_count == 0`. Allocation-free, lock-free,
 /// syscall-free.
@@ -1576,7 +1588,7 @@ pub unsafe extern "C" fn pe_event(engine: *mut pe_engine, event: pe_event_t) {
         } else if audio.latency > 0 || !audio.scheduled.is_empty() {
             // Never ahead of an event still waiting for its frame.
             let engine_frame =
-                audio.map_host_to_engine_frame(audio.host_frames, audio.floor_engine());
+                audio.map_host_to_engine_frame(audio.host_frames, audio.floor_engine(), action);
             let seq = audio.alloc_seq();
             audio.push_ordered(
                 ScheduledItem {

@@ -160,3 +160,25 @@ fn the_host_block_size_does_not_move_an_event_off_48_khz() {
         assert!(direct == reference, "{rate} Hz: pe_event differs");
     }
 }
+
+/// A timed level at the first frame of a stream is the one the stream starts
+/// at, as if `pe_set_output_level` had set it: the latency before the first note
+/// does not make a ramp of it.
+#[test]
+fn a_level_at_the_first_frame_is_there_before_the_first_note() {
+    for rate in [44_100.0, 48_000.0, 96_000.0] {
+        let engine = pe_create(rate, 512);
+        let level = event(pe_event_kind::PE_EVENT_OUTPUT_LEVEL, 0, 0, -60.0);
+        unsafe {
+            let timed = play(engine, &[(0, note(60)), (0, level)], 4000, &[64]);
+            pe_destroy(engine);
+            let engine = pe_create(rate, 512);
+            pe_set_output_level(engine, -60.0);
+            assert!(
+                timed == play(engine, &[(0, note(60))], 4000, &[64]),
+                "{rate} Hz"
+            );
+            pe_destroy(engine);
+        }
+    }
+}
