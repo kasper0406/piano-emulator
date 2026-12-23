@@ -698,10 +698,11 @@ fn every_recorded_keys_sustain_presence_is_inside_its_bar() {
 // The strike's velocity law (`DECISIONS.md` 583-585)
 // ---------------------------------------------------------------------------
 
-/// The `[noise.strike] velocity_db` the shipped preset carried before the law
-/// was fitted: the one `piano-tuner noise`'s balance stage wrote in item 340,
-/// on attack tonality read off the mono sum, and nothing had re-read since.
-const VELOCITY_DB_BEFORE_THE_LAW: f32 = 43.903404;
+/// How far the falsification moves the shipped `[noise.strike] velocity_db`, dB
+/// per unit of drive. It used to put back 43.90, the value from before the law
+/// was fitted, and the law now asks for 43.18 (`DECISIONS.md` 672): the old
+/// value is no longer a wrong one.
+const LAW_PUT_OUT_BY_DB: f32 = -6.0;
 
 /// How far from the recording's the shipped preset's strike column may stand
 /// across velocity, as the change to `velocity_db` the fit would still ask for, dB
@@ -743,34 +744,36 @@ fn the_strikes_velocity_law_is_the_recordings() {
     );
 }
 
-/// Its falsification: the shipped preset with nothing changed but the
-/// `velocity_db` it carried before the fit, which the same fit must refuse.
+/// Its falsification: the shipped preset with nothing changed but its
+/// `velocity_db`, put out by [`LAW_PUT_OUT_BY_DB`], which the same fit must
+/// refuse and put back.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
 #[cfg_attr(
     all(not(salamander), not(debug_assertions)),
     ignore = "needs data/salamander"
 )]
-fn the_strike_law_gate_fails_on_the_law_that_was_never_fitted() {
+fn the_strike_law_gate_fails_on_a_law_that_is_put_out() {
     if sfz().is_none() {
         panic!("data/salamander is missing: run data/fetch_salamander.sh");
     }
     let mut before = shipped_preset();
-    before.noise.strike.velocity_db = VELOCITY_DB_BEFORE_THE_LAW;
+    before.noise.strike.velocity_db += LAW_PUT_OUT_BY_DB;
+    let put_out = before.noise.strike.velocity_db;
     let cells = law_cells(&before, &board(&before));
     let delta = fit_law(&cells).expect("a law inside the reach");
     assert!(
         delta.abs() > LAW_TOLERANCE_DB,
-        "velocity_db {VELOCITY_DB_BEFORE_THE_LAW} passes the strike-law gate (the fit asks \
+        "velocity_db {put_out} passes the strike-law gate (the fit asks \
          for {delta:+.2}), so the gate does not test what it was written for"
     );
     // And it asks for the law that shipped, not merely for a change: a fit
     // that returned the wrong sign, or no minimum at all, fails here.
     let shipped = f64::from(shipped_preset().noise.strike.velocity_db);
-    let landed = f64::from(VELOCITY_DB_BEFORE_THE_LAW) + delta;
+    let landed = f64::from(put_out) + delta;
     assert!(
         (landed - shipped).abs() <= LAW_TOLERANCE_DB,
-        "from velocity_db {VELOCITY_DB_BEFORE_THE_LAW} the fit lands on {landed:.2}, not on the \
+        "from velocity_db {put_out} the fit lands on {landed:.2}, not on the \
          shipped {shipped:.2}"
     );
     assert!(law_cost(&cells, delta) < law_cost(&cells, 0.0));

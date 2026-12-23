@@ -99,6 +99,11 @@ use crate::tracker::hann_decay_gain;
 /// * the Hann window's own reading of a decaying sinusoid, which the tracker
 ///   corrects and which does not quite cancel between the two measurements.
 ///
+/// The second is an assumption as well: that what rings after the release has
+/// been ringing since the strike. The struck recordings say it has not, by 20 to
+/// 55 dB, which is why `fit --stage segments` runs after this
+/// ([`segment_excess_db`], `DECISIONS.md` 672).
+///
 /// None of the three is a property of the mechanism, which is why this is one
 /// subtraction and why the gate can hold its spread to a tenth of a dB.
 pub const DUPLEX_LEVEL_OFFSET_DB: f64 = 56.68;
@@ -610,6 +615,166 @@ pub fn assert_not_harmonic(modes: &[DuplexMode], partials: &[f64], cents: f64) -
     Ok(())
 }
 
+/// The spans a segment is weighed over, seconds from the note's onset: the
+/// strike with its ring, and what is left of the ring after it.
+pub const CAP_WINDOWS_S: [(f64, f64); 2] = [(0.0, 0.4), (0.4, 1.0)];
+
+/// How far each of a key's segments stands **over the struck recording** of the
+/// same key at the segment's own frequency, dB, at one velocity: `NaN` where
+/// neither window reads.
+///
+/// [`duplex_row`] turns a level heard after a *release* into a gain through one
+/// constant, and nothing in that asks what the segment then sounds like while
+/// the note is held. This does. The engine plays the key twice, with and
+/// without its `notes.duplex` row, and the difference is the segments alone;
+/// that, at each segment's frequency, is held against everything the recording
+/// has there. The recording's reading also holds its noise and the skirts of
+/// its partials, so this never understates what the piano does: a segment over
+/// it is one the recording does not contain (`DECISIONS.md` 672).
+///
+/// Both sides are read per channel, the powers summed, and stated against their
+/// own note's total over the first window, so neither a level nor a microphone
+/// pair's cancellation enters. The larger of [`CAP_WINDOWS_S`] is returned.
+pub fn segment_excess_db(
+    preset: &piano_emulator::preset::Preset,
+    key: u8,
+    velocity: u8,
+    recording: &[Vec<f32>],
+) -> Vec<f64> {
+    use piano_emulator::render::{render_to_buffer, RenderEvent};
+    use piano_emulator::types::{Event, SAMPLE_RATE};
+
+    let index = match crate::preset::key_index(key) {
+        Some(index) if index < preset.notes.duplex.len() => index,
+        _ => return Vec::new(),
+    };
+    let hz: Vec<f64> = preset.notes.duplex[index]
+        .iter()
+        .map(|m| f64::from(m.hz))
+        .collect();
+    let mut bare = preset.clone();
+    bare.notes.duplex[index].clear();
+
+    let rate = f64::from(SAMPLE_RATE);
+    let play = |preset| -> [Vec<f32>; 2] {
+        let on = Event::NoteOn {
+            key,
+            vel: u16::from(velocity),
+        };
+        let (l, r) = render_to_buffer(preset, &[RenderEvent::new(0.05, on)], 1.5);
+        [l, r]
+    };
+    let whole = play(preset);
+    let without = play(&bare);
+    let alone: Vec<Vec<f32>> = whole
+        .iter()
+        .zip(&without)
+        .map(|(a, b)| a.iter().zip(b).map(|(a, b)| a - b).collect())
+        .collect();
+
+    let engine_start = power_onset(&whole, rate);
+    let recorded_start = power_onset(recording, rate);
+    let (Some(reference), Some(recorded_reference)) = (
+        span_power(&whole, engine_start, CAP_WINDOWS_S[0], None, rate),
+        span_power(recording, recorded_start, CAP_WINDOWS_S[0], None, rate),
+    ) else {
+        return vec![f64::NAN; hz.len()];
+    };
+    hz.iter()
+        .map(|&hz| {
+            CAP_WINDOWS_S
+                .iter()
+                .filter_map(|&window| {
+                    let segment = span_power(&alone, engine_start, window, Some(hz), rate)?;
+                    let recorded = span_power(recording, recorded_start, window, Some(hz), rate)?;
+                    let excess =
+                        10.0 * ((segment / reference) / (recorded / recorded_reference)).log10();
+                    (!excess.is_nan()).then_some(excess)
+                })
+                .fold(f64::NAN, f64::max)
+        })
+        .collect()
+}
+
+/// The row with every segment brought down by what it is over, and those that
+/// would have to go under [`MIN_DUPLEX_GAIN_DB`] taken out. A segment is never
+/// raised, and one that did not read is left as it is.
+pub fn capped_row(row: &[DuplexMode], excess_db: &[f64]) -> Vec<DuplexMode> {
+    row.iter()
+        .zip(excess_db)
+        .filter_map(|(mode, &excess)| {
+            // `f64::max` passes over a NaN.
+            let gain_db = f64::from(mode.gain_db) - excess.max(0.0);
+            (gain_db >= f64::from(MIN_DUPLEX_GAIN_DB)).then_some(DuplexMode {
+                gain_db: gain_db as f32,
+                ..*mode
+            })
+        })
+        .collect()
+}
+
+/// The onset of a note, samples, found on its channels' RMS.
+fn power_onset(channels: &[Vec<f32>], rate: f64) -> usize {
+    let n = channels.iter().map(Vec::len).min().unwrap_or(0);
+    let rms: Vec<f32> = (0..n)
+        .map(|i| (channels.iter().map(|c| c[i] * c[i]).sum::<f32>() / channels.len() as f32).sqrt())
+        .collect();
+    (crate::tracker::detect_onset(&rms, rate) * rate).round() as usize
+}
+
+/// Power over one span of a note through a Hann window, the channels summed:
+/// all of it, or what lies at `hz` within the window's own main lobe. `None`
+/// where the span runs past the note.
+fn span_power(
+    channels: &[Vec<f32>],
+    onset: usize,
+    (from, to): (f64, f64),
+    hz: Option<f64>,
+    rate: f64,
+) -> Option<f64> {
+    let start = onset + (from * rate).round() as usize;
+    let n = ((to - from) * rate).round() as usize;
+    if channels.is_empty() || channels.iter().any(|c| c.len() < start + n) {
+        return None;
+    }
+    let window: Vec<f64> = (0..n)
+        .map(|i| 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / n as f64).cos())
+        .collect();
+    let windowed = |channel: &[f32]| -> Vec<f64> {
+        channel[start..start + n]
+            .iter()
+            .zip(&window)
+            .map(|(&x, &w)| f64::from(x) * w)
+            .collect()
+    };
+    Some(
+        channels
+            .iter()
+            .map(|channel| {
+                let x = windowed(channel);
+                let Some(hz) = hz else {
+                    return x.iter().map(|x| x * x).sum::<f64>();
+                };
+                // The bins of an `n`-point transform within the main lobe, two
+                // either side; Parseval's factor of two for a real signal.
+                let centre = hz * n as f64 / rate;
+                (-2..=2)
+                    .map(|bin| {
+                        let step = std::f64::consts::TAU * (centre + f64::from(bin)) / n as f64;
+                        let (mut re, mut im) = (0.0, 0.0);
+                        for (i, x) in x.iter().enumerate() {
+                            let (sin, cos) = (step * i as f64).sin_cos();
+                            re += x * cos;
+                            im -= x * sin;
+                        }
+                        2.0 * (re * re + im * im) / n as f64
+                    })
+                    .sum()
+            })
+            .sum(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -763,5 +928,40 @@ mod tests {
         assert!(assert_not_harmonic(&scattered, &partials, 10.0).is_ok());
         let detunings = detuning_cents(&scattered, &partials);
         assert!(detunings.iter().all(|d| (d - 50.0).abs() < 1.0), "{detunings:?}");
+    }
+
+    #[test]
+    fn a_segment_is_lowered_by_what_it_is_over_and_never_raised() {
+        let mode = |gain_db| DuplexMode {
+            hz: 1_202.0,
+            gain_db,
+            t60_s: 0.6,
+        };
+        let row = [mode(-10.0), mode(-20.0), mode(-30.0), mode(-40.0)];
+        let capped = capped_row(&row, &[25.0, -8.0, 31.0, f64::NAN]);
+        assert_eq!(capped, [mode(-35.0), mode(-20.0), mode(-40.0)]);
+    }
+
+    #[test]
+    fn a_spans_power_at_a_frequency_is_that_sinusoids_and_not_its_neighbours() {
+        let n = 24_000;
+        let tone = |hz: f64, a: f64| -> Vec<f32> {
+            (0..n)
+                .map(|i| (a * (std::f64::consts::TAU * hz * i as f64 / SAMPLE_RATE).sin()) as f32)
+                .collect()
+        };
+        let pair: Vec<f32> = tone(1_176.0, 1.0)
+            .iter()
+            .zip(tone(1_202.0, 0.01))
+            .map(|(a, b)| a + b)
+            .collect();
+        let read = |x: &[f32], hz| {
+            span_power(&[x.to_vec()], 0, CAP_WINDOWS_S[0], hz, SAMPLE_RATE).unwrap()
+        };
+        let whole = read(&pair, None);
+        let at = |hz| 10.0 * (read(&pair, Some(hz)) / whole).log10();
+        assert!(at(1_176.0).abs() < 0.1, "{}", at(1_176.0));
+        assert!((at(1_202.0) + 40.0).abs() < 0.5, "{}", at(1_202.0));
+        assert!(span_power(&[pair], 0, (0.4, 1.0), None, SAMPLE_RATE).is_none());
     }
 }

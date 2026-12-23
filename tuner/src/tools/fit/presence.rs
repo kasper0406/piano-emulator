@@ -408,7 +408,7 @@ fn clamp(row: Vec<f32>, lo: f32, hi: f32) -> Vec<f32> {
     row.into_iter().map(|g| g.clamp(lo, hi)).collect()
 }
 
-fn engine_of(preset: &Preset) -> piano_emulator::preset::Preset {
+pub(super) fn engine_of(preset: &Preset) -> piano_emulator::preset::Preset {
     piano_emulator::preset::Preset::from_toml(&preset.to_toml())
         .expect("the tuner's preset is the engine's")
 }
