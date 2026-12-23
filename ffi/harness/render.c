@@ -17,7 +17,9 @@
  *   - an event's frame is `RenderEvent::frame` — round-half-away-from-zero of
  *     `time_s * 48000` in *float*;
  *   - events are stable-sorted by tick and then stable-sorted by frame, as
- *     `midi::parse` and `render_to_buffer` do in that order;
+ *     `midi::parse` and `render_to_buffer` do in that order. The holds of
+ *     `midi.rs` ("A key that several parts play") are not mirrored: a file whose
+ *     tracks or channels share a key at once can render differently here;
  *   - an event takes effect at the start of the 128-frame block that contains
  *     its sample (`DECISIONS.md` 55), which is what the block loop below does;
  *   - the render is `duration = last_event + 4 s` long, truncated to a whole
@@ -184,17 +186,18 @@ static int playable(unsigned key) {
 #define CC_SOSTENUTO 66
 #define CC_UNA_CORDA 67
 #define CC_ALL_SOUND_OFF 120
+#define CC_RESET_CONTROLLERS 121
 #define CC_ALL_NOTES_OFF 123
 #define SWITCH_THRESHOLD 64
 #define DEFAULT_RELEASE_VELOCITY 64
 #define DEFAULT_US_PER_BEAT 500000.0
 #define RELEASE_TAIL_S 4.0f
 
-/* `midi.rs::translate`. Returns 0 if the message is not one the engine has any
- * use for. */
-static int translate(unsigned status, unsigned d1, unsigned d2, pe_event_t *out) {
+/* `midi.rs::translate`. Returns how many events the message is: 0 if the engine
+ * has no use for it, 3 for Reset All Controllers, which lifts the pedals. */
+static int translate(unsigned status, unsigned d1, unsigned d2, pe_event_t out[3]) {
     unsigned kind = status & 0xf0;
-    memset(out, 0, sizeof(*out));
+    memset(out, 0, 3 * sizeof(*out));
     if (kind == 0x90 && d2 > 0) {
         if (!playable(d1)) {
             return 0;
@@ -234,6 +237,11 @@ static int translate(unsigned status, unsigned d1, unsigned d2, pe_event_t *out)
         case CC_ALL_SOUND_OFF:
             out->kind = PE_EVENT_ALL_SOUND_OFF;
             return 1;
+        case CC_RESET_CONTROLLERS:
+            out[0].kind = PE_EVENT_SUSTAIN;
+            out[1].kind = PE_EVENT_SOSTENUTO;
+            out[2].kind = PE_EVENT_UNA_CORDA;
+            return 3;
         case CC_ALL_NOTES_OFF:
             out->kind = PE_EVENT_ALL_NOTES_OFF;
             return 1;
@@ -332,20 +340,20 @@ static size_t parse_smf(const unsigned char *bytes, size_t len,
             if (data_bytes == 2) {
                 d2 = *c.p++;
             }
-            pe_event_t event;
-            if (!translate(status, d1, d2, &event)) {
-                continue;
-            }
-            if (n == cap) {
-                cap *= 2;
-                events = realloc(events, cap * sizeof(timed_event));
-                if (!events) {
-                    die("out of memory");
+            pe_event_t event[3];
+            int count = translate(status, d1, d2, event);
+            for (int i = 0; i < count; i++) {
+                if (n == cap) {
+                    cap *= 2;
+                    events = realloc(events, cap * sizeof(timed_event));
+                    if (!events) {
+                        die("out of memory");
+                    }
                 }
+                events[n].tick = tick;
+                events[n].event = event[i];
+                n++;
             }
-            events[n].tick = tick;
-            events[n].event = event;
-            n++;
         }
         c.p = track_end;
     }

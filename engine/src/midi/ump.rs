@@ -15,6 +15,8 @@
 //! - CC 64 as a *continuous* sustain pedal (the live path slews it: see
 //!   [`crate::midi::live::Slew`]);
 //! - CC 66 sostenuto and CC 67 una corda as switches;
+//! - CC 120 All Sound Off, CC 123 All Notes Off, and CC 121 Reset All
+//!   Controllers, which lifts the three pedals (RP-015);
 //! - MIDI 2.0's 16-bit velocity and 32-bit controller values, at full
 //!   resolution, into the fine lane of [`velocity_from_midi`].
 //!
@@ -38,6 +40,7 @@
 //! 2.0 note on at zero. The fixtures in this module's tests are captured from
 //! it.)
 
+use super::PEDALS_UP;
 use crate::types::{
     hires_velocity, Event, PedalEvent, DEFAULT_RELEASE_VELOCITY, HIGHEST_KEY, LOWEST_KEY,
     MIDI1_MAX_VELOCITY,
@@ -49,6 +52,7 @@ const CC_SUSTAIN: u8 = 64;
 const CC_SOSTENUTO: u8 = 66;
 const CC_UNA_CORDA: u8 = 67;
 const CC_ALL_SOUND_OFF: u8 = 120;
+const CC_RESET_CONTROLLERS: u8 = 121;
 const CC_ALL_NOTES_OFF: u8 = 123;
 
 /// UMP message types we look at. The rest are skipped by length.
@@ -171,6 +175,12 @@ fn controller(index: u8, position: f32, down: bool) -> Option<Event> {
     }
 }
 
+/// Whether a channel-voice message, either protocol, is Reset All Controllers:
+/// the one message that is several events, [`PEDALS_UP`].
+fn resets_controllers(status: u8, index: u8) -> bool {
+    status & 0x0F == STATUS_CONTROL_CHANGE && index & 0x7F == CC_RESET_CONTROLLERS
+}
+
 /// A switched controller is down at 64 and up below it — the convention every
 /// sustain-capable controller follows, and the one the file reader uses.
 const SWITCH_THRESHOLD: u8 = 64;
@@ -269,7 +279,14 @@ pub fn parse_ump(words: &[u32], mut sink: impl FnMut(Event)) {
         if i + len > words.len() {
             return;
         }
+        let (status, index) = ((words[i] >> 20) as u8, (words[i] >> 8) as u8);
         let event = match message_type {
+            MT_MIDI1_CHANNEL_VOICE | MT_MIDI2_CHANNEL_VOICE
+                if resets_controllers(status, index) =>
+            {
+                PEDALS_UP.into_iter().for_each(&mut sink);
+                None
+            }
             MT_MIDI1_CHANNEL_VOICE => from_midi1_words(words[i]),
             MT_MIDI2_CHANNEL_VOICE => from_midi2_words(words[i], words[i + 1]),
             _ => None,
@@ -332,6 +349,9 @@ impl Midi1Stream {
             return;
         }
         self.collected = 0;
+        if resets_controllers(status, self.data[0]) {
+            PEDALS_UP.into_iter().for_each(&mut sink);
+        }
         if let Some(event) = from_midi1_message(status, self.data[0], self.data[1]) {
             sink(event);
         }
@@ -562,6 +582,19 @@ mod tests {
             bytes_of(&[0xB0, 66, 63, 0xB0, 66, 64, 0xB0, 67, 63, 0xB0, 67, 64]),
             events
         );
+    }
+
+    /// Reset All Controllers lifts all three pedals (RP-015), in every spelling.
+    #[test]
+    fn reset_all_controllers_lifts_the_pedals() {
+        let up = vec![
+            Event::Pedal(PedalEvent::Sustain(0.0)),
+            Event::Pedal(PedalEvent::Sostenuto(false)),
+            Event::Pedal(PedalEvent::UnaCorda(false)),
+        ];
+        assert_eq!(bytes_of(&[0xB0, 121, 0]), up);
+        assert_eq!(events_of(&[0x20B0_7900]), up);
+        assert_eq!(events_of(&[0x40B0_7900, 0]), up);
     }
 
     /// MIDI 2.0's note on at velocity zero is the silent press, and nothing

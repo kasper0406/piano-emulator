@@ -15,10 +15,12 @@
 //! it needs and the engine answers, with no ring buffer between them.
 //!
 //! Because the source is a generator rather than a stream, the sinc's
-//! look-ahead is **not latency**: it pulls further ahead instead of delaying.
-//! The engine therefore runs about `sinc_len/2` engine frames (2.7 ms) ahead of
-//! the host clock, which shows up in *when an event lands*, not as delay, and
-//! the plugin reports zero added latency to the host.
+//! look-ahead does not delay the *signal*: it pulls further ahead instead. But
+//! the engine then runs `sinc_len/2` engine frames (2.7 ms) and more ahead of
+//! the host clock, and an event cannot be played in audio that already exists.
+//! The ABI schedules every timed event behind the host by the least constant that
+//! avoids it, and reports that as latency (`pe_latency_frames`, `DECISIONS.md`
+//! 606).
 
 use piano_emulator::SAMPLE_RATE;
 use rubato::{
@@ -40,12 +42,12 @@ pub const F_CUTOFF: f32 = 0.95;
 /// rather than over it.
 pub const OVERSAMPLING: usize = 256;
 
-/// Minimum and maximum host-rate output chunk cached by the sinc resampler.
-/// Keeping the chunk bounded at `<= 64` host frames avoids caching hundreds of
-/// stale output samples across interleaved `pe_render` / `pe_event` calls while
-/// preserving < 1 % CPU load and full -104 dB alias rejection.
-const MIN_SINC_CHUNK: usize = 64;
-const MAX_SINC_CHUNK: usize = 64;
+/// Minimum and maximum host-rate output chunk cached by the sinc resampler. A
+/// chunk is audio pulled before the host asked for it, so all but one frame of
+/// it is event latency: small, but not so small that `rubato`'s per-call history
+/// copy shows up next to the filter itself.
+const MIN_SINC_CHUNK: usize = 16;
+pub(super) const MAX_SINC_CHUNK: usize = 16;
 
 /// A source of engine audio: `Engine::process`, or a test signal.
 pub trait Source {
@@ -84,9 +86,8 @@ impl Boundary {
     /// Builds the boundary for a host rate, or returns `None` if the rate is not
     /// a number a resampler can be built for.
     ///
-    /// `max_frames` is the host's largest render block: it becomes the
-    /// resampler's output chunk, so a host that renders exactly its stated block
-    /// size gets one resampler call per render and no remainder at all.
+    /// `max_frames` is the host's largest render block. The resampler's chunk is
+    /// 16 host frames whatever it is.
     pub fn new(host_sample_rate: f64, max_frames: u32) -> Option<Boundary> {
         if !host_sample_rate.is_finite() || host_sample_rate <= 0.0 {
             return None;
@@ -139,8 +140,7 @@ impl Boundary {
     }
 
     /// Engine frames the boundary is running ahead of the host clock, at the
-    /// start of a stream. Reported for the record; it is not latency and is not
-    /// declared to the host (see the module docs).
+    /// start of a stream: the filter's own look-ahead.
     pub fn lookahead_frames(&self) -> usize {
         match self {
             Boundary::Bypass => 0,
@@ -148,6 +148,19 @@ impl Boundary {
                 .src
                 .input_frames_next()
                 .saturating_sub((s.chunk as f64 / s.ratio).ceil() as usize),
+        }
+    }
+
+    /// The most engine frames that can already have been pulled past the engine
+    /// frame that belongs to the host's position, whatever sequence of request
+    /// lengths got it there: the look-ahead, plus a chunk of which the host has
+    /// taken a single frame, plus one for `rubato` rounding its input demand.
+    pub fn max_lead_frames(&self) -> usize {
+        match self {
+            Boundary::Bypass => 0,
+            Boundary::Sinc(s) => {
+                SINC_LEN / 2 + ((s.chunk - 1) as f64 / s.ratio).ceil() as usize + 1
+            }
         }
     }
 

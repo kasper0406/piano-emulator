@@ -38,7 +38,7 @@ final class Player {
     let unit: PianoAudioUnit
     let frames: Int
     private let block: AUInternalRenderBlock
-    private let buffer: AVAudioPCMBuffer
+    let buffer: AVAudioPCMBuffer
     private let events = UnsafeMutablePointer<AURenderEvent>.allocate(capacity: 8)
     private var pending: [AURenderEvent] = []
     private var time = 0.0
@@ -72,9 +72,9 @@ final class Player {
         pending.append(event)
     }
 
-    func parameter(_ address: AUParameterAddress, _ value: Float) {
+    func parameter(_ address: AUParameterAddress, _ value: Float, offset: Int = 0) {
         var event = AURenderEvent()
-        event.parameter.eventSampleTime = AUEventSampleTime(time)
+        event.parameter.eventSampleTime = AUEventSampleTime(time) + AUEventSampleTime(offset)
         event.parameter.eventType = .parameter
         event.parameter.parameterAddress = address
         event.parameter.value = value
@@ -788,6 +788,76 @@ func cc121_lifts_the_pedals() throws {
     check(player.render(seconds: 0.2) > 0.001, "and leaves the held key sounding")
 }
 
+/// A note 80 ms in, a whole number of buffers and of engine blocks at each rate:
+/// off 48 kHz it starts the reported latency later than at 48, to the 128-frame
+/// engine block (2.7 ms) that contains that moment.
+func the_latency_is_what_a_note_waits() throws {
+    func onset(_ rate: Double, frames: Int) throws -> (seconds: Double, latency: Double) {
+        let unit = try makeUnit()
+        check(unit.latency == 0, "\(Int(rate)) Hz: no latency before there is an engine")
+        let player = try Player(unit, rate: rate, frames: frames)
+        for _ in 0..<Int(0.08 * rate) / frames { player.render() }
+        player.midi(0x90, 60, 100)
+        for block in 0..<20 where player.render() > 0.001 {
+            let samples = UnsafeBufferPointer(
+                start: player.buffer.floatChannelData![0], count: frames)
+            guard let first = samples.firstIndex(where: { abs($0) > 0.001 }) else { continue }
+            return (Double(block * frames + first) / rate, unit.latency)
+        }
+        return (.infinity, unit.latency)
+    }
+    let direct = try onset(48000, frames: 384)
+    check(direct.latency == 0, "48000 Hz: no latency")
+    for (rate, frames, latency) in [(44100.0, 441, 250.0), (96000.0, 512, 510.0)] {
+        let (seconds, reported) = try onset(rate, frames: frames)
+        let early = direct.seconds + reported - seconds
+        check(reported == latency / rate, "\(Int(rate)) Hz: \(reported * 1000) ms reported")
+        check(
+            early > -0.0002 && early < 128 / 48000 + 0.0002,
+            String(
+                format: "%.0f Hz: the note starts %.2f ms after its 48 kHz self",
+                rate, (seconds - direct.seconds) * 1000))
+    }
+}
+
+/// Every trim move acts, whatever the buffer size, and the last two, 24 frames
+/// apart in the event list and then in the parameter tree, act in that order.
+func the_trim_moves_in_order() throws {
+    for rate in [48000.0, 44100.0] {
+        func play(_ frames: Int, trims: Bool = true) throws -> [Float] {
+            let unit = try makeUnit()
+            let player = try Player(unit, rate: rate, frames: frames)
+            player.midi(0x90, 60, 100)
+            var out: [Float] = []
+            for start in stride(from: 0, to: 8192, by: frames) {
+                for (at, trim) in [(1000, Float(-24)), (4072, 0)]
+                where trims && (start..<start + frames).contains(at) {
+                    player.parameter(PianoParameter.outputTrim, trim, offset: at - start)
+                }
+                if trims, start == 4096 {
+                    unit.parameterTree?.parameter(withAddress: PianoParameter.outputTrim)?.value = -6
+                }
+                player.render()
+                out += UnsafeBufferPointer(start: player.buffer.floatChannelData![0], count: frames)
+            }
+            return out
+        }
+        let (small, large) = (try play(128), try play(512))
+        let plain = try play(512, trims: false)
+        let differs = small.indices.first { small[$0] != large[$0] }
+        check(
+            differs == nil,
+            "\(Int(rate)) Hz: the same samples from buffers of 128 and 512 frames, "
+                + "first difference \(differs.map(String.init) ?? "none")")
+        for (part, trim) in [(2560..<3968, Float(-24)), (6144..<8192, -6)] {
+            let gain = db(large[part].map(abs).max()!) - db(plain[part].map(abs).max()!)
+            check(
+                abs(gain - trim) < 0.1,
+                String(format: "%.0f Hz: %.1f dB from frame %d", rate, gain, part.lowerBound))
+        }
+    }
+}
+
 func the_tail_outlasts_the_strings() throws {
     for preset in PresetLibrary.presets.indices {
         let unit = try makeUnit()
@@ -1353,6 +1423,8 @@ let tests: [(String, () throws -> Void)] = [
         a_deallocation_waits_for_the_allocation
     ),
     ("cc121_lifts_the_pedals", cc121_lifts_the_pedals),
+    ("the_latency_is_what_a_note_waits", the_latency_is_what_a_note_waits),
+    ("the_trim_moves_in_order", the_trim_moves_in_order),
     ("the_tail_outlasts_the_strings", the_tail_outlasts_the_strings),
     ("the_factory_presets_are_all_there", the_factory_presets_are_all_there),
     ("a_source_that_leaves_lets_go", a_source_that_leaves_lets_go),
