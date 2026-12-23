@@ -36,10 +36,10 @@
 //! level does, and the **mass** in how long the pulses are. The fit states a
 //! standard error for each ([`HammerError`]). With half a decibel of noise on
 //! five layers, 99 of 100 exponents are within 15 % (the worst 20 %), and `K`
-//! is unknown to a factor of 4 to 40. Those errors take the model and the
-//! minimum to be the right ones. On recordings of a real piano, disjoint
-//! halves of the layers disagree by far more (`DECISIONS.md` 641), so the
-//! survey reports the halves too.
+//! is uncertain by a factor of 10 at the median and 2.5 to 230 over the
+//! compass. Those errors take the model and the minimum to be the right ones.
+//! On recordings of a real piano, disjoint halves of the layers disagree by
+//! more (`DECISIONS.md` 641), so the survey reports the halves too.
 //!
 //! # The velocity map
 //!
@@ -338,6 +338,13 @@ fn track_ratio(a: &NoteTrajectories, b: &NoteTrajectories, k: u32) -> Option<f64
 /// would fill the fit with false minima.
 const LEVEL_FLOOR_DB: f64 = 40.0;
 
+/// The least error a track's level is credited with. Layers that agree better
+/// than this, such as one recording used twice, are not better evidence.
+const TRACK_ACCURACY_DB: f64 = 0.05;
+
+/// `20 / ln 10`.
+const NEPERS_TO_DB: f64 = 8.685_889_638_065_035;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HammerConfig {
     pub contact: ContactConfig,
@@ -357,7 +364,8 @@ impl Default for HammerConfig {
     }
 }
 
-/// One standard error of each fitted number, from the residual the fit leaves:
+/// One standard error of each fitted number, from the residual the fit leaves
+/// (at least [`TRACK_ACCURACY_DB`]):
 /// of the exponent itself, and of the logarithm of the others. Infinite when
 /// the spectra do not determine it. It is the error within the minimum that was
 /// found, and says nothing of the others.
@@ -428,14 +436,14 @@ impl Ladder<'_> {
         if cost.is_finite() { cost } else { f64::MAX }
     }
 
-    /// The normal matrix and the descent direction at `x`.
-    fn normal(&self, x: &[f64], errors: &[f64]) -> (Vec<f64>, Vec<f64>) {
-        const STEP: f64 = 1e-2;
+    /// The normal matrix and the descent direction at `x`, from differences
+    /// over `step`.
+    fn normal(&self, x: &[f64], errors: &[f64], step: f64) -> (Vec<f64>, Vec<f64>) {
         let n = x.len();
         let slope = |range: std::ops::Range<usize>| -> Vec<f64> {
             let mut moved = x.to_vec();
-            moved[range].iter_mut().for_each(|v| *v += STEP);
-            self.errors(&moved).iter().zip(errors).map(|(a, b)| (b - a) / STEP).collect()
+            moved[range].iter_mut().for_each(|v| *v += step);
+            self.errors(&moved).iter().zip(errors).map(|(a, b)| (b - a) / step).collect()
         };
         // A layer's points depend on no other layer's speed, so one step moves
         // every speed.
@@ -459,7 +467,8 @@ impl Ladder<'_> {
         let mut errors = self.errors(&x);
         let (mut cost, mut damping) = (self.cost(&errors), 1e-2);
         for _ in 0..60 {
-            let (matrix, gradient) = self.normal(&x, &errors);
+            // Wide enough to look past the ripple of the pulse's own lobes.
+            let (matrix, gradient) = self.normal(&x, &errors, 1e-2);
             let before = cost;
             while damping < 1e8 {
                 let mut damped = matrix.clone();
@@ -560,19 +569,22 @@ pub fn fit_hammer(layers: &[LayerSpectrum], config: &HammerConfig) -> Result<Ham
     x.splice(3.., speeds);
     let errors = ladder.errors(&x);
     let cost = ladder.cost(&errors);
-    let (matrix, _) = ladder.normal(&x, &errors);
+    // The scale of the speeds moves the spectra so little that a wide step's
+    // curvature would pass for information.
+    let (matrix, _) = ladder.normal(&x, &errors, 1e-5);
+    let variance = (cost / freedom).max((TRACK_ACCURACY_DB / NEPERS_TO_DB).powi(2));
     let error = |j: usize| {
         let mut unit = vec![0.0; n];
         unit[j] = 1.0;
         solve_in_place(&mut matrix.clone(), &mut unit, n)
             .filter(|column| column[j] > 0.0)
-            .map_or(f64::INFINITY, |column| (column[j] * cost / freedom).sqrt())
+            .map_or(f64::INFINITY, |column| (column[j] * variance).sqrt())
     };
     let one = vec![1.0; errors.len()];
     let total = ladder.dot(&one, &one);
     let gain = ladder.dot(&one, &errors) / total;
     let square = ladder.dot(&errors, &errors) - total * gain * gain;
-    let db = |square: f64| 8.685_889_638_065_035 * (square / total).max(0.0).sqrt();
+    let db = |square: f64| NEPERS_TO_DB * (square / total).max(0.0).sqrt();
     // Without hysteresis nothing at all fixes the scale of the speeds.
     let scale = |error: f64| if config.contact.hysteresis > 0.0 { error } else { f64::INFINITY };
     Ok(HammerFit {
@@ -766,8 +778,33 @@ mod tests {
             let fit = fit_hammer(&layers, &config).unwrap();
             assert!((fit.felt.exponent / c4_felt().exponent - 1.0).abs() < 0.01, "{fit:?}");
             let HammerError { mass, stiffness, exponent, velocity } = fit.error;
-            assert!([mass, stiffness, exponent, velocity].iter().all(|e| *e < 0.1), "{fit:?}");
+            assert!(mass < 0.1 && exponent < 0.1, "{fit:?}");
+            assert!(stiffness < 1.0 && velocity < 1.0, "{fit:?}");
         }
+    }
+
+    #[test]
+    fn layers_that_are_all_one_recording_determine_nothing() {
+        let contact = c4_contact();
+        let layers = layers_from(&c4_felt(), &[1.0; 8], &contact);
+        let fit =
+            fit_hammer(&layers, &HammerConfig { contact, ..HammerConfig::default() }).unwrap();
+        let HammerError { mass, stiffness, exponent, velocity } = fit.error;
+        assert!([mass, stiffness, exponent, velocity].iter().all(|e| *e > 10.0), "{fit:?}");
+    }
+
+    #[test]
+    fn a_trace_of_hysteresis_barely_determines_the_speeds() {
+        let contact = ContactConfig { hysteresis: 0.001, ..c4_contact() };
+        let mut layers = layers_from(&c4_felt(), &[0.4, 0.7, 1.2, 2.0, 3.2, 5.0], &contact);
+        for (i, point) in layers.iter_mut().flat_map(|l| &mut l.points).enumerate() {
+            point.amplitude *= 10f64.powf(0.01 * (i as f64).sin() / 20.0);
+        }
+        let fit =
+            fit_hammer(&layers, &HammerConfig { contact, ..HammerConfig::default() }).unwrap();
+        assert!((fit.felt.exponent / c4_felt().exponent - 1.0).abs() < 0.05, "{fit:?}");
+        assert!(fit.error.velocity > 0.3 && fit.error.stiffness > 0.3, "{fit:?}");
+        assert!((fit.velocities[5] / 5.0).ln().abs() < 3.0 * fit.error.velocity, "{fit:?}");
     }
 
     #[test]

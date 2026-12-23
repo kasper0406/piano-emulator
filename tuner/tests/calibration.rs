@@ -768,8 +768,11 @@ fn the_felt_and_the_velocity_map_come_back_from_a_velocity_ladder() {
             let config = HammerConfig { contact: truth.contact, ..HammerConfig::default() };
             let fit = fit_hammer(layers, &config).expect("a felt fit");
             println!(
-                "key {key}: mass {:+.1} %, ln K {:+.2} +- {:.2}, p {:+.1} +- {:.1} % \
+                "key {key}: range {:+.1} %, mass {:+.1} %, ln K {:+.2} +- {:.2}, p {:+.1} +- {:.1} % \
                  (residual {:.2} dB, {:.2} dB between layers), speeds {:.2?}",
+                100.0 * (fit.velocities[4] / fit.velocities[0]
+                    / (truth.hammer_velocity(&preset, 120) / truth.hammer_velocity(&preset, 30))
+                    - 1.0),
                 100.0 * (fit.felt.mass / truth.felt.mass - 1.0),
                 (fit.felt.stiffness / truth.felt.stiffness).ln(),
                 fit.error.stiffness,
@@ -810,17 +813,30 @@ fn the_felt_and_the_velocity_map_come_back_from_a_velocity_ladder() {
         };
         let clean = fit(&layers, 0.15);
 
-        // Half a decibel RMS on every level, four times over.
-        for seed in 1..=4u64 {
-            let (mut state, mut layers) = (seed * 1000, layers.clone());
+        // Half a decibel RMS on every level.
+        let noisy = |seed: u64| {
+            let (mut state, mut layers) = (seed, layers.clone());
             for point in layers.iter_mut().flat_map(|l| &mut l.points) {
                 state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 let uniform = (state >> 33) as f64 / 2f64.powi(31) - 0.5;
                 point.amplitude *= 10f64.powf(0.5 * 12f64.sqrt() * uniform / 20.0);
             }
-            // The stiffness is not determined then, and the fit says so.
-            let noisy = fit(&layers, 0.25);
-            assert!(noisy.error.stiffness > 0.5, "key {key}: {:?}", noisy.error);
+            layers
+        };
+        // The stiffness is not determined then, and the fit says so, while the
+        // error it states for the exponent is one it keeps to.
+        let once = fit(&noisy(12345), 0.15);
+        assert!(once.error.stiffness > 1.0, "key {key}: {:?}", once.error);
+        assert!(
+            (once.felt.exponent - truth.felt.exponent).abs() < 3.0 * once.error.exponent,
+            "key {key}: {once:?}"
+        );
+        // Four more draws. The exponent keeps its limit. The range of the
+        // speeds scatters by 7 % RMS over all of these fits and is held to
+        // three times that and a little.
+        for seed in [1000, 2000, 3000, 4000] {
+            let again = fit(&noisy(seed), 0.25);
+            assert!(again.error.stiffness > 0.5, "key {key}: {:?}", again.error);
         }
 
         // The two-point exponential map through the speeds, which is what the
