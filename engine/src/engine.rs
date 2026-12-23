@@ -6,7 +6,7 @@
 
 use crate::calibrate::{MechanismCalibration, PEDAL_REFERENCE_KEY};
 use crate::noise::{self, Burst, EventModel, NoiseShapes};
-use crate::pedal::{has_damper, PedalState};
+use crate::pedal::{has_damper, PedalState, DAMPERS_RAISED};
 use crate::preset::Preset;
 use crate::resonance::ResonanceBus;
 use crate::soundboard::Soundboard;
@@ -15,13 +15,15 @@ use crate::types::{
 };
 use crate::voice::Voice;
 
-/// Sustain-pedal position at which the damper rail is taken to move.
+/// Sustain-pedal position below which the damper rail counts as having come
+/// back down, once it has been up.
 ///
 /// The pedal is continuous and the dampers follow it continuously, but the
 /// *tray* only makes its noise once per gesture: the rumble belongs to the
-/// crossing, not to the position. Half-way is where the felt leaves the strings
-/// in earnest, so that is where the crossing is detected.
-const PEDAL_NOISE_THRESHOLD: f32 = 0.5;
+/// crossing, not to the position. It goes over at [`DAMPERS_RAISED`], and the
+/// gap between the two is what keeps a pedal resting there from sounding at
+/// every least step of its controller.
+const TRAY_RETURN: f32 = 0.4;
 
 /// Events the UI thread may queue ahead of the audio thread. Two blocks of
 /// slack at any realistic event rate.
@@ -49,9 +51,12 @@ pub struct Engine {
     held: [bool; NUM_KEYS],
     /// The two pedal-tray events. Two bursts and not one: the pedal-down rumble
     /// runs for nearly six seconds, and a pianist who lifts the pedal inside
-    /// that has made two sounds, not replaced one.
+    /// that has made two sounds, not replaced one. The rumble is the undamped
+    /// strings', though, so it does not outlast the dampers' return.
     pedal_down: (EventModel, Burst),
     pedal_up: (EventModel, Burst),
+    /// Which side of its travel the tray last sounded on.
+    tray_down: bool,
     pedal_out: [f32; BLOCK],
     /// Frames rendered since the engine was built. Seeds the mechanism noise,
     /// which is why the same event list renders the same samples every time.
@@ -110,6 +115,7 @@ impl Engine {
                 ),
                 Burst::new(),
             ),
+            tray_down: false,
             pedal_out: [0.0; BLOCK],
             frame: 0,
             spill_l: [0.0; BLOCK],
@@ -178,7 +184,8 @@ impl Engine {
             Event::NoteOn { key, vel } => self.key_down(key, vel),
             Event::KeyDown { key } => self.key_down(key, ESCAPEMENT_VELOCITY),
             Event::NoteOff { key, vel } => {
-                if let Some(i) = key_index(key) {
+                // A key that is not down has nothing to let go of: no thump.
+                if let Some(i) = key_index(key).filter(|&i| self.held[i]) {
                     self.held[i] = false;
                     self.voices[i].note_off(vel, &self.pedals, self.frame);
                 }
@@ -208,6 +215,7 @@ impl Engine {
     fn silence_audio(&mut self, reset_pedals: bool) {
         if reset_pedals {
             self.pedals.reset();
+            self.tray_down = false;
         }
         self.resonance.reset();
         self.soundboard.reset();
@@ -233,13 +241,15 @@ impl Engine {
     fn handle_pedal(&mut self, pedal: PedalEvent) {
         match pedal {
             PedalEvent::Sustain(value) => {
-                let before = self.pedals.sustain();
                 self.pedals.set_sustain(value);
-                self.tray_noise(before, self.pedals.sustain());
+                self.tray_noise();
             }
             PedalEvent::Sostenuto(on) => {
-                let held = self.held;
-                self.pedals.set_sostenuto(on, &held);
+                let mut raised = self.held;
+                for (r, v) in raised.iter_mut().zip(&self.voices) {
+                    *r |= v.damper_lift() >= DAMPERS_RAISED;
+                }
+                self.pedals.set_sostenuto(on, &raised);
             }
             PedalEvent::UnaCorda(on) => self.pedals.set_una_corda(on),
         }
@@ -256,36 +266,44 @@ impl Engine {
     /// pedal-down thump or damper-lift delay on the first render.
     pub fn set_pedals_silent(&mut self, sustain: f32, sostenuto: bool, una_corda: bool) {
         self.pedals.set_sustain(sustain);
+        // The held keys only: which pedal went down first is not known here, and
+        // restoring both must not catch the whole instrument's dampers.
         let held = self.held;
         self.pedals.set_sostenuto(sostenuto, &held);
+        self.tray_down = self.pedals.sustain() >= DAMPERS_RAISED;
+        if !self.tray_down {
+            self.pedal_down.1.damp(&self.pedal_up.0);
+        }
         self.pedals.set_una_corda(una_corda);
         for v in &mut self.voices {
             v.snap_dampers(&self.pedals);
         }
     }
 
-    /// Fires the pedal tray's noise when the sustain pedal crosses the middle,
-    /// scaled by how much of the damper rail actually moves.
+    /// Fires the pedal tray's noise when the sustain pedal takes the damper
+    /// rail over or back, scaled by how much of the rail actually moves.
     ///
     /// A pedal pressed under a fully held chord lifts nothing and is nearly
     /// silent; one pressed over an empty keyboard moves all seventy dampers.
     /// That is the same "one shared event scaled by how many dampers actually
     /// moved" `PHYSICS.md` §5 asks for, and it is why a repeated pedal on a
     /// sustained chord does not machine-gun.
-    fn tray_noise(&mut self, before: f32, after: f32) {
-        let crossed_down = before < PEDAL_NOISE_THRESHOLD && after >= PEDAL_NOISE_THRESHOLD;
-        let crossed_up = before >= PEDAL_NOISE_THRESHOLD && after < PEDAL_NOISE_THRESHOLD;
-        if !(crossed_down || crossed_up) {
+    fn tray_noise(&mut self) {
+        let edge = if self.tray_down { TRAY_RETURN } else { DAMPERS_RAISED };
+        let down = self.pedals.sustain() >= edge;
+        if down == self.tray_down {
             return;
         }
+        self.tray_down = down;
         let drive = self.moving_dampers();
         let seed = noise::seed_of(0, self.frame);
-        if crossed_down {
+        if down {
             let (model, burst) = &mut self.pedal_down;
             burst.trigger(model, drive, seed);
         } else {
             let (model, burst) = &mut self.pedal_up;
             burst.trigger(model, drive, seed);
+            self.pedal_down.1.damp(model);
         }
     }
 
