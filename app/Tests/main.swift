@@ -230,6 +230,13 @@ func the_text_outranks_the_preset_number() throws {
     state[Key.factoryPresetNumber] = 2
     unit.fullState = state
     check(unit.currentPreset?.number == 2, "and saved as number 2 it is preset 2")
+    // Of a version with more of them.
+    state[Key.factoryPresetNumber] = 40
+    unit.fullState = state
+    check(
+        unit.presetError == nil && presetName(unit.fullState) == "name = \"felt-intimate\""
+            && unit.fullState?[Key.factoryPresetNumber] == nil,
+        "and saved as number 40 it plays, and is not saved as 40 again")
 
     // The name in the text is not the instrument either.
     state[Key.presetTOML] = (state[Key.presetTOML] as! String)
