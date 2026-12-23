@@ -22,6 +22,40 @@ pub const OPEN_PLATE_AIR_HZ: (f32, f32) = (2_500.0, 16_000.0);
 pub const OPEN_PLATE_AIR_DB: (f32, f32) = (-18.0, 6.0);
 pub const OPEN_PLATE_UPRIGHT_CABINET: (f32, f32) = (0.0, 1.0);
 
+/// Bound on `voicing.mics.width`, the scale of the geometric difference signal.
+///
+/// **The ceiling is 0.3 and it is the owner's, not a fit's**
+/// (`DECISIONS.md` 485). Shown a ladder of instruments differing in nothing but
+/// this number, rendered from a pair with the polarization spread zeroed and
+/// the source extent fitted, the owner named the effect and sized it: *"It
+/// should be 0.3 or less for sure. This effect shouldn't be dominating at
+/// all."* The effect is what `width` scales — the geometric difference signal,
+/// which is where a key's position along the string band becomes an
+/// interchannel level difference, so the bass comes out of one loudspeaker and
+/// the treble out of the other, steadily, all the way up the compass.
+///
+/// It was **2.0** from `DECISIONS.md` 351 to 484 and the preset that shipped
+/// through those items sat at **1.632**, which is why this is a rail and not a
+/// bar: a bar says *this instrument is too far off*, and the whole content of
+/// the verdict is that instruments above 0.3 are not ones this repository
+/// builds. `Preset::validate` refuses them by name, `Knob::Width`'s search
+/// bound stops there, and `melody`'s `gradient` column
+/// (`estimate::melody::METRIC_IS_GRADIENT`) is the statistic that reads the
+/// effect the ceiling exists to hold down. A preset written before item 485
+/// with a larger `width` is refused rather than clamped; it has to be refitted
+/// under the rail, which is what item 486 does to the one in this tree.
+pub const MIC_WIDTH: (f32, f32) = (0.0, 0.3);
+
+/// Bound on `voicing.mics.source_extent_m`, metres: how long a line the key's
+/// own radiation is averaged over before the capsules read it
+/// (`DECISIONS.md` 468).
+///
+/// Zero is the point source every preset before that item describes, bit for
+/// bit. The ceiling is three metres because that is about the length of a
+/// concert grand's string band, and a source longer than the instrument is not
+/// a source this model has a meaning for.
+pub const MIC_SOURCE_EXTENT_M: (f32, f32) = (0.0, 3.0);
+
 /// Default mid-presence contour center frequency (Hz).
 pub const DEFAULT_OPEN_PLATE_PRESENCE_HZ: f32 = 1_400.0;
 /// Default air high-shelf corner frequency (Hz).
