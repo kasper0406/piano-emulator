@@ -1067,14 +1067,17 @@ impl Audio {
 /// The host's position, the resampler's chunk and the block grid come round to
 /// where they started, within 2352 host frames at 44.1 kHz and 256 at 96, so one
 /// cycle is run and measured. Where the ratio of the rates is not exact in
-/// binary, `rubato`'s position drifts, and after hours it can ask for its input
-/// one frame sooner: one more frame covers that. A rate whose cycle is too long to
+/// binary, `rubato`'s position drifts, and after hours it can ask for one frame
+/// more in a chunk that ends on a whole engine frame, where it rounds up. That
+/// frame is counted from the start: it can cost a whole block. A rate whose cycle is too long to
 /// run gets both worst cases added. Leaves the boundary reset.
 fn event_latency(boundary: &mut Boundary, host_rate: f64) -> u64 {
     if matches!(boundary, Boundary::Bypass) {
         return 0;
     }
     let block = BLOCK as u64;
+    let chunk = MAX_SINC_CHUNK as u64;
+    let engine_frames = |host: u64| host as f64 * PE_ENGINE_SAMPLE_RATE as f64 / host_rate;
     let mut latency = (boundary.max_lead_frames() + BLOCK - 1) as u64;
     let (mut pulled, mut least) = (0u64, 0u64);
     for host in 1..=16_384u64 {
@@ -1084,11 +1087,13 @@ fn event_latency(boundary: &mut Boundary, host_rate: f64) -> u64 {
             pulled += l.len() as u64;
         };
         boundary.render(&mut count, &mut [0.0], &mut [0.0]);
-        let position = host as f64 * PE_ENGINE_SAMPLE_RATE as f64 / host_rate;
-        let free = pulled.next_multiple_of(block);
+        let position = engine_frames(host);
+        let chunk_end = engine_frames(host.next_multiple_of(chunk));
+        let drift = u64::from(!ratio_is_exact(host_rate) && chunk_end.fract() == 0.0);
+        let free = (pulled + drift).next_multiple_of(block);
         least = least.max(free - position.ceil() as u64);
-        if host % MAX_SINC_CHUNK as u64 == 0 && position % block as f64 == 0.0 {
-            latency = least + u64::from(!ratio_is_exact(host_rate));
+        if host % chunk == 0 && position % block as f64 == 0.0 {
+            latency = least;
             break;
         }
     }
@@ -1936,24 +1941,29 @@ mod tests {
     }
 
     /// No event is put in audio already pulled, and some event is put in the
-    /// very next block with no frame to spare: or with one, at a rate where the
-    /// resampler drifts by that much (at 44.1 kHz first after 387,047,457 frames).
+    /// very next block with no frame to spare. Where the resampler drifts, a
+    /// chunk that ends on a whole engine frame counts as one frame longer, as it
+    /// is after hours (first at frame 387,047,457 at 44.1 kHz, 536,871,153 at 144).
     #[test]
     fn the_latency_is_the_least_that_is_safe() {
-        for rate in [22_050.0, 44_100.0, 48_048.0, 88_200.0, 96_000.0, 192_000.0] {
+        for rate in [
+            22_050.0, 44_100.0, 48_048.0, 88_200.0, 96_000.0, 144_000.0, 192_000.0,
+        ] {
             let mut boundary = Boundary::new(rate, 512).unwrap();
             let latency = event_latency(&mut boundary, rate);
+            let exact = [96_000.0, 192_000.0].contains(&rate);
             let (mut pulled, mut spare) = (0u64, u64::MAX);
             for host in 1..=40_000u64 {
                 let mut count = |l: &mut [f32], _: &mut [f32]| pulled += l.len() as u64;
                 boundary.render(&mut count, &mut [0.0], &mut [0.0]);
                 let frame = (host * 48_000).div_ceil(rate as u64) + latency;
-                let free = pulled.next_multiple_of(BLOCK as u64);
+                let whole = host.next_multiple_of(16) * 48_000 % rate as u64 == 0;
+                let drift = u64::from(whole && !exact);
+                let free = (pulled + drift).next_multiple_of(BLOCK as u64);
                 assert!(frame >= free, "{rate} Hz: an event at {host} is in the past");
                 spare = spare.min(frame - free);
             }
-            let exact = [96_000.0, 192_000.0].contains(&rate);
-            assert_eq!(spare, if exact { 0 } else { 1 }, "{rate} Hz");
+            assert_eq!(spare, 0, "{rate} Hz");
         }
     }
 
