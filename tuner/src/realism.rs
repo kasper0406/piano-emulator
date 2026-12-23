@@ -2495,10 +2495,10 @@ pub fn motion_columns(cells: &[MotionCell]) -> MotionColumns {
 // mid and treble, with a peak |r| of 0.57-0.65 at lags of −0.23 to +1.98 ms:
 // that is a spaced pair of microphones, two capsules well inside a wavelength
 // of each other in the bass seeing one wavefront and seeing the same sound
-// about 60 % coherent at a sub-millisecond delay above it. The engine is
-// **exactly inverted** — a soundboard FDN whose two output taps carry opposite
-// signs decorrelates the bass to −0.577, and `soundboard::pan_for_key` scales
-// one mono voice into two channels, which is +0.964 at lag zero in the treble.
+// about 60 % coherent at a sub-millisecond delay above it. The engine was
+// **exactly inverted** then — its soundboard (a delay network since removed,
+// item 675) decorrelated the bass to −0.577, and `soundboard::pan_for_key` scaled
+// one mono voice into two channels, which was +0.964 at lag zero in the treble.
 //
 // Item 317 (a) is the instruction this section answers: *give the loss a
 // stereo term first*, because a stage built to fix something nothing scores is

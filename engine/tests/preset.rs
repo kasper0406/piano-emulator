@@ -424,8 +424,8 @@ fn generalization_presets_have_distinct_physical_signatures() {
     );
 }
 
-/// Every built-in preset under `presets/*.toml` must enable the clean-room 42.7 ms
-/// `open_plate_v1` spruce radiator (`board_mix == 1.0`), carry no legacy modal lobe,
+/// Every built-in preset under `presets/*.toml` must play through the clean-room 42.7 ms
+/// `open_plate_v1` spruce radiator (`board_mix == 1.0`), carry no modal lobe,
 /// serialize canonically, satisfy zero-latency onset across sub-block impulse offsets,
 /// obey the hard 2048-sample tail horizon, exhibit comb-free processed IR
 /// autocorrelation (`< 0.03` over 3-15 ms), and render without block-boundary clicks
@@ -585,12 +585,10 @@ fn all_builtin_presets_enable_open_plate_and_meet_radiator_invariants() {
             "{name} is not byte-for-byte canonical; re-emit with `piano-emulator preset`"
         );
 
-        let open_plate = preset.soundboard.open_plate.as_ref().unwrap_or_else(|| {
-            panic!("{name}: built-in preset must enable [soundboard.open_plate]")
-        });
+        let open_plate = &preset.soundboard.open_plate;
         assert_eq!(
             preset.soundboard.board_mix, 1.0,
-            "{name}: expected board_mix == 1.0 with [soundboard.open_plate]"
+            "{name}: a preset from a file plays with the whole board"
         );
         assert!(
             preset
@@ -599,7 +597,7 @@ fn all_builtin_presets_enable_open_plate_and_meet_radiator_invariants() {
                 .as_ref()
                 .and_then(|m| m.modal.as_ref())
                 .is_none(),
-            "{name}: built-in open_plate preset must not carry legacy [voicing.mics.modal]"
+            "{name}: built-in open_plate preset must not carry [voicing.mics.modal]"
         );
 
         // 1. Processed OpenPlateRadiator zero-latency onset across sub-block offsets,
@@ -929,19 +927,11 @@ fn salamander_sub_fundamental_hpf_cuts_mid_melody_63hz_thump() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../presets/salamander-c5.toml");
     let shipped = Preset::load(&path).expect("salamander loads");
     assert!(
-        shipped
-            .soundboard
-            .open_plate
-            .is_some_and(|op| op.sub_fundamental_hpf),
+        shipped.soundboard.open_plate.sub_fundamental_hpf,
         "salamander-c5.toml must enable open_plate.sub_fundamental_hpf"
     );
     let mut unfiltered = shipped.clone();
-    unfiltered
-        .soundboard
-        .open_plate
-        .as_mut()
-        .unwrap()
-        .sub_fundamental_hpf = false;
+    unfiltered.soundboard.open_plate.sub_fundamental_hpf = false;
 
     let notes = [60u8, 62, 64, 65, 67];
     let mut events = Vec::new();
@@ -996,10 +986,10 @@ fn salamander_sub_fundamental_hpf_preserves_c3_note_and_silent_press_bit_for_bit
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../presets/salamander-c5.toml");
     let mut on = Preset::load(&path).expect("salamander loads");
     on.voicing.resonance_coupling = 0.0;
-    on.soundboard.open_plate.as_mut().unwrap().sub_fundamental_hpf = true;
+    on.soundboard.open_plate.sub_fundamental_hpf = true;
 
     let mut off = on.clone();
-    off.soundboard.open_plate.as_mut().unwrap().sub_fundamental_hpf = false;
+    off.soundboard.open_plate.sub_fundamental_hpf = false;
 
     // Silent key press isolates damper-lift mechanism noise (calibrated via
     // anchor interpolation across MIDI 45..57) and must be bit-identical at C3.
@@ -1022,4 +1012,83 @@ fn salamander_sub_fundamental_hpf_preserves_c3_note_and_silent_press_bit_for_bit
     let (nl1, nr1) = render_to_buffer(&on, &note, 0.25);
     assert_eq!(nl0, nl1, "C3 note-on/off left differs with sub_fundamental_hpf");
     assert_eq!(nr0, nr1, "C3 note-on/off right differs with sub_fundamental_hpf");
+}
+
+/// A shipped preset as the versions before `DECISIONS.md` 675 wrote it.
+fn as_written_before(text: &str) -> String {
+    let insert = |text: String, at: &str, before: &str, after: &str| {
+        assert_eq!(text.matches(at).count(), 1, "{at}");
+        text.replace(at, &format!("{before}{at}{after}"))
+    };
+    let mut old = insert(
+        text.into(),
+        "\n[soundboard]\n",
+        "",
+        "board_mix = 1.0\nboard_level = 1.44\nfdn_t60_lf = 0.45\nfdn_t60_hf = 0.12\n\
+         fdn_hf_hz = 8000.0\n",
+    );
+    old = insert(
+        old,
+        "[soundboard.open_plate]\n",
+        "[soundboard.early_reflections]\ndispersion = 0.6\nmix = 0.46\nhf_hz = 4400.0\n\
+         lid_scale = 1.0\n\n",
+        "",
+    );
+    insert(old, "[voicing.strike_direction]\n", "", "share_tilt = 0.0\n")
+}
+
+/// Files and saved sessions from before the old soundboard went still open, as the
+/// instrument they were.
+#[test]
+fn a_preset_with_the_removed_soundboards_fields_plays_as_it_did() {
+    let note = [RenderEvent::new(0.0, Event::NoteOn { key: 60, vel: 90 })];
+    let presets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../presets");
+    let mut seen = 0;
+    for entry in std::fs::read_dir(presets).expect("the presets directory") {
+        let path = entry.expect("an entry").path();
+        if path.extension().is_none_or(|e| e != "toml") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("a preset");
+        let now = Preset::from_toml(&text).expect("a shipped preset loads");
+        let before = Preset::from_toml(&as_written_before(&text))
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert_eq!(before, now, "{}", path.display());
+        assert_eq!(before.to_toml(), text, "{}: saved again", path.display());
+        assert_eq!(
+            render_to_buffer(&before, &note, 0.3),
+            render_to_buffer(&now, &note, 0.3),
+            "{}",
+            path.display()
+        );
+        seen += 1;
+    }
+    assert_eq!(seen, 7);
+}
+
+#[test]
+fn what_only_the_removed_soundboard_could_play_is_refused() {
+    let before = as_written_before(&Preset::default().to_toml());
+    let plate = before.find("[soundboard.open_plate]").expect("a plate");
+    let end = plate + before[plate..].find("\n\n").expect("its end") + 2;
+    let without_plate = format!("{}{}", &before[..plate], &before[end..]);
+    for (text, says) in [
+        (without_plate, "old soundboard"),
+        (before.replace("board_mix = 1.0", "board_mix = 0.35"), "soundboard.board_mix"),
+        (before.replace("share_tilt = 0.0", "share_tilt = 0.1"), "strike_direction.share_tilt"),
+        (before.replace("fdn_hf_hz", "fdn_hz_hf"), "fdn_hz_hf"),
+        (before.replace("lid_scale", "lid_scael"), "early_reflections"),
+    ] {
+        assert_ne!(text, before);
+        let refusal = Preset::from_toml(&text).expect_err(says).to_string();
+        assert!(refusal.contains(says), "{refusal}");
+    }
+}
+
+/// `board_mix` is for measuring the strings alone and is not part of an instrument.
+#[test]
+fn a_dry_board_is_not_written_to_the_file() {
+    let mut dry = Preset::default();
+    dry.soundboard.board_mix = 0.0;
+    assert_eq!(dry.to_toml(), Preset::default().to_toml());
 }

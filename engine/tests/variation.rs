@@ -114,12 +114,10 @@ fn variation_is_deterministic_and_toml_roundtrip_audio_bit_identical() {
 
 #[test]
 fn named_streams_isolate_optional_sections_and_edge_cases_are_continuous() {
-    // 1. Toggling optional sections (`open_plate`, `mics`, `noise.strike`) must not
-    //    shift the random draws of unrelated physical axes.
+    // 1. Toggling optional sections (`mics`, `noise.strike`) must not shift
+    //    the random draws of unrelated physical axes.
     let base = Preset::default();
     let mut stripped = base.clone();
-    stripped.soundboard.open_plate = None;
-    stripped.soundboard.board_mix = 0.35;
     stripped.voicing.mics = None;
     stripped.noise.strike.level_db[0].db = -35.0;
     stripped.validate().expect("stripped preset valid");
@@ -157,7 +155,7 @@ fn named_streams_isolate_optional_sections_and_edge_cases_are_continuous() {
     }
 
     // 4. Continuity as amount -> 0+ across all shipped presets (including
-    //    vintage-honkytonk's asymmetric unison layout) and a legacy 500 Hz shelf.
+    //    vintage-honkytonk's asymmetric unison layout).
     for name in BUILTIN_PRESETS {
         let p = load_builtin(name);
         let tiny = p.varied(Variation::new(1.0e-6, 42)).unwrap();
@@ -175,17 +173,6 @@ fn named_streams_isolate_optional_sections_and_edge_cases_are_continuous() {
             }
         }
     }
-    let mut low_shelf = Preset::default();
-    low_shelf.soundboard.open_plate = None;
-    low_shelf.soundboard.board_mix = 0.35;
-    low_shelf.soundboard.shelf_hz = 500.0;
-    low_shelf.validate().unwrap();
-    let tiny_shelf = low_shelf.varied(Variation::new(1.0e-6, 42)).unwrap();
-    assert!(
-        (tiny_shelf.soundboard.shelf_hz - 500.0).abs() < 1.0e-2,
-        "legacy 500 Hz shelf jumped to {} at amount=1e-6",
-        tiny_shelf.soundboard.shelf_hz
-    );
 
     // 5. Explicit zero damper_weight anchor stays exact 0.0 under variation,
     //    and strictly ordered weights near MAX_DAMPER_WEIGHT never flatten.
@@ -209,7 +196,7 @@ fn named_streams_isolate_optional_sections_and_edge_cases_are_continuous() {
     // 6. Low-corner guard with tiny valid `spacing_m = 0.0001` must not panic
     //    and must stay continuous at `amount = 1e-6`.
     let mut tiny_sp = Preset::default();
-    tiny_sp.soundboard.open_plate.as_mut().unwrap().stereo_corner_hz = 160.0;
+    tiny_sp.soundboard.open_plate.stereo_corner_hz = 160.0;
     tiny_sp.voicing.mics.as_mut().unwrap().spacing_m = 0.0001;
     tiny_sp.validate().unwrap();
     let v_sp = tiny_sp.varied(Variation::new(1.0e-6, 1)).unwrap();
@@ -223,8 +210,8 @@ fn named_streams_isolate_optional_sections_and_edge_cases_are_continuous() {
     //    non-monotone plate T60s (0.04/0.06), reflection_gain = 1.0, resonance_coupling = 0.05,
     //    single-string unison_layout[0].detune[0] = 0.5, and strike_position = 0.99999994.
     let mut edge = Preset::default();
-    edge.soundboard.open_plate.as_mut().unwrap().t60_lf_s = 0.04;
-    edge.soundboard.open_plate.as_mut().unwrap().t60_mid_s = 0.06;
+    edge.soundboard.open_plate.t60_lf_s = 0.04;
+    edge.soundboard.open_plate.t60_mid_s = 0.06;
     edge.hammer.reflection_gain = 1.0;
     edge.voicing.resonance_coupling = 0.05;
     edge.voicing.unison_layout[0].detune[0] = 0.5;
@@ -233,9 +220,9 @@ fn named_streams_isolate_optional_sections_and_edge_cases_are_continuous() {
     edge.validate().unwrap();
     let v_edge = edge.varied(Variation::new(1.0e-6, 1)).unwrap();
     assert!(
-        (v_edge.soundboard.open_plate.unwrap().t60_mid_s - 0.06).abs() < 1.0e-4,
+        (v_edge.soundboard.open_plate.t60_mid_s - 0.06).abs() < 1.0e-4,
         "non-monotone plate t60_mid_s jumped: {}",
-        v_edge.soundboard.open_plate.unwrap().t60_mid_s
+        v_edge.soundboard.open_plate.t60_mid_s
     );
     assert!(
         (v_edge.hammer.reflection_gain - 1.0).abs() < 1.0e-4,
@@ -291,7 +278,7 @@ fn version_1_mapping_golden_fixture() {
         })
         .unwrap();
     let c4 = usize::from(60u8 - LOWEST_KEY);
-    let op = v.soundboard.open_plate.as_ref().unwrap();
+    let op = &v.soundboard.open_plate;
     let mics = v.voicing.mics.as_ref().unwrap();
 
     assert_eq!(v.notes.f0_hz[c4].to_bits(), 261.30338_f32.to_bits(), "f0_hz[C4] bits");
@@ -530,15 +517,14 @@ fn all_seven_presets_50_seeds_three_amounts_validate_and_roundtrip() {
                 }
 
                 // Open-plate monotonic T60 decay bounds.
-                if let Some(op) = &varied.soundboard.open_plate {
-                    assert!(
-                        op.t60_lf_s >= op.t60_mid_s && op.t60_mid_s >= op.t60_hf_s,
-                        "{name} seed={seed}: non-monotonic open_plate T60s: lf={} mid={} hf={}",
-                        op.t60_lf_s,
-                        op.t60_mid_s,
-                        op.t60_hf_s
-                    );
-                }
+                let op = &varied.soundboard.open_plate;
+                assert!(
+                    op.t60_lf_s >= op.t60_mid_s && op.t60_mid_s >= op.t60_hf_s,
+                    "{name} seed={seed}: non-monotonic open_plate T60s: lf={} mid={} hf={}",
+                    op.t60_lf_s,
+                    op.t60_mid_s,
+                    op.t60_hf_s
+                );
 
                 // Silent strike noise sentinel preserved.
                 if base_strike_silent {
@@ -554,27 +540,6 @@ fn all_seven_presets_50_seeds_three_amounts_validate_and_roundtrip() {
         }
     }
     assert_eq!(total_checked, 7 * 50 * 3);
-}
-
-#[test]
-fn legacy_soundboard_without_open_plate_varies_cleanly() {
-    let mut base = Preset::default();
-    base.soundboard.open_plate = None;
-    base.soundboard.board_mix = 0.35;
-    base.validate().expect("legacy base valid");
-
-    let ev = vec![
-        RenderEvent::new(0.0, Event::NoteOn { key: 60, vel: 90 }),
-        RenderEvent::new(0.3, Event::NoteOff { key: 60, vel: 64 }),
-    ];
-    for seed in 1_u64..=10 {
-        let varied = base.varied(Variation::new(1.0, seed)).unwrap();
-        assert!(varied.soundboard.open_plate.is_none());
-        let (l, r) = render_to_buffer(&varied, &ev, 0.5);
-        assert!(l.iter().chain(&r).all(|v| v.is_finite()));
-        let peak = l.iter().chain(&r).fold(0.0_f32, |m, &v| m.max(v.abs()));
-        assert!(peak > 0.01 && peak < LIMIT_THRESHOLD);
-    }
 }
 
 /// Detector for isolated block-boundary clicks/steps (identical to `tests/preset.rs`).
@@ -885,7 +850,8 @@ fn acoustic_invariants_and_diversity(seeds: &[u64]) {
 
                         // 1a. Open-plate radiator sample-0 zero-latency onset + 2048-sample horizon
                         //     exercising the varied preset's actual virtual mic configuration.
-                        if let Some(op) = &varied.soundboard.open_plate {
+                        {
+                            let op = &varied.soundboard.open_plate;
                             let mut rad =
                                 OpenPlateRadiator::with_mics(op, varied.voicing.mics.as_ref());
                             let mut ir_l = Vec::with_capacity(total_ir_blocks * BLOCK);
@@ -1242,7 +1208,7 @@ fn headroom_rms_and_low_corner_coherence(headroom_seeds: &[u64]) {
 
     for &corner in &[160.0_f32, 157.1_f32] {
         let mut low_corner = Preset::default();
-        low_corner.soundboard.open_plate.as_mut().unwrap().stereo_corner_hz = corner;
+        low_corner.soundboard.open_plate.stereo_corner_hz = corner;
         low_corner.validate().unwrap();
         let base_r0 = bass_r0(&low_corner);
         assert!(base_r0 >= 0.95, "{corner} Hz base r0={base_r0:.4}");
@@ -1298,7 +1264,7 @@ fn headroom_rms_and_low_corner_coherence(headroom_seeds: &[u64]) {
     // `vintage-honkytonk.toml` with `upright_cabinet == 1.0`) bases.
     for name in ["default.toml", "upright-parlour.toml", "vintage-honkytonk.toml"] {
         let base = load_builtin(name);
-        let base_op = base.soundboard.open_plate.as_ref().unwrap();
+        let base_op = &base.soundboard.open_plate;
         let (bh, bd) = piano_emulator::open_plate::synthesize_kernels_with_mics(
             base_op,
             base.voicing.mics.as_ref(),
@@ -1306,7 +1272,7 @@ fn headroom_rms_and_low_corner_coherence(headroom_seeds: &[u64]) {
         let mut prev_dist = 0.0_f64;
         for &amount in &[0.0_f32, 1.0e-6, 1.0e-4, 0.25, 1.0] {
             let v = base.varied(Variation::new(amount, 42)).unwrap();
-            let v_op = v.soundboard.open_plate.as_ref().unwrap();
+            let v_op = &v.soundboard.open_plate;
             let v_m = v.voicing.mics.as_ref().unwrap();
             let b_m = base.voicing.mics.as_ref().unwrap();
             let (vh, vd) = piano_emulator::open_plate::synthesize_kernels_with_mics(
@@ -1344,7 +1310,7 @@ fn headroom_rms_and_low_corner_coherence(headroom_seeds: &[u64]) {
     let mut dry_plain = Preset::default();
     dry_plain.soundboard.board_mix = 0.0;
     let mut dry_colored = dry_plain.clone();
-    dry_colored.soundboard.open_plate.as_mut().unwrap().upright_cabinet = 0.9;
+    dry_colored.soundboard.open_plate.upright_cabinet = 0.9;
     dry_colored.voicing.mics.as_mut().unwrap().height_m = 0.12;
     dry_colored.voicing.mics.as_mut().unwrap().position_coloration = 0.8;
     dry_plain.validate().unwrap();

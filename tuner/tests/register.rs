@@ -13,10 +13,10 @@
 //!   (`tuner/tests/melody.rs`'s own rule);
 //! * **the known gap** — the body band at 200-500 ms, `#[ignore]`d with its
 //!   distance in the reason, as `melody.rs` carries D488's — plus the guard that
-//!   *is* asserted on it: with nothing changed but `fdn_t60_lf` put back to the
-//!   0.4 s `ab057c7` shipped, the board must sit further from the recording
-//!   there, by more than the register's own floor, so the fitted decay is
-//!   pinned by a measurement and not only by a number in the preset.
+//!   *is* asserted on it: with nothing changed but the body modes damped in
+//!   0.4 s where they ring for 0.65, the board must sit further from the recording
+//!   there, by more than the register's own floor, so the body's decay is
+//!   pinned by a measurement and not only by numbers in the preset.
 //!
 //! * **the upper bands by time** (`DECISIONS.md` 545) — the treble's shares of
 //!   2-4 and 4-8 kHz and the tenor's of 4-8 kHz, over 0-30 and 30-100 ms, read
@@ -89,34 +89,13 @@ fn with_ab057c7s_hammer_law(mut preset: Preset) -> Preset {
     preset
 }
 
-/// The shipped preset on the matched pre-`open_plate_v1` legacy FDN soundboard
-/// (`open_plate = None`, `board_mix = 0.35`, `shelf_gain_db = -4.0`, carrying
-/// the fitted `fdn_t60_lf = 0.65`).
-fn with_legacy_fdn_board(mut preset: Preset) -> Preset {
-    preset.soundboard.open_plate = None;
-    preset.soundboard.board_mix = 0.35;
-    preset.soundboard.shelf_gain_db = -4.0;
-    preset.validate().expect("legacy FDN fixture is legal");
-    preset
-}
-
-/// The matched legacy FDN fixture with `fdn_t60_lf` put back to the 0.4 s
-/// `ab057c7` shipped (hand-set long before PR 7, and kept by it).
-fn with_ab057c7s_board_decay(preset: Preset) -> Preset {
-    let mut preset = with_legacy_fdn_board(preset);
-    preset.soundboard.fdn_t60_lf = 0.4;
-    preset.validate().expect("ab057c7's decay is legal");
-    preset
-}
-
-/// The shipped `open_plate` preset with `fdn_t60_lf` perturbed to 0.4 s:
-/// under the pure-acoustic finite open-plate radiator, legacy FDN parameters
-/// must have zero effect on the rendered sound.
-fn with_open_plate_fdn_perturbed(mut preset: Preset) -> Preset {
-    preset.soundboard.fdn_t60_lf = 0.4;
-    preset
-        .validate()
-        .expect("perturbed FDN field on open_plate is legal");
+/// The shipped preset with its body damped too soon: every mode's `q` in the proportion
+/// `ab057c7`'s 0.4 s board stood to the fitted 0.65.
+fn with_a_short_body_ring(mut preset: Preset) -> Preset {
+    for mode in &mut preset.soundboard.body_modes {
+        mode.q *= 0.4 / 0.65;
+    }
+    preset.validate().expect("a shorter ring is legal");
     preset
 }
 
@@ -141,24 +120,10 @@ fn old_hammer_law() -> Option<&'static Board> {
         .as_ref()
 }
 
-fn legacy_fitted_board() -> Option<&'static Board> {
+fn short_body_ring() -> Option<&'static Board> {
     static BOARD: OnceLock<Option<Board>> = OnceLock::new();
     BOARD
-        .get_or_init(|| sfz().map(|_| board(&with_legacy_fdn_board(shipped_preset()))))
-        .as_ref()
-}
-
-fn old_board_decay() -> Option<&'static Board> {
-    static BOARD: OnceLock<Option<Board>> = OnceLock::new();
-    BOARD
-        .get_or_init(|| sfz().map(|_| board(&with_ab057c7s_board_decay(shipped_preset()))))
-        .as_ref()
-}
-
-fn open_plate_fdn_perturbed() -> Option<&'static Board> {
-    static BOARD: OnceLock<Option<Board>> = OnceLock::new();
-    BOARD
-        .get_or_init(|| sfz().map(|_| board(&with_open_plate_fdn_perturbed(shipped_preset()))))
+        .get_or_init(|| sfz().map(|_| board(&with_a_short_body_ring(shipped_preset()))))
         .as_ref()
 }
 
@@ -254,95 +219,50 @@ fn the_register_gate_fails_on_pr7s_hammer_law() {
     }
 }
 
-/// How far the band under the note sits from the recording on the matched
-/// pre-`open_plate_v1` legacy FDN fixture (`open_plate = None`,
-/// `board_mix = 0.35`, `shelf_gain_db = -4.0`, `fdn_t60_lf = 0.65`), dB, by
-/// register. A ratchet: the guard below refuses any change that moves the
-/// legacy FDN fixture's column further out than this measured baseline by more
-/// than the register's take-to-take floor.
+/// How far the band under the note may sit from the recording, dB, by register: a
+/// ratchet, refusing any change that takes it further out than this by more than the
+/// register's take-to-take floor.
 ///
-/// Historically `(2.09, 4.12)` on `fafbb0e` before the OpenPlate refit;
-/// re-baselined to `(2.89, 5.73)` for the refitted Salamander strings/hammer
-/// rendered through the matched legacy FDN board. The tenor went from 2.89 to
-/// 4.07 when the ringing segments were capped at the recordings' level: they had
-/// put 1.2 dB into the band. The owner's decision (`DECISIONS.md` 672).
+/// The numbers are the owner's (`DECISIONS.md` 672) and were read on the same strings
+/// through the soundboard that 675 removed. The shipped board is held to them as they
+/// stand.
 const BODY_AT_THE_FIT: [(Register, f64); 2] = [(Register::Tenor, 4.07), (Register::Treble, 5.73)];
 
-/// The guard on the legacy FDN body-band fit (`DECISIONS.md` 538) and
-/// FDN-invariance of the shipped `open_plate_v1` radiator.
-///
-/// The `open_plate_v1` soundboard is a finite 42.7 ms pure-acoustic radiator
-/// with no legacy 0.65 s FDN ring-out tail (what follows it is `body_modes`), so `fdn_t60_lf` is inactive on
-/// the shipped preset. Accordingly:
-/// 1. On the matched legacy FDN fixture (`open_plate = None`, `board_mix = 0.35`,
-///    `shelf_gain_db = -4.0`), the fitted `fdn_t60_lf = 0.65` still holds the
-///    200-500 ms body band closer than the 0.4 s board `ab057c7` shipped by
-///    more than each register's take-to-take floor.
-/// 2. On the shipped `open_plate` preset, perturbing `fdn_t60_lf` from 0.65 s
-///    to 0.40 s leaves both `Statistic::Body` and `Statistic::Level` invariant
-///    within 1e-5 dB (zero legacy FDN bleed), while reporting the finite
-///    radiator's 200-500 ms diagnostic.
+/// The guard on how long the body rings (`DECISIONS.md` 538, 660): the shipped board holds
+/// the 200-500 ms body band where it was fitted, and closer than one whose body rings
+/// too short by more than each register's take-to-take floor.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
 #[cfg_attr(
     all(not(salamander), not(debug_assertions)),
     ignore = "needs data/salamander"
 )]
-fn the_fitted_board_decay_holds_the_body_band_closer_than_the_old_one() {
-    let preset = shipped_preset();
-    assert!(
-        preset.soundboard.open_plate.is_some(),
-        "the shipped preset must use the finite open_plate radiator"
-    );
-    let (Some(op_now), Some(op_perturbed), Some(legacy_now), Some(legacy_before)) = (
-        shipped(),
-        open_plate_fdn_perturbed(),
-        legacy_fitted_board(),
-        old_board_decay(),
-    ) else {
+fn the_fitted_board_decay_holds_the_body_band_closer_than_a_short_one() {
+    let (Some(now), Some(short)) = (shipped(), short_body_ring()) else {
         panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     for (register, at_the_fit) in BODY_AT_THE_FIT {
-        let a = legacy_now
-            .mean(register, None, Statistic::Body)
-            .expect("cells");
-        let b = legacy_before
-            .mean(register, None, Statistic::Body)
-            .expect("cells");
-        let floor = legacy_now.floor(register, Statistic::Body).expect("cells");
+        let a = now.mean(register, None, Statistic::Body).expect("cells");
+        let b = short.mean(register, None, Statistic::Body).expect("cells");
+        let floor = now.floor(register, Statistic::Body).expect("cells");
+        println!(
+            "{}: {a:+.2} dB, {b:+.2} with the short ring, floor {floor:.2}",
+            register.name()
+        );
         assert!(
             a.abs() <= at_the_fit + floor,
-            "legacy FDN fixture {}: the band under the note reads {a:+.2} dB, out past \
-             its {at_the_fit:.2} at the fit by more than the floor of {floor:.2}\n{}",
+            "{}: the band under the note reads {a:+.2} dB, out past its {at_the_fit:.2} at \
+             the fit by more than the floor of {floor:.2}\n{}",
             register.name(),
-            legacy_now.report()
+            now.report()
         );
         assert!(
             b.abs() - a.abs() > floor,
-            "legacy FDN fixture {}: the body band reads {a:+.2} dB against the 0.4 s \
-             board's {b:+.2}, an improvement of {:.2} against a floor of {floor:.2}\n{}",
+            "{}: the body band reads {a:+.2} dB against the short ring's {b:+.2}, an \
+             improvement of {:.2} against a floor of {floor:.2}\n{}",
             register.name(),
             b.abs() - a.abs(),
-            legacy_now.report()
-        );
-        // OpenPlate FDN-parameter invariance: changing fdn_t60_lf must have zero effect.
-        let op_body = op_now
-            .mean(register, None, Statistic::Body)
-            .expect("cells");
-        let op_body_pert = op_perturbed
-            .mean(register, None, Statistic::Body)
-            .expect("cells");
-        let op_level = op_now
-            .mean(register, None, Statistic::Level)
-            .expect("cells");
-        let op_level_pert = op_perturbed
-            .mean(register, None, Statistic::Level)
-            .expect("cells");
-        assert!(
-            (op_body - op_body_pert).abs() < 1e-5 && (op_level - op_level_pert).abs() < 1e-5,
-            "open_plate {}: perturbing fdn_t60_lf changed Body ({op_body:+.6} -> \
-             {op_body_pert:+.6}) or Level ({op_level:+.6} -> {op_level_pert:+.6})",
-            register.name()
+            now.report()
         );
     }
 }

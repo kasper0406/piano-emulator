@@ -79,8 +79,8 @@ impl From<serde_json::Error> for Error {
     }
 }
 
-impl From<toml::de::Error> for Error {
-    fn from(e: toml::de::Error) -> Self {
+impl From<piano_emulator_schema::ReadError> for Error {
+    fn from(e: piano_emulator_schema::ReadError) -> Self {
         Error::Preset(e.to_string())
     }
 }

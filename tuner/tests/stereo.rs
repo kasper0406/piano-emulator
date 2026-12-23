@@ -8,9 +8,10 @@
 //! spaced pair of microphones — an AKG pair about 12 cm above the strings — two
 //! capsules well inside a wavelength of each other in the bass seeing one
 //! wavefront, and seeing the same sound about 60 % coherent a fraction of a
-//! millisecond apart above it. The engine is **inverted in every band**:
-//! −0.577 in the bass, where `soundboard`'s FDN sends two orthogonal-sign taps
-//! to the two channels, rising to +0.964 at 6-12 kHz, which is what
+//! millisecond apart above it. The engine was **inverted in every band**:
+//! −0.577 in the bass, where the soundboard of the time (an FDN, removed in 675)
+//! sent two orthogonal-sign taps to the two channels, rising to +0.964 at
+//! 6-12 kHz, which is what
 //! `soundboard::pan_for_key` is — one mono voice scaled into two channels, a
 //! pan-pot. Every metric in `REALISM.md` is computed on the mono sum and is
 //! blind to all of it.

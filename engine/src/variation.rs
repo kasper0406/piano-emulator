@@ -18,9 +18,8 @@ use crate::preset::{
 };
 use crate::resonance::MAX_COUPLING;
 use crate::soundboard::{
-    EARLY_HF_HZ, EARLY_LID_SCALE, EARLY_MIX, LF_RADIATION_HZ, MAX_MIC_SPACING_M,
-    MIC_DIFFUSE_COHERENCE, MIC_HEIGHT_M, MIC_POSITION_COLORATION, MIC_UNISON_FIELD_DEPTH,
-    MIC_WIDTH,
+    LF_RADIATION_HZ, MAX_MIC_SPACING_M, MIC_DIFFUSE_COHERENCE, MIC_HEIGHT_M,
+    MIC_POSITION_COLORATION, MIC_UNISON_FIELD_DEPTH, MIC_WIDTH,
 };
 use crate::string::{
     StringParams, MAX_CONTACT_WIDTH, MAX_PARTIAL_SIGMA_SCALE, MIN_MODE_SIGMA,
@@ -133,7 +132,7 @@ impl From<PresetError> for VariationError {
 /// Seeding each subsystem stream purely from `(version, seed, domain)` means:
 /// - the same `(version, seed)` produces the same relative physical shift across
 ///   presets, and
-/// - optional preset sections (`open_plate`, `mics`, `noise.strike`, etc.) never
+/// - optional preset sections (`mics`, `noise.strike`, etc.) never
 ///   shift the random draws of any other subsystem.
 struct Stream {
     state: u64,
@@ -588,18 +587,16 @@ impl Preset {
         // If a custom preset's open_plate crossover already sits below the
         // 190 Hz bass-coherence floor, never lower the corner further and avoid
         // widening stereo past base so 63-125 Hz correlation cannot degrade.
-        let low_corner_guard = self
-            .soundboard
-            .open_plate
-            .as_ref()
-            .is_some_and(|op| f64::from(op.stereo_corner_hz) < BASS_COHERENT_CORNER_HZ);
+        let low_corner_guard =
+            f64::from(self.soundboard.open_plate.stereo_corner_hz) < BASS_COHERENT_CORNER_HZ;
         let z_stereo_eff = if low_corner_guard {
             z_stereo.min(0.0)
         } else {
             z_stereo
         };
 
-        if let Some(ref mut op) = out.soundboard.open_plate {
+        {
+            let op = &mut out.soundboard.open_plate;
             let base_lf = f64::from(op.t60_lf_s);
             let base_mid = f64::from(op.t60_mid_s);
             let base_hf = f64::from(op.t60_hf_s);
@@ -733,40 +730,6 @@ impl Preset {
                     f64::from(OPEN_PLATE_UPRIGHT_CABINET.1),
                 ) as f32;
             }
-        } else {
-            // Legacy soundboard fallback when `open_plate` is absent, with all
-            // rails bounded relative to the validated base for continuity as `a -> 0+`.
-            let sb = &mut out.soundboard;
-            let base_sg = f64::from(sb.shelf_gain_db);
-            sb.shelf_gain_db = (base_sg + a * (0.8 * z_lid + 1.1 * z_bright_eff))
-                .clamp(base_sg.min(-18.0), base_sg.max(6.0)) as f32;
-
-            let base_shz = f64::from(sb.shelf_hz);
-            sb.shelf_hz = (base_shz * (a * 0.12 * z_air_hz).exp()).clamp(
-                base_shz.min(1_000.0).max(f64::from(f32::MIN_POSITIVE)),
-                base_shz.max(12_000.0),
-            ) as f32;
-
-            let fdn_mult = (a * 0.18 * z_plate_decay).exp();
-            let base_lf = f64::from(sb.fdn_t60_lf);
-            let base_hf = f64::from(sb.fdn_t60_hf);
-            sb.fdn_t60_lf = (base_lf * fdn_mult).max(base_lf.min(0.02)) as f32;
-            sb.fdn_t60_hf = (base_hf * fdn_mult).max(base_hf.min(0.01)) as f32;
-
-            if sb.early_reflections.mix > 0.0 {
-                sb.early_reflections.mix = (f64::from(sb.early_reflections.mix) + a * 0.08 * z_lid)
-                    .clamp(f64::from(EARLY_MIX.0), f64::from(EARLY_MIX.1))
-                    as f32;
-            }
-            sb.early_reflections.lid_scale =
-                (f64::from(sb.early_reflections.lid_scale) * (a * 0.14 * z_lid).exp()).clamp(
-                    f64::from(EARLY_LID_SCALE.0),
-                    f64::from(EARLY_LID_SCALE.1),
-                ) as f32;
-            sb.early_reflections.hf_hz =
-                (f64::from(sb.early_reflections.hf_hz) * (a * 0.12 * z_bright_eff).exp())
-                    .clamp(f64::from(EARLY_HF_HZ.0), f64::from(EARLY_HF_HZ.1))
-                    as f32;
         }
 
         // Baffle LF dipole radiation corner.
@@ -877,52 +840,46 @@ impl Preset {
         //   intermediate or full `amount`, while gentle `1 - t^3` makeup keeps
         //   dark/soft seeds well within +-3 dB active RMS at mezzo-forte.
         {
-            let (eq_rms_db, stereo_crest_db) =
-                match (&self.soundboard.open_plate, &out.soundboard.open_plate) {
-                    (Some(b), Some(v)) => {
-                        let d_body = f64::from(v.body_trim_db - b.body_trim_db);
-                        let d_pres = f64::from(v.presence_db - b.presence_db);
-                        let d_air = f64::from(v.air_shelf_db - b.air_shelf_db);
-                        let d_lid = f64::from(v.lid_mix - b.lid_mix);
-                        let d_sw = if b.stereo_width > 0.0 {
-                            (f64::from(v.stereo_width) / f64::from(b.stereo_width)).ln()
-                        } else {
-                            0.0
-                        };
-                        let mut rms = 0.45 * d_body + 0.50 * d_pres + 0.15 * d_air;
-                        let mut crest = 0.50 * d_sw.max(0.0) + 0.60 * d_lid.max(0.0);
-
-                        // Account for realized opt-in upright cabinet + mic coloration
-                        // transfer `g * C(f)` scaled by the wet radiator mix (zero when
-                        // `board_mix == 0`, and bypassed completely on neutral bases so
-                        // `VARIATION_VERSION = 1` replay remains bit-identical).
-                        let wet_mix = f64::from(out.soundboard.board_mix.clamp(0.0, 1.0));
-                        let c_base = ColorationTransfer::from_voicing(b, self.voicing.mics.as_ref());
-                        let c_var = ColorationTransfer::from_voicing(v, out.voicing.mics.as_ref());
-                        if wet_mix > 0.0 && (c_base.is_some() || c_var.is_some()) {
-                            let mut num = 0.0_f64;
-                            let mut den = 0.0_f64;
-                            let mut max_local_db = f64::NEG_INFINITY;
-                            for (&hz, &w) in COLORATION_PROBE_HZ.iter().zip(&COLORATION_PROBE_W) {
-                                let pb = c_base.as_ref().map_or(1.0, |t| t.mag_sq_at(hz));
-                                let pv = c_var.as_ref().map_or(1.0, |t| t.mag_sq_at(hz));
-                                num += w * pv;
-                                den += w * pb;
-                                let local_db = 10.0 * (pv / pb.max(1.0e-30)).log10();
-                                max_local_db = max_local_db.max(local_db);
-                            }
-                            let delta_level = 10.0 * (num / den.max(1.0e-30)).log10();
-                            rms += wet_mix * delta_level;
-                            crest += wet_mix * 0.25 * (max_local_db - delta_level).max(0.0);
-                        }
-                        (rms, crest)
-                    }
-                    _ => {
-                        let d_shelf =
-                            f64::from(out.soundboard.shelf_gain_db - self.soundboard.shelf_gain_db);
-                        (0.25 * d_shelf, 0.0)
-                    }
+            let (eq_rms_db, stereo_crest_db) = {
+                let b = &self.soundboard.open_plate;
+                let v = &out.soundboard.open_plate;
+                let d_body = f64::from(v.body_trim_db - b.body_trim_db);
+                let d_pres = f64::from(v.presence_db - b.presence_db);
+                let d_air = f64::from(v.air_shelf_db - b.air_shelf_db);
+                let d_lid = f64::from(v.lid_mix - b.lid_mix);
+                let d_sw = if b.stereo_width > 0.0 {
+                    (f64::from(v.stereo_width) / f64::from(b.stereo_width)).ln()
+                } else {
+                    0.0
                 };
+                let mut rms = 0.45 * d_body + 0.50 * d_pres + 0.15 * d_air;
+                let mut crest = 0.50 * d_sw.max(0.0) + 0.60 * d_lid.max(0.0);
+
+                // Account for realized opt-in upright cabinet + mic coloration
+                // transfer `g * C(f)` scaled by the wet radiator mix (zero when
+                // `board_mix == 0`, and bypassed completely on neutral bases so
+                // `VARIATION_VERSION = 1` replay remains bit-identical).
+                let wet_mix = f64::from(out.soundboard.board_mix.clamp(0.0, 1.0));
+                let c_base = ColorationTransfer::from_voicing(b, self.voicing.mics.as_ref());
+                let c_var = ColorationTransfer::from_voicing(v, out.voicing.mics.as_ref());
+                if wet_mix > 0.0 && (c_base.is_some() || c_var.is_some()) {
+                    let mut num = 0.0_f64;
+                    let mut den = 0.0_f64;
+                    let mut max_local_db = f64::NEG_INFINITY;
+                    for (&hz, &w) in COLORATION_PROBE_HZ.iter().zip(&COLORATION_PROBE_W) {
+                        let pb = c_base.as_ref().map_or(1.0, |t| t.mag_sq_at(hz));
+                        let pv = c_var.as_ref().map_or(1.0, |t| t.mag_sq_at(hz));
+                        num += w * pv;
+                        den += w * pb;
+                        let local_db = 10.0 * (pv / pb.max(1.0e-30)).log10();
+                        max_local_db = max_local_db.max(local_db);
+                    }
+                    let delta_level = 10.0 * (num / den.max(1.0e-30)).log10();
+                    rms += wet_mix * delta_level;
+                    crest += wet_mix * 0.25 * (max_local_db - delta_level).max(0.0);
+                }
+                (rms, crest)
+            };
 
             let ln_stiff = (0..NUM_KEYS)
                 .map(|i| {

@@ -401,11 +401,6 @@ pub fn fit_strike_direction(
         direction: StrikeDirection {
             vh_db_at_pp: pp as f32,
             vh_db_at_ff: ff as f32,
-            // Nothing in the recordings identifies the per-string share tilt on
-            // its own — it moves the same beat depth the leak does, and one
-            // regression cannot carry two parameters that enter it the same
-            // way. Left neutral, deliberately, rather than split arbitrarily.
-            share_tilt: 0.0,
         },
     })
 }
@@ -482,7 +477,6 @@ pub fn strike_direction_for(swing_db: f64, reference_velocity: u8) -> StrikeDire
     StrikeDirection {
         vh_db_at_pp: (-swing_db * reference_t).clamp(-limit, limit) as f32,
         vh_db_at_ff: (swing_db * (1.0 - reference_t)).clamp(-limit, limit) as f32,
-        share_tilt: 0.0,
     }
 }
 

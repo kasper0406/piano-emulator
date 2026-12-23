@@ -102,19 +102,13 @@ impl MechanismCalibration {
         // The body's ring after the blow is left out: the action is quoted against the
         // strike, not against how long the case rings.
         let mut voicing = preset.soundboard.clone();
-        if voicing.open_plate.is_some() {
-            voicing.body_mix = 0.0;
-        }
+        voicing.body_mix = 0.0;
         let mut board = Soundboard::new(&voicing);
         let mut strike_peak = [0.0f32; ANCHOR_KEYS.len()];
         for (slot, &key) in strike_peak.iter_mut().zip(&ANCHOR_KEYS) {
             *slot = strike_output_peak(preset, shapes, key, &mut board, true);
         }
-        let bass_boundary_peak = if preset
-            .soundboard
-            .open_plate
-            .is_some_and(|op| op.sub_fundamental_hpf)
-        {
+        let bass_boundary_peak = if preset.soundboard.open_plate.sub_fundamental_hpf {
             strike_output_peak(
                 preset,
                 shapes,

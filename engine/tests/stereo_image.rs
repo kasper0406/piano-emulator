@@ -232,12 +232,7 @@ fn faults(path: &std::path::Path) -> Vec<String> {
     let notes = compass(&preset);
     // The same instrument with no side in the plate: the pair and the pan law alone.
     let mut narrow = preset.clone();
-    narrow
-        .soundboard
-        .open_plate
-        .as_mut()
-        .expect("open plate")
-        .stereo_width = 0.0;
+    narrow.soundboard.open_plate.stereo_width = 0.0;
     let narrow = compass(&narrow);
 
     let from = |key: u8| usize::from(key - FIRST_KEY);
@@ -249,14 +244,7 @@ fn faults(path: &std::path::Path) -> Vec<String> {
     let ild = |notes: &[Note]| percentile(notes.iter().map(|n| n.treble_ild_db), 50).abs();
     let past_the_pan = (ild(&notes[treble.clone()]) - ild(&narrow[treble])).max(0.0);
     // The side the plate itself adds, as a share of what its `stereo_width` stands for.
-    let width = f64::from(
-        preset
-            .soundboard
-            .open_plate
-            .as_ref()
-            .expect("open plate")
-            .stereo_width,
-    );
+    let width = f64::from(preset.soundboard.open_plate.stereo_width);
     let added = |keys: std::ops::RangeInclusive<usize>, side: fn(&Note) -> f64| {
         let median = |notes: &[Note]| percentile(notes[keys.clone()].iter().map(side), 50);
         (median(&notes) - median(&narrow)) / width.powi(2)

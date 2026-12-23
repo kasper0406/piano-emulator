@@ -128,7 +128,6 @@ fn main() {
         b1.voicing.strike_direction = Some(StrikeDirection {
             vh_db_at_pp: 12.0,
             vh_db_at_ff: -12.0,
-            share_tilt: 0.2,
         });
         if let Some(bridge) = &mut b1.voicing.bridge {
             bridge.radiated_share = 0.9;
@@ -145,7 +144,6 @@ fn main() {
         b2.voicing.strike_direction = Some(StrikeDirection {
             vh_db_at_pp: -12.0,
             vh_db_at_ff: 12.0,
-            share_tilt: -0.2,
         });
         if let Some(bridge) = &mut b2.voicing.bridge {
             bridge.radiated_share = 0.0;

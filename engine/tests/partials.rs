@@ -463,7 +463,7 @@ fn cells(preset: &Preset) -> Vec<(&'static str, usize, f64, PartialStats)> {
 /// and that is inside 0.5 cents over every partial of every key
 /// (`string::tests::partials_sit_where_the_formula_asks_for_them`, worst 0.166).
 /// What a render adds is the tracker: a 2.7 s complex demodulation through the
-/// soundboard's diffuse field, with the partial's own beat inside the window and
+/// soundboard's own ring, with the partial's own beat inside the window and
 /// its neighbours' skirts on either side. Asserting the two separately says
 /// which is which, and the second is a measurement of the harness rather than of
 /// the instrument. Over these eleven cells the construction's own offset is
@@ -664,7 +664,7 @@ fn c6_still_has_an_aftersound_under_its_fundamental() {
 fn the_strike_lands_at_the_level_it_always_did() {
     // Pinned v3 strike peak levels (dBFS) across the compass and velocity range
     // (`Preset::default()` with `open_plate_v1`, which restores the ~5 dB gain
-    // previously lost to legacy EarlyReflections L1 tap normalization), held
+    // an earlier soundboard lost), held
     // within ±0.5 dB. The peak is the louder ear's, so it moves with the phase of the
     // plate's side where the power of both ears does not (`DECISIONS.md` 620).
     const PINNED_V3: [(u8, u16, f64); 18] = [
@@ -887,7 +887,6 @@ fn only_a_strike_direction_makes_the_render_depend_on_velocity() {
     voiced.voicing.strike_direction = Some(StrikeDirection {
         vh_db_at_pp: -8.0,
         vh_db_at_ff: 8.0,
-        share_tilt: 0.2,
     });
     voiced
         .validate()

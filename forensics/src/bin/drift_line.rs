@@ -44,10 +44,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let spread = 0.1 * step as f32;
         let mut preset = base.clone();
         preset.voicing.polarization_pan_spread = spread;
+        let mut preset = EnginePreset::from_toml(&preset.to_toml())?;
+        // After the round trip: the file does not hold it.
         if let Some(mix) = board_mix {
             preset.soundboard.board_mix = mix;
         }
-        let preset = EnginePreset::from_toml(&preset.to_toml())?;
 
         let drift_of = |keys: &[u8]| -> f64 {
             let mut d: Vec<f64> = keys

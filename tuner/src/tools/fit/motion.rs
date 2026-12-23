@@ -402,12 +402,10 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             Some(swing) => {
                 let direction = strike_direction_for(sign * swing, REFERENCE_VELOCITY);
                 println!(
-                    "  -> swing {:+.2} dB: vh_db_at_pp {:+.2}, vh_db_at_ff {:+.2}, \
-                     share_tilt {:.2}",
+                    "  -> swing {:+.2} dB: vh_db_at_pp {:+.2}, vh_db_at_ff {:+.2}",
                     sign * swing,
                     direction.vh_db_at_pp,
-                    direction.vh_db_at_ff,
-                    direction.share_tilt
+                    direction.vh_db_at_ff
                 );
                 preset.voicing.strike_direction = (swing != 0.0).then_some(direction);
             }

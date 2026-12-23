@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! cargo run --release -p forensics --bin side_injection -- [variant]
-//! variants: fdn | board-ap | mid-ap | all   (default: all)
+//! variants: board-ap | mid-ap | all   (default: all)
 //! ```
 //!
 //! # The hypothesis this instrument tests
@@ -31,6 +31,9 @@
 //! *pair* energy. `pair-over-mono` is a ratio of two of the take's own numbers
 //! and says nothing about how loud the band is; `pair share` does. See the
 //! verdict the run prints.
+//!
+//! Item 417 also ran a third source, the difference tap of the feedback delay
+//! network the soundboard had then. It went with that soundboard (675).
 
 use std::f64::consts::TAU;
 use std::path::Path;
@@ -259,19 +262,11 @@ fn median(v: &mut Vec<f64>) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
-// The three candidate side sources
+// The two candidate side sources
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Source {
-    /// **The real implementation's own signal.** The board path's difference
-    /// tap `l − r`, recovered from a `board_mix = 1.0` render by dividing out
-    /// the one-pole coherence highpass the engine puts on it, then band-limited
-    /// to [`INJECT_HZ`] instead of highpassed. This is literally
-    /// `soundboard::Fdn`'s `s = 0.5*(l - r)` before `side_b` acts on it, so a
-    /// shipped stage would need no new signal at all — only a different filter
-    /// on one that already exists.
-    Fdn,
     /// **The surrogate the mandate names.** The board-path-only render's own
     /// *mid*, band-limited and pushed through a three-stage Schroeder allpass
     /// chain so that it is decorrelated from everything already in the pair.
@@ -279,36 +274,17 @@ enum Source {
     BoardAllpass,
     /// The same decorrelation applied to the **whole bare render's mid** —
     /// direct path included, so it is alive from the first sample where the
-    /// two board-derived sources are not. The optimistic bound.
+    /// board-derived source is not. The optimistic bound.
     MidAllpass,
 }
 
 impl Source {
     fn name(self) -> &'static str {
         match self {
-            Source::Fdn => "fdn",
             Source::BoardAllpass => "board-ap",
             Source::MidAllpass => "mid-ap",
         }
     }
-}
-
-/// The engine's board-side coherence highpass, exactly as `soundboard::Fdn`
-/// runs it: `lp += b (s - lp); hp = s - lp`, i.e.
-/// `H(z) = (1-b)(1 - z^-1) / (1 - (1-b) z^-1)`.
-fn coherence_highpass(b: f64, f: f64) -> C64 {
-    let z1 = C64::from_polar(1.0, -TAU * f / SR);
-    C64::new(1.0 - b, 0.0) * (C64::new(1.0, 0.0) - z1) / (C64::new(1.0, 0.0) - z1 * (1.0 - b))
-}
-
-/// The one-pole coefficient the shipped preset's mic voicing produces
-/// (`Mics::new`).
-fn diffuse_b(v: &MicVoicing) -> f64 {
-    const MIC_DIFFUSE_POLE_K: f64 = 0.4266;
-    const SPEED_OF_SOUND: f64 = 343.0;
-    let hz = MIC_DIFFUSE_POLE_K * SPEED_OF_SOUND / f64::from(v.spacing_m) * f64::from(v.diffuse_coherence);
-    let w = (TAU * hz / SR).min(std::f64::consts::PI);
-    1.0 - (-w).exp()
 }
 
 /// A Schroeder allpass `(-c + z^-m)/(1 - c z^-m)` — unit modulus at every
@@ -396,30 +372,7 @@ fn build_key(
     let b = forward(&br, n, &mut planner);
 
     // --- the injection source, as a full spectrum, at unit gain ---
-    let mics = preset.voicing.mics.expect("the measured preset has a pair");
-    let bcoef = diffuse_b(&mics);
     let mut x: Vec<C64> = match source {
-        Source::Fdn => {
-            // side of the board-only render = HP(0.5*(l - r)); divide the
-            // highpass out to recover the raw difference tap.
-            let ca = forward(&cl, n, &mut planner);
-            let cb = forward(&cr, n, &mut planner);
-            (0..n)
-                .map(|j| {
-                    let f = bin_hz(j, n);
-                    let s = (ca[j] - cb[j]) * 0.5;
-                    let mut h = coherence_highpass(bcoef, f);
-                    if j > n / 2 {
-                        h = h.conj();
-                    }
-                    if h.norm() < 1e-12 {
-                        C64::new(0.0, 0.0)
-                    } else {
-                        s / h
-                    }
-                })
-                .collect()
-        }
         Source::BoardAllpass => {
             let ca = forward(&cl, n, &mut planner);
             let cb = forward(&cr, n, &mut planner);
@@ -1245,9 +1198,7 @@ bare r0 | **treated r0** | REF pair share | bare pair share | **treated pair sha
     println!("\n## 5. The gates' own statistics, on the treated renders\n");
     let audios: Vec<Audio> = rendered.iter().map(|(a, ..)| a.clone()).collect();
     // **The strike window** (`DECISIONS.md` 379's own measurement, on the
-    // injected band). A nodal line radiates from the first sample; a
-    // board-derived tap cannot, because the FDN's shortest delay line is 149
-    // samples and its difference is exactly zero for 3.1 ms.
+    // injected band). A nodal line radiates from the first sample.
     {
         let (ilo, ihi) = inject_hz();
         let win = (0.010 * SR) as usize;
@@ -1527,10 +1478,9 @@ injection.\n"
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arg = std::env::args().nth(1).unwrap_or_else(|| "all".to_string());
     let sources: Vec<Source> = match arg.as_str() {
-        "fdn" => vec![Source::Fdn],
         "board-ap" => vec![Source::BoardAllpass],
         "mid-ap" => vec![Source::MidAllpass],
-        _ => vec![Source::Fdn, Source::BoardAllpass, Source::MidAllpass],
+        _ => vec![Source::BoardAllpass, Source::MidAllpass],
     };
     let grid = grid();
     let cp = control_points(&grid);
