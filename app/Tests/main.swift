@@ -13,6 +13,7 @@
 import AVFoundation
 import AudioToolbox
 import CPianoEmulator
+import Combine
 import CoreMIDI
 import Foundation
 
@@ -229,6 +230,13 @@ func the_text_outranks_the_preset_number() throws {
     state[Key.factoryPresetNumber] = 2
     unit.fullState = state
     check(unit.currentPreset?.number == 2, "and saved as number 2 it is preset 2")
+    // Of a version with more of them.
+    state[Key.factoryPresetNumber] = 40
+    unit.fullState = state
+    check(
+        unit.presetError == nil && presetName(unit.fullState) == "name = \"felt-intimate\""
+            && unit.fullState?[Key.factoryPresetNumber] == nil,
+        "and saved as number 40 it plays, and is not saved as 40 again")
 
     // The name in the text is not the instrument either.
     state[Key.presetTOML] = (state[Key.presetTOML] as! String)
@@ -290,21 +298,56 @@ func the_new_piano_starts_with_an_empty_queue() throws {
 
 /// Stops a render in the middle: the time stamp it is given is in a page that
 /// cannot be read until `during` has run. The render block reads the time after
-/// it has its engine and before it plays what was posted.
-var renderStopped = DispatchSemaphore(value: 0)
-var renderMayGoOn = DispatchSemaphore(value: 0)
+/// it has its engine and before it plays what was posted. A signal handler may
+/// call little else than `read` and `write`, hence the pipes; a fault anywhere
+/// but in that page is a real one and ends the process.
+var stampPage: UInt = 0
+var stampPageEnd: UInt = 0
+var renderStopped: (read: Int32, write: Int32) = (-1, -1)
+var renderMayGoOn: (read: Int32, write: Int32) = (-1, -1)
+func makePipe() -> (read: Int32, write: Int32) {
+    var ends: [Int32] = [-1, -1]
+    precondition(pipe(&ends) == 0)
+    return (ends[0], ends[1])
+}
 func interrupt(_ player: Player, during: () -> Void) -> Float {
     let size = Int(getpagesize())
     let page = mmap(nil, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)!
     defer { munmap(page, size) }
     let stamp = page.bindMemory(to: AudioTimeStamp.self, capacity: 1)
     stamp.pointee = player.stamp
-    let handler: @convention(c) (Int32) -> Void = { _ in
-        renderStopped.signal()
-        renderMayGoOn.wait()
+    (stampPage, stampPageEnd) = (UInt(bitPattern: page), UInt(bitPattern: page) + UInt(size))
+    (renderStopped, renderMayGoOn) = (makePipe(), makePipe())
+    defer {
+        for end in [renderStopped, renderMayGoOn] {
+            close(end.read)
+            close(end.write)
+        }
     }
-    let previous = [SIGBUS, SIGSEGV].map { ($0, signal($0, handler)) }
-    defer { for (number, action) in previous { signal(number, action) } }
+    var action = sigaction()
+    action.sa_flags = SA_SIGINFO
+    action.__sigaction_u.__sa_sigaction = { number, info, _ in
+        let address = UInt(bitPattern: info!.pointee.si_addr)
+        guard address >= stampPage, address < stampPageEnd else {
+            // It faults again on return.
+            signal(number, SIG_DFL)
+            return
+        }
+        var byte: UInt8 = 0
+        write(renderStopped.write, &byte, 1)
+        read(renderMayGoOn.read, &byte, 1)
+    }
+    let previous = [SIGBUS, SIGSEGV].map { number in
+        var old = sigaction()
+        sigaction(number, &action, &old)
+        return (number, old)
+    }
+    defer {
+        for (number, old) in previous {
+            var old = old
+            sigaction(number, &old, nil)
+        }
+    }
     mprotect(page, size, PROT_NONE)
     var peak: Float = 0
     let done = DispatchSemaphore(value: 0)
@@ -312,10 +355,11 @@ func interrupt(_ player: Player, during: () -> Void) -> Float {
         peak = player.render(at: stamp)
         done.signal()
     }.start()
-    renderStopped.wait()
+    var byte: UInt8 = 0
+    read(renderStopped.read, &byte, 1)
     during()
     mprotect(page, size, PROT_READ)
-    renderMayGoOn.signal()
+    write(renderMayGoOn.write, &byte, 1)
     done.wait()
     return peak
 }
@@ -472,6 +516,27 @@ func the_plugin_view_plays_in_order() throws {
         controller.noteOff(key: 48)
         let caught = left()
         check(caught > 0.001, "sostenuto \(way), then a release: \(db(caught)) dBFS")
+        controller.panic()
+        player.render()
+    }
+
+    // A pedal that goes down after the panic button and before the next render.
+    for held: Float in [0, 1] {
+        controller.sustain = held
+        controller.noteOn(key: 48, velocity: 100)
+        player.render(seconds: 0.2)
+        controller.panic()
+        controller.sustain = 1
+        let after = player.render(seconds: 0.2)
+        check(after < 0.001, "panic with sustain at \(held) silences: \(db(after)) dBFS")
+        check(
+            unit.appliedParameters[0] == 1 && parameter(PianoParameter.sustain).value == 1,
+            "and a pedal put down right after it is down: \(unit.appliedParameters[0])")
+        controller.noteOn(key: 48, velocity: 100)
+        player.render(seconds: 0.2)
+        controller.noteOff(key: 48)
+        let caught = left()
+        check(caught > 0.001, "and holds a key: \(db(caught)) dBFS")
         controller.panic()
         player.render()
     }
@@ -848,9 +913,11 @@ func withEventList(
 ) {
     var list = MIDIEventList()
     var word: UInt32 = 0x2 << 28 | UInt32(status) << 16 | UInt32(d1) << 8 | UInt32(d2)
-    let packet = MIDIEventListInit(&list, ._1_0)
-    _ = MIDIEventListAdd(&list, MemoryLayout<MIDIEventList>.size, packet, 0, 1, &word)
-    body(&list)
+    withUnsafeMutablePointer(to: &list) {
+        let packet = MIDIEventListInit($0, ._1_0)
+        _ = MIDIEventListAdd($0, MemoryLayout<MIDIEventList>.size, packet, 0, 1, &word)
+        body($0)
+    }
 }
 
 func a_source_that_leaves_lets_go() throws {
@@ -1056,11 +1123,53 @@ func an_unplugged_keyboard_lets_go() throws {
     staying.unplug()
 }
 
-@MainActor
-func the_app_follows_the_hardware() throws {
-    // A component of our own, so that an installed appex is not what answers.
+/// A component of our own, so that an installed appex is not what answers.
+var testComponent: AudioComponentDescription {
     var description = PianoIdentity.componentDescription
     description.componentSubType = 0x5465_7374
+    return description
+}
+
+/// The peak of the next `seconds` of an engine in manual rendering mode.
+func offlinePeak(_ engine: AVAudioEngine, seconds: Double) throws -> Float {
+    let format = engine.manualRenderingFormat
+    let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 512)!
+    var peak: Float = 0
+    for _ in 0..<Int(seconds * format.sampleRate / 512) {
+        _ = try engine.renderOffline(512, to: buffer)
+        for frame in 0..<512 { peak = max(peak, abs(buffer.floatChannelData![0][frame])) }
+    }
+    return peak
+}
+
+/// The window closes and opens again while the piano is being strung: the start
+/// the closing overtook is not the new window's.
+@MainActor
+func a_window_reopened_early_waits_for_its_own_start() throws {
+    let engine = AVAudioEngine()
+    try engine.enableManualRenderingMode(
+        .offline, format: AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)!,
+        maximumFrameCount: 512)
+    let host = AudioHost(engine: engine, description: testComponent)
+    var started = 0
+    let watching = host.$statusLine.sink { if $0.contains(" Hz") { started += 1 } }
+    host.start()
+    check(wait { host.statusLine.hasPrefix("stringing") }, "the piano is being strung")
+    host.stop()
+    host.start()
+    check(wait { host.controller != nil }, "the app starts: \(host.statusLine)")
+    wait(2) { started > 1 }
+    check(started == 1, "once (\(started))")
+    host.controller?.noteOn(key: 60, velocity: 100)
+    let level = try offlinePeak(engine, seconds: 0.3)
+    check(level > 0.001, "and a key sounds: \(db(level)) dBFS")
+    watching.cancel()
+    host.stop()
+    wait(1) { false }
+}
+
+@MainActor
+func the_app_follows_the_hardware() throws {
     let engine = AVAudioEngine()
     func output(_ rate: Double) throws {
         engine.stop()
@@ -1068,16 +1177,7 @@ func the_app_follows_the_hardware() throws {
             .offline, format: AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2)!,
             maximumFrameCount: 512)
     }
-    func peak(seconds: Double) throws -> Float {
-        let format = engine.manualRenderingFormat
-        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 512)!
-        var peak: Float = 0
-        for _ in 0..<Int(seconds * format.sampleRate / 512) {
-            _ = try engine.renderOffline(512, to: buffer)
-            for frame in 0..<512 { peak = max(peak, abs(buffer.floatChannelData![0][frame])) }
-        }
-        return peak
-    }
+    func peak(seconds: Double) throws -> Float { try offlinePeak(engine, seconds: seconds) }
     func units() -> [AVAudioUnit] {
         engine.attachedNodes.compactMap { $0 as? AVAudioUnit }
             .filter { $0.auAudioUnit is PianoAudioUnit }
@@ -1089,7 +1189,7 @@ func the_app_follows_the_hardware() throws {
     }
 
     try output(44100)
-    let host = AudioHost(engine: engine, description: description)
+    let host = AudioHost(engine: engine, description: testComponent)
     host.start()
     host.start()  // a second window
     check(wait { host.controller != nil }, "the app starts: \(host.statusLine)")
@@ -1149,6 +1249,24 @@ func the_app_follows_the_hardware() throws {
             held.receive($0, from: source, forward: sender.send(eventList:))
         }
     }
+    // A keyboard's pedal goes down once the panic button has let go of
+    // everything: the view changes after that.
+    held.add(1)
+    controller.sustain = 1
+    var pressed = false
+    let watching = controller.objectWillChange.sink {
+        guard !pressed else { return }
+        pressed = true
+        play(1, 0xB0, 64, 127)
+    }
+    controller.panic()
+    watching.cancel()
+    _ = try peak(seconds: 0.1)
+    check(
+        pressed && sustain() == 1 && held.position(64) == 1,
+        "a pedal pressed after the panic button stays down: \(sustain())")
+    held.remove([1], release: sender.send)
+
     for renderBetween in [true, false] {
         let when = renderBetween ? "in a later render" : "in the same render"
         held.add(1)
@@ -1311,6 +1429,10 @@ let tests: [(String, () throws -> Void)] = [
     ("the_factory_presets_are_all_there", the_factory_presets_are_all_there),
     ("a_source_that_leaves_lets_go", a_source_that_leaves_lets_go),
     ("an_unplugged_keyboard_lets_go", an_unplugged_keyboard_lets_go),
+    (
+        "a_window_reopened_early_waits_for_its_own_start",
+        { try MainActor.assumeIsolated(a_window_reopened_early_waits_for_its_own_start) }
+    ),
     ("the_app_follows_the_hardware", { try MainActor.assumeIsolated(the_app_follows_the_hardware) }),
     (
         "the_window_shows_a_refused_state",
@@ -1326,13 +1448,21 @@ if let name = CommandLine.arguments.dropFirst().first {
     do { try test.1() } catch { check(false, "threw \(error)") }
     exit(failures == 0 ? 0 : 1)
 }
+/// The slowest test takes 50 s here, on a busy machine.
+let deadline: TimeInterval = 600
 var failed: [String] = []
 for (name, _) in tests {
     print("  \(name)")
     let child = Process()
     child.executableURL = Bundle.main.executableURL
     child.arguments = [name]
+    let ended = DispatchSemaphore(value: 0)
+    child.terminationHandler = { _ in ended.signal() }
     try child.run()
+    if ended.wait(timeout: .now() + deadline) == .timedOut {
+        print("    FAIL  not finished after \(Int(deadline)) s")
+        kill(child.processIdentifier, SIGKILL)
+    }
     child.waitUntilExit()
     if child.terminationStatus != 0 || child.terminationReason != .exit {
         if child.terminationReason != .exit {

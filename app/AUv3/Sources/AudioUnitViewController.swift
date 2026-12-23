@@ -99,7 +99,10 @@ final class PluginNoteSink: PianoNoteSink {
                 MIDITranslation.Kind.noteOff, key: UInt32(key), vel: UInt32(velocity)))
     }
 
-    func allNotesOff() {
-        audioUnit.post(MIDITranslation.event(MIDITranslation.Kind.allOff))
+    /// Not `allOff`, which would also lift a pedal moved after the button and
+    /// before the next render.
+    func allNotesOff() -> Bool {
+        audioUnit.post(MIDITranslation.event(MIDITranslation.Kind.allSoundOff))
+        return false
     }
 }
