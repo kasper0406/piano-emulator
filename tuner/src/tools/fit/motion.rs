@@ -59,7 +59,10 @@
 //!    interpolated): `notes.partial_gains` and `notes.partial_sigma_scale`
 //!    (`super::presence`, `DECISIONS.md` 560-563). **Opt-in**, on the
 //!    finished preset, in place of `colour`.
-//! 8. **The segments' cap** — each `notes.duplex` segment brought down to what
+//! 8. **The ring** — a partial still over its recording 4 to 8 s into a held note
+//!    gets a faster decay (`super::ring`, `DECISIONS.md` 683). **Opt-in**, after
+//!    `presence`.
+//! 9. **The segments' cap** — each `notes.duplex` segment brought down to what
 //!    the struck recording of its key has at its frequency (`super::segments`,
 //!    `DECISIONS.md` 672). **Opt-in** and last: it is read against the note.
 //!
@@ -639,7 +642,12 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         super::presence::close_presence(&mut preset, &library, &only);
     }
 
-    // ---- 8. the segments, no louder than the recording has them -------------
+    // ---- 8. no partial ringing on longer than the recording has it -------------
+    if stages.iter().any(|s| s == "ring") {
+        super::ring::shorten_ring(&mut preset, &library, &only)?;
+    }
+
+    // ---- 9. the segments, no louder than the recording has them -------------
     if stages.iter().any(|s| s == "segments") {
         super::segments::cap_segments(&mut preset, &library, &only)?;
     }

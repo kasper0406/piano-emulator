@@ -1,4 +1,4 @@
-//! Stage 8 of `fit`, last: **no segment louder than the piano has it**.
+//! The last stage of `fit`: **no segment louder than the piano has it**.
 //!
 //! `piano-tuner sympathetic` reads `notes.duplex` off the *release* recordings,
 //! and nothing there hears what a segment then does to a note being held. Here

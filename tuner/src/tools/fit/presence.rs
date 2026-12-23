@@ -416,7 +416,7 @@ pub(super) fn engine_of(preset: &Preset) -> piano_emulator::preset::Preset {
 
 /// The key's fundamental and its partials' frequencies as the engine builds
 /// them, up to [`MAX_PARTIAL_HZ`], its bank, or [`MAX_ROW_CELLS`].
-fn partials(
+pub(super) fn partials(
     preset: &Preset,
     engine: &piano_emulator::preset::Preset,
     key: u8,

@@ -57,6 +57,15 @@ use rustfft::{num_complex::Complex64, FftPlanner};
 /// The windows read, seconds from the onset: the strike, the sustain, the tail.
 pub const WINDOWS_S: [(f64, f64); 3] = [(0.0, 0.1), (0.2, 1.0), (1.0, 2.0)];
 
+/// Where `fit --stage ring` hears what is left of a held note, seconds from the
+/// onset: past everything [`WINDOWS_S`] closes, and long enough to average the
+/// beats a low partial has.
+pub const RING_WINDOW_S: (f64, f64) = (4.0, 8.0);
+
+/// How far over its recording a partial may ring there, dB. Two takes of one
+/// beating partial differ by about this.
+pub const RING_SLACK_DB: f64 = 3.0;
+
 /// Number of windows.
 pub const WINDOWS: usize = WINDOWS_S.len();
 
@@ -447,13 +456,34 @@ pub fn partial_powers_db(
     f0: f64,
     sample_rate: f64,
 ) -> Option<[Vec<f64>; WINDOWS]> {
+    powers_in(&WINDOWS_S, channels, partial_hz, f0, sample_rate)
+}
+
+/// [`partial_powers_db`] in the strike and in [`RING_WINDOW_S`].
+pub fn ring_powers_db(
+    channels: &[&[f32]],
+    partial_hz: &[f64],
+    f0: f64,
+    sample_rate: f64,
+) -> Option<[Vec<f64>; 2]> {
+    let windows = [WINDOWS_S[0], RING_WINDOW_S];
+    powers_in(&windows, channels, partial_hz, f0, sample_rate)
+}
+
+fn powers_in<const N: usize>(
+    windows: &[(f64, f64); N],
+    channels: &[&[f32]],
+    partial_hz: &[f64],
+    f0: f64,
+    sample_rate: f64,
+) -> Option<[Vec<f64>; N]> {
     if f0 <= 0.0 || channels.is_empty() {
         return None;
     }
     let mut planner = FftPlanner::<f64>::new();
     let mut total_strike = f64::NAN;
-    let mut out: [Vec<f64>; WINDOWS] = Default::default();
-    for (w, &(t0, t1)) in WINDOWS_S.iter().enumerate() {
+    let mut out: [Vec<f64>; N] = std::array::from_fn(|_| Vec::new());
+    for (w, &(t0, t1)) in windows.iter().enumerate() {
         let a = (t0 * sample_rate).round() as usize;
         let n = ((t1 - t0) * sample_rate).round() as usize;
         if n < 64 || channels.iter().any(|c| c.len() < a + n) {
@@ -520,12 +550,12 @@ pub fn partial_powers_db(
 /// partial one neighbour did not read (it lies past [`MAX_PARTIAL_HZ`] or that
 /// key's bank there) is the other neighbour's alone: a cut-off is not a
 /// measured silence. One neither read is NaN, a cell not closed.
-pub fn interpolated(
+pub fn interpolated<const N: usize>(
     key: u8,
-    lo: (u8, &[Vec<f64>; WINDOWS]),
-    hi: (u8, &[Vec<f64>; WINDOWS]),
+    lo: (u8, &[Vec<f64>; N]),
+    hi: (u8, &[Vec<f64>; N]),
     cells: usize,
-) -> [Vec<f64>; WINDOWS] {
+) -> [Vec<f64>; N] {
     let a = if hi.0 == lo.0 {
         0.0
     } else {
@@ -644,6 +674,24 @@ pub fn corrected_rows(
         }
     }
     (g, s)
+}
+
+/// One pass of `fit --stage ring`: `partial_sigma_scale` raised where a partial
+/// rings on at more than [`RING_SLACK_DB`] over the recording. `over` is render
+/// minus recording in [`RING_WINDOW_S`] and `drop` the render's own fall to it
+/// from the strike, dB. It never lowers a cell, and a NaN moves nothing.
+pub fn shortened_row(sigma: &[f32], over: &[f64], drop: &[f64]) -> Vec<f32> {
+    let mut row = sigma.to_vec();
+    if row.len() < over.len() {
+        row.resize(over.len(), 1.0);
+    }
+    for ((s, &over), &drop) in row.iter_mut().zip(over).zip(drop) {
+        if over > RING_SLACK_DB && drop.is_finite() {
+            let step = (over - RING_SLACK_DB) / drop.max(MIN_DROP_DB[1]);
+            *s = (f64::from(*s) * step.min(MAX_LOG_SIGMA_STEP).exp()) as f32;
+        }
+    }
+    row
 }
 
 #[cfg(test)]
@@ -977,5 +1025,28 @@ mod tests {
         );
         // Below-ceiling scales stay untouched.
         assert_eq!(clamp_top_octave_p1_sigma_scale(0.8, p1_sigma), 0.8);
+    }
+
+    #[test]
+    fn a_partial_that_rings_on_is_shortened_and_no_other() {
+        let (sigma, over) = ([0.25f32, 0.25, 1.0], [15.0, 2.9, -20.0, f64::NAN]);
+        let row = shortened_row(&sigma, &over, &[24.0, 24.0, 24.0, 24.0]);
+        // Half as fast again: 12 dB more over a fall of 24.
+        assert!((row[0] / 0.25 - 0.5f32.exp()).abs() < 1e-6, "{row:?}");
+        assert_eq!(row[1..], [0.25, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn the_ring_is_read_against_the_strike() {
+        let (f0, amp, sigma) = (110.0, [0.3, 0.1], [0.5, 0.2]);
+        let x = note(f0, &amp, &sigma, 8.2, 0.0);
+        let [strike, ring] = ring_powers_db(&[&x], &hz(f0, 2), f0, SR).expect("reads");
+        for k in 0..2 {
+            // exp(-2 sigma t) over a Hann window of 4 s about 6 s, from 0.05 s.
+            let fall = 8.686 * sigma[k] * (6.0 - 0.05);
+            let read = strike[k] - ring[k];
+            assert!((read - fall).abs() < 1.0, "{k}: {read:.1} against {fall:.1}");
+        }
+        assert!(ring_powers_db(&[&x[..7 * 48_000]], &hz(f0, 2), f0, SR).is_none());
     }
 }

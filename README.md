@@ -364,7 +364,10 @@ piano-tuner noise        data/bitklavier-piano-bar presets/concert-grand-d.toml 
 piano-tuner mics         data/bitklavier-piano-bar presets/concert-grand-d.toml ...
 piano-tuner level        data/bitklavier-piano-bar presets/concert-grand-d.toml ...
 piano-tuner fit          data/bitklavier-piano-bar/bitklavier-piano-bar.sfz --stage presence ...   # per channel
-piano-tuner fit          data/bitklavier-piano-bar/bitklavier-piano-bar.sfz --stage segments ...   # last: read against the note
+piano-tuner fit          data/bitklavier-piano-bar/bitklavier-piano-bar.sfz --stage ring ...   # what `presence` leaves ringing on
+piano-tuner level        data/bitklavier-piano-bar presets/concert-grand-d.toml ...
+piano-tuner fit          data/bitklavier-piano-bar/bitklavier-piano-bar.sfz --stage segments ...   # read against the note
+piano-tuner level        data/bitklavier-piano-bar presets/concert-grand-d.toml ...   # last: the segments took some level with them
 piano-tuner bench        data/bitklavier-piano-bar renders/realism-grand presets/concert-grand-d.toml
 piano-tuner compass      data/bitklavier-piano-bar renders/compass-grand presets/concert-grand-d.toml
 piano-tuner listen       data/bitklavier-piano-bar presets/concert-grand-d.toml
