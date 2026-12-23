@@ -665,26 +665,27 @@ fn the_strike_lands_at_the_level_it_always_did() {
     // Pinned v3 strike peak levels (dBFS) across the compass and velocity range
     // (`Preset::default()` with `open_plate_v1`, which restores the ~5 dB gain
     // previously lost to legacy EarlyReflections L1 tap normalization), held
-    // within ±0.5 dB.
+    // within ±0.5 dB. The peak is the louder ear's, so it moves with the phase of the
+    // plate's side where the power of both ears does not (`DECISIONS.md` 620).
     const PINNED_V3: [(u8, u16, f64); 18] = [
-        (21, 40, -45.05),
-        (21, 90, -32.04),
-        (21, 120, -25.66),
-        (45, 40, -39.20),
-        (45, 90, -24.98),
-        (45, 120, -18.84),
-        (60, 40, -38.28),
-        (60, 90, -25.20),
-        (60, 120, -19.23),
-        (84, 40, -36.13),
-        (84, 90, -24.03),
-        (84, 120, -18.53),
-        (96, 40, -36.54),
-        (96, 90, -22.87),
-        (96, 120, -17.46),
-        (108, 40, -37.45),
-        (108, 90, -25.34),
-        (108, 120, -19.61),
+        (21, 40, -45.11),
+        (21, 90, -30.81),
+        (21, 120, -24.56),
+        (45, 40, -38.02),
+        (45, 90, -23.89),
+        (45, 120, -17.77),
+        (60, 40, -38.38),
+        (60, 90, -25.36),
+        (60, 120, -19.48),
+        (84, 40, -35.73),
+        (84, 90, -22.71),
+        (84, 120, -17.70),
+        (96, 40, -36.51),
+        (96, 90, -23.80),
+        (96, 120, -18.61),
+        (108, 40, -38.02),
+        (108, 90, -24.46),
+        (108, 120, -18.64),
     ];
     let preset = Preset::default();
     for &(key, vel, want) in &PINNED_V3 {
