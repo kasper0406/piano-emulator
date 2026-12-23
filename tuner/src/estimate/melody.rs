@@ -1034,10 +1034,10 @@ pub struct NoteTexture {
     /// different parts of the plate — so this is a **balance** against the
     /// recording's number and never against nought.
     pub split_db: f64,
-    /// **How loud this note is**: the A-weighted energy of the note on the
-    /// **mono fold-down**, in dB — in the head from its own strike to the end
-    /// of [`NOTE_WINDOW_S`], the attack counted ([`Taper::Onset`]); in the tail
-    /// over the tail's own window.
+    /// **How loud this note is**: the A-weighted energy of the note, the mean
+    /// over its **channels** (`DECISIONS.md` 671), in dB — in the head from its
+    /// own strike to the end of [`NOTE_WINDOW_S`], the attack counted
+    /// ([`Taper::Onset`]); in the tail over the tail's own window.
     ///
     /// `DECISIONS.md` 456, and it is the column `CONTEXT.md`'s standing warning
     /// predicts: every other column here is a *shape* (`roughness`, `wobble`,

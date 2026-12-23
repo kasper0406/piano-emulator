@@ -307,7 +307,7 @@ cargo run --release -p piano-tuner -- fit \
     --preset presets/salamander-c5.toml --out presets/salamander-c5.toml   # opt-in, per channel, pins each key's level
 cargo run --release -p piano-tuner -- fit \
     data/salamander/SalamanderGrandPiano-V3+20200602.sfz --stage segments \
-    --preset presets/salamander-c5.toml --out presets/salamander-c5.toml   # opt-in: no ringing segment louder than the recording has it
+    --preset presets/salamander-c5.toml --out presets/salamander-c5.toml   # opt-in: no ringing segment louder than the recording has it; from the table `sympathetic` wrote, not its own output
 cargo run --release -p piano-tuner -- noise \
     data/salamander presets/salamander-c5.toml --stage law \
     --out presets/salamander-c5.toml   # last: the strike's velocity law, read on the presence-closed colour

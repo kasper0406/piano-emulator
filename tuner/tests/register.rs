@@ -661,7 +661,8 @@ fn the_fundamentals_hold_their_place(name: &str, sfz: &str) {
         .collect();
     assert_eq!(read.len(), 3);
     for v in &read {
-        println!("{name}, {}", presence_line(v));
+        let register = v.register.name();
+        println!("{name}, {register}: {:.2} dB off (limit 4)", v.value);
     }
     assert!(read.iter().all(|v| v.read > 0 && v.value < 4.0), "{name}");
 }
