@@ -779,9 +779,11 @@ func withEventList(
 ) {
     var list = MIDIEventList()
     var word: UInt32 = 0x2 << 28 | UInt32(status) << 16 | UInt32(d1) << 8 | UInt32(d2)
-    let packet = MIDIEventListInit(&list, ._1_0)
-    _ = MIDIEventListAdd(&list, MemoryLayout<MIDIEventList>.size, packet, 0, 1, &word)
-    body(&list)
+    withUnsafeMutablePointer(to: &list) {
+        let packet = MIDIEventListInit($0, ._1_0)
+        _ = MIDIEventListAdd($0, MemoryLayout<MIDIEventList>.size, packet, 0, 1, &word)
+        body($0)
+    }
 }
 
 func a_source_that_leaves_lets_go() throws {
