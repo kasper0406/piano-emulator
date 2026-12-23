@@ -26,7 +26,7 @@ Full 88-key polyphony with the sustain pedal down runs at roughly a third of one
 - An output device that can run at **48 kHz** for the command-line player, which
   refuses to resample. The plugin and the app take any rate the host offers:
   `ffi/`'s boundary resampler bridges it, and is bypassed bit-exactly at 48 kHz.
-- **Rust 1.84+** (`rustup` default toolchain is fine).
+- **Rust 1.82** (`rust-toolchain.toml` pins it and `rustup` installs it on first use).
 - For `app/` only — the AUv3 and the standalone app — **Xcode** (26.2 here),
   **macOS 14+**, and **XcodeGen** (`brew install xcodegen`).
 
@@ -227,6 +227,14 @@ Tests run with plain `cargo test`; add `--release` to include the performance-bu
 ```sh
 cargo test --release
 ```
+
+A test that cannot run is listed as `ignored` with its reason, and counted in
+the summary, never passed: `needs data/...` (a sample library that is not
+fetched; `PIANO_REQUIRE_DATA=1` makes a missing one a failure instead),
+`wall clock` (listed that way under `RUSTFLAGS="--cfg skip_perf_gates"`, which is
+how CI runs), `slow` (`cargo test --release -- --ignored slow_`), and the known
+gaps. A change that is meant to move the sound regenerates the render reference
+in `engine/tests/render_reference.rs`, whose header has the command.
 
 **Iteration convention:** iterate with plain `cargo test` (the dev profile is
 already `opt-level = 3`, and the release-only perf/calibration gates skip

@@ -115,8 +115,7 @@ fn column() -> Option<(HaloColumn, SampleLibrary)> {
 )]
 fn the_engines_halo_is_as_loud_as_the_recordings_own() {
     let Some((column, _)) = column() else {
-        eprintln!("skipping: the Salamander library is not here");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     assert!(
         column.rows.len() >= 8,
@@ -220,11 +219,6 @@ fn the_between_partial_census_cannot_see_the_halo_at_all() {
     use piano_emulator::render::{render_to_buffer, RenderEvent};
     use piano_emulator::types::{Event, SAMPLE_RATE};
 
-    let Some(sfz) = sfz() else {
-        eprintln!("skipping: the Salamander library is not here");
-        return;
-    };
-    let _ = sfz;
     let shipped = shipped_preset();
     let bare = without_the_halo(shipped.clone());
     let tuner_preset = piano_tuner::preset::Preset::from_toml(
@@ -278,10 +272,10 @@ fn the_between_partial_census_cannot_see_the_halo_at_all() {
 /// reading it without `rt_decay` reads the halo 6 to 9 dB too loud, which is
 /// where `salamander_targets`' `harmLC3` = −31 and `harmLC5` = −39 came from.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn the_reference_pays_the_hold_it_was_recorded_after() {
     let Some(sfz) = sfz() else {
-        eprintln!("skipping: the Salamander library is not here");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let library = SampleLibrary::from_sfz(&sfz).expect("the library reads");
     let resonances = library.mechanism_of(piano_tuner::library::MechanismKind::StringResonance);
@@ -314,10 +308,10 @@ fn the_reference_pays_the_hold_it_was_recorded_after() {
 /// The one number the reference side needs that the library does not carry per
 /// sample, checked against the file rather than trusted.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn the_attack_groups_velocity_law_is_what_this_file_assumes() {
     let Some(sfz) = sfz() else {
-        eprintln!("skipping: the Salamander library is not here");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let text = std::fs::read_to_string(&sfz).expect("the SFZ reads");
     let attack_groups: Vec<f64> = text

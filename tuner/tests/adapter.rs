@@ -23,6 +23,7 @@
 
 use std::path::{Path, PathBuf};
 
+use piano_emulator::preset::Preset;
 use piano_tuner::adapter::{Bands, Layout, LibrarySpec, Source};
 use piano_tuner::library::MechanismKind;
 use piano_tuner::realism::phrase_set;
@@ -82,11 +83,11 @@ fn hash_audio(audio: &Audio) -> u64 {
 const SALAMANDER_REFERENCE_HASH: u64 = 4_099_710_989_447_995_248;
 
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn the_salamander_reference_render_is_bit_exact() {
     let sfz = salamander_sfz();
     if !sfz.is_file() {
-        eprintln!("no data/salamander in this tree; skipping the bit-exactness pin");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     }
     let mut sampler = Sampler::with_config(&sfz, SamplerConfig::default()).expect("the SFZ loads");
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -122,134 +123,157 @@ fn salamander_is_never_generated() {
     );
 }
 
-/// The two new libraries, checked against their own trees: the description is
-/// a claim about what is on disk, and this is where the claim is tested.
-///
-/// Skips without the tree, like every corpus test here.
+/// What `build.rs` told the tests about `data/` is still so. A library that
+/// `PIANO_REQUIRE_DATA` names it told them is there.
 #[test]
-fn the_new_libraries_are_complete_where_they_are_fetched() {
-    for (id, dir, notes, mechanism) in [
-        ("bitklavier-piano-bar", "data/bitklavier-piano-bar", 480, 182),
-        ("vcsl-knight-upright", "data/vcsl-knight-upright", 90, 53),
+fn the_libraries_the_tests_were_built_for_are_the_ones_on_disk() {
+    for (id, built_for) in [
+        ("bitklavier-piano-bar", cfg!(bitklavier_tree)),
+        ("vcsl-knight-upright", cfg!(vcsl_tree)),
     ] {
-        let root = repo().join(dir);
-        if !root.is_dir() {
-            eprintln!("no {dir} in this tree; skipping");
-            continue;
-        }
-        let spec = LibrarySpec::find(id).expect("described");
-        let scan = spec.scan(&root);
-        assert_eq!(
-            scan.present_notes(),
-            notes,
-            "{id}: {} of {} note recordings present; the first missing is {:?}",
-            scan.present_notes(),
-            scan.notes.len(),
-            scan.missing_notes().first().map(|n| &n.relative)
-        );
-        assert_eq!(scan.present_mechanism(), mechanism, "{id}: mechanism census");
-        assert_eq!(scan.recorded_keys().len(), spec.layout.keys().len());
+        let there = repo().join("data").join(id).is_dir();
+        assert_eq!(built_for, there, "data/{id} is not as it was when this was built");
     }
+    for (id, built_for) in [
+        ("salamander", cfg!(salamander)),
+        ("bitklavier-piano-bar", cfg!(bitklavier)),
+        ("vcsl-knight-upright", cfg!(vcsl)),
+    ] {
+        let sfz = if id == "salamander" {
+            salamander_sfz()
+        } else {
+            repo().join("data").join(id).join(format!("{id}.sfz"))
+        };
+        assert!(
+            built_for || !sfz.is_file(),
+            "data/{id} appeared after this was built"
+        );
+        assert!(sfz.is_file() || !built_for, "{} is missing", sfz.display());
+    }
+}
+
+/// The two new libraries, checked against their own trees: the description is
+/// a claim about what is on disk, and this is where the claim is tested. It
+/// runs as soon as there is a tree, so a fetch that stopped half way fails here.
+fn library_is_complete(id: &str, notes: usize, mechanism: usize) {
+    let root = repo().join("data").join(id);
+    let spec = LibrarySpec::find(id).expect("described");
+    let scan = spec.scan(&root);
+    assert_eq!(
+        scan.present_notes(),
+        notes,
+        "{id}: {} of {} note recordings present; the first missing is {:?}",
+        scan.present_notes(),
+        scan.notes.len(),
+        scan.missing_notes().first().map(|n| &n.relative)
+    );
+    assert_eq!(scan.present_mechanism(), mechanism, "{id}: mechanism census");
+    assert_eq!(scan.recorded_keys().len(), spec.layout.keys().len());
+}
+
+#[test]
+#[cfg_attr(not(bitklavier_tree), ignore = "needs data/bitklavier-piano-bar")]
+fn the_bitklavier_library_is_complete() {
+    library_is_complete("bitklavier-piano-bar", 480, 182);
+}
+
+#[test]
+#[cfg_attr(not(vcsl_tree), ignore = "needs data/vcsl-knight-upright")]
+fn the_vcsl_library_is_complete() {
+    library_is_complete("vcsl-knight-upright", 90, 53);
 }
 
 /// A generated map has to be readable by the two things that read maps, and
 /// has to say the same thing to both. `library.rs` decides what is *fitted*;
 /// `sampler.rs` decides what is *rendered*; a map they disagree about would
 /// fit one instrument and score against another.
-#[test]
-fn the_generated_maps_read_the_same_to_the_survey_and_to_the_player() {
-    for (id, dir, keys, layers) in [
-        ("bitklavier-piano-bar", "data/bitklavier-piano-bar", 30, 16),
-        ("vcsl-knight-upright", "data/vcsl-knight-upright", 45, 2),
-    ] {
-        let sfz = repo().join(dir).join(format!("{id}.sfz"));
-        if !sfz.is_file() {
-            eprintln!("no {dir} in this tree; skipping");
-            continue;
-        }
-        let library = SampleLibrary::from_sfz(&sfz).expect("the generated map parses");
-        assert_eq!(library.key_count(), keys, "{id}: recorded keys");
-        assert_eq!(library.sample_count(), keys * layers, "{id}: recordings");
-        for key in library.keys() {
-            assert_eq!(library.layers(key).len(), layers, "{id}: key {key}");
-        }
-        // No gain and no velocity law asserted, on any region, anywhere.
-        assert!(
-            library.samples().all(|s| s.volume_db == 0.0),
-            "{id}: a generated map states a gain"
-        );
-
-        let player = piano_tuner::Instrument::from_sfz(&sfz).expect("the player reads it");
-        assert!(
-            player.ignored_opcodes().is_empty(),
-            "{id}: the player skipped {:?}",
-            player.ignored_opcodes()
-        );
-        // The player's recorded-key set is the survey's, which is the
-        // property `Instrument::rerouted` and the evaluation policy both rest
-        // on.
-        let mut played: Vec<u8> = player
-            .regions()
-            .iter()
-            .filter_map(|r| r.recorded_key())
-            .collect();
-        played.sort_unstable();
-        played.dedup();
-        let surveyed: Vec<u8> = library.keys().collect();
-        for key in &surveyed {
-            assert!(played.contains(key), "{id}: {key} is surveyed but not played");
-        }
+fn map_reads_the_same_to_the_survey_and_to_the_player(id: &str, keys: usize, layers: usize) {
+    let sfz = repo().join("data").join(id).join(format!("{id}.sfz"));
+    let library = SampleLibrary::from_sfz(&sfz).expect("the generated map parses");
+    assert_eq!(library.key_count(), keys, "{id}: recorded keys");
+    assert_eq!(library.sample_count(), keys * layers, "{id}: recordings");
+    for key in library.keys() {
+        assert_eq!(library.layers(key).len(), layers, "{id}: key {key}");
     }
+    // No gain and no velocity law asserted, on any region, anywhere.
+    assert!(
+        library.samples().all(|s| s.volume_db == 0.0),
+        "{id}: a generated map states a gain"
+    );
+
+    let player = piano_tuner::Instrument::from_sfz(&sfz).expect("the player reads it");
+    assert!(
+        player.ignored_opcodes().is_empty(),
+        "{id}: the player skipped {:?}",
+        player.ignored_opcodes()
+    );
+    // The player's recorded-key set is the survey's, which is the
+    // property `Instrument::rerouted` and the evaluation policy both rest
+    // on.
+    let mut played: Vec<u8> = player
+        .regions()
+        .iter()
+        .filter_map(|r| r.recorded_key())
+        .collect();
+    played.sort_unstable();
+    played.dedup();
+    let surveyed: Vec<u8> = library.keys().collect();
+    for key in &surveyed {
+        assert!(played.contains(key), "{id}: {key} is surveyed but not played");
+    }
+}
+
+#[test]
+#[cfg_attr(not(bitklavier), ignore = "needs data/bitklavier-piano-bar")]
+fn the_bitklavier_map_reads_the_same_to_the_survey_and_to_the_player() {
+    map_reads_the_same_to_the_survey_and_to_the_player("bitklavier-piano-bar", 30, 16);
+}
+
+#[test]
+#[cfg_attr(not(vcsl), ignore = "needs data/vcsl-knight-upright")]
+fn the_vcsl_map_reads_the_same_to_the_survey_and_to_the_player() {
+    map_reads_the_same_to_the_survey_and_to_the_player("vcsl-knight-upright", 45, 2);
 }
 
 /// The mechanism census, per library, and the two places the libraries differ
 /// from Salamander in a way a stage has to know about.
-#[test]
-fn the_mechanism_each_library_offers_is_what_its_description_says() {
-    /// One library's census: its id, the tree it lives in, and how many
-    /// recordings of each mechanism kind its description promises.
-    type Census = (&'static str, &'static str, [(MechanismKind, usize); 4]);
-    let cases: [Census; 2] = [
-        (
-            "bitklavier-piano-bar",
-            "data/bitklavier-piano-bar",
-            [
-                (MechanismKind::KeyOff, 88),
-                (MechanismKind::StringResonance, 90),
-                (MechanismKind::PedalDown, 2),
-                (MechanismKind::PedalUp, 2),
-            ],
-        ),
-        (
-            "vcsl-knight-upright",
-            "data/vcsl-knight-upright",
-            [
-                // The upright ships NO unpitched key-off group at all: its 45
-                // releases are the strings still ringing. `noise`'s key-off
-                // term has no material here, and that is a property of the
-                // library rather than of the stage.
-                (MechanismKind::KeyOff, 0),
-                (MechanismKind::StringResonance, 45),
-                (MechanismKind::PedalDown, 4),
-                (MechanismKind::PedalUp, 4),
-            ],
-        ),
-    ];
-    for (id, dir, expected) in cases {
-        let sfz = repo().join(dir).join(format!("{id}.sfz"));
-        if !sfz.is_file() {
-            eprintln!("no {dir} in this tree; skipping");
-            continue;
-        }
-        let library = SampleLibrary::from_sfz(&sfz).expect("parses");
-        for (kind, count) in expected {
-            assert_eq!(
-                library.mechanism_of(kind).len(),
-                count,
-                "{id}: {kind:?}"
-            );
-        }
+fn mechanism_is_what_the_description_says(id: &str, expected: [(MechanismKind, usize); 4]) {
+    let sfz = repo().join("data").join(id).join(format!("{id}.sfz"));
+    let library = SampleLibrary::from_sfz(&sfz).expect("parses");
+    for (kind, count) in expected {
+        assert_eq!(library.mechanism_of(kind).len(), count, "{id}: {kind:?}");
     }
+}
+
+#[test]
+#[cfg_attr(not(bitklavier), ignore = "needs data/bitklavier-piano-bar")]
+fn the_bitklavier_mechanism_is_what_its_description_says() {
+    mechanism_is_what_the_description_says(
+        "bitklavier-piano-bar",
+        [
+            (MechanismKind::KeyOff, 88),
+            (MechanismKind::StringResonance, 90),
+            (MechanismKind::PedalDown, 2),
+            (MechanismKind::PedalUp, 2),
+        ],
+    );
+}
+
+/// The upright ships NO unpitched key-off group at all: its 45 releases are the
+/// strings still ringing. `noise`'s key-off term has no material here, and that
+/// is a property of the library rather than of the stage.
+#[test]
+#[cfg_attr(not(vcsl), ignore = "needs data/vcsl-knight-upright")]
+fn the_vcsl_mechanism_is_what_its_description_says() {
+    mechanism_is_what_the_description_says(
+        "vcsl-knight-upright",
+        [
+            (MechanismKind::KeyOff, 0),
+            (MechanismKind::StringResonance, 45),
+            (MechanismKind::PedalDown, 4),
+            (MechanismKind::PedalUp, 4),
+        ],
+    );
 }
 
 /// The velocity bands are the abscissa of every velocity fit, so what they are
@@ -436,40 +460,70 @@ fn attribution_names_every_library_a_preset_ships_from() {
     }
 }
 
-/// A preset file names the library it was estimated from, in a field a reader
-/// of the file can find. Runs over whatever presets exist, so a new one that
-/// forgets its provenance fails here.
+/// Where a preset's numbers come from, which its description opens with: either
+/// `estimated by piano-tuner from <map>;`, as `piano-tuner fit` writes it, or
+/// `Hand-tuned ` / `Hand-voiced `. Anything else is an error, and so is a
+/// measured preset whose library this crate does not describe or whose
+/// description does not state that library's licence.
+#[derive(Debug, PartialEq)]
+enum Provenance {
+    Measured(&'static str),
+    ByHand,
+}
+
+fn provenance(description: &str) -> Result<Provenance, String> {
+    if description.starts_with("Hand-tuned ") || description.starts_with("Hand-voiced ") {
+        return Ok(Provenance::ByHand);
+    }
+    let (map, credit) = description
+        .strip_prefix("estimated by piano-tuner from ")
+        .ok_or("opens with neither a library nor `Hand-tuned` or `Hand-voiced`")?
+        .split_once("; ")
+        .ok_or("credits nobody after its map")?;
+    let map = Path::new(map);
+    let library = map.parent().and_then(Path::file_name).and_then(|n| n.to_str());
+    let spec = library
+        .and_then(LibrarySpec::find)
+        .ok_or_else(|| format!("{} is in no library this crate describes", map.display()))?;
+    let licence = spec.licence.split(" — ").next().unwrap();
+    if !mentions(credit, licence) {
+        return Err(format!("does not state {}'s licence, {licence}", spec.id));
+    }
+    Ok(Provenance::Measured(spec.id))
+}
+
+/// Runs over whatever presets exist, so a new one that says neither fails here.
 #[test]
-fn every_measured_preset_names_its_library() {
-    let dir = repo().join("presets");
-    for entry in std::fs::read_dir(&dir).unwrap() {
+fn every_preset_states_its_provenance_and_a_measured_one_its_library() {
+    let (mut measured, mut by_hand) = (0, 0);
+    for entry in std::fs::read_dir(repo().join("presets")).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().and_then(|e| e.to_str()) != Some("toml") {
             continue;
         }
         let name = path.file_name().unwrap().to_string_lossy().to_string();
-        // The hand-tuned v1 instrument was authored, not measured.
-        if name == "default.toml" {
-            continue;
+        let preset = Preset::load(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+        match provenance(&preset.description).unwrap_or_else(|e| panic!("{name}: {e}")) {
+            Provenance::Measured(_) => measured += 1,
+            Provenance::ByHand => by_hand += 1,
         }
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            text.contains("description"),
-            "{name}: no description field"
-        );
-        let names_a_library = LibrarySpec::all().iter().any(|spec| {
-            let (licence, _) = spec
-                .licence
-                .split_once(" — ")
-                .unwrap_or((spec.licence, spec.licence));
-            mentions(&text, licence)
-        });
-        assert!(
-            names_a_library,
-            "{name}: names no library licence; a measured preset carries its \
-             provenance in the file, not only in ATTRIBUTION.md"
-        );
     }
+    assert!(measured >= 3 && by_hand >= 4, "{measured} measured, {by_hand} by hand");
+}
+
+#[test]
+fn a_provenance_that_is_not_stated_is_not_guessed() {
+    let measured = |from: &str, licence: &str| {
+        provenance(&format!("estimated by piano-tuner from {from}; {licence}"))
+    };
+    for map in ["data/salamander/a.sfz", "./data/salamander/a.sfz", "/x/salamander/a.sfz"] {
+        assert_eq!(measured(map, "CC-BY 3.0"), Ok(Provenance::Measured("salamander")));
+    }
+    assert!(measured("data/salamander/a.sfz", "CC BY 4.0").is_err(), "another's licence");
+    assert!(measured("data/salamander/CC-BY 3.0.sfz", "CC BY 4.0").is_err(), "in the path");
+    assert!(measured("unknown.sfz", "CC-BY 3.0").is_err(), "no known library");
+    assert!(provenance("These coefficients were measured, not hand-voiced.").is_err());
+    assert!(provenance("Based on Salamander, then hand-tuned.").is_err());
 }
 
 /// **The falsification for the false-beat bank guard** (`DECISIONS.md` 522).

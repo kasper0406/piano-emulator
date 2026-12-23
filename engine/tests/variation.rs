@@ -653,10 +653,46 @@ fn decay_t60(l: &[f32], r: &[f32], w1: (f32, f32), w2: (f32, f32)) -> f64 {
     60.0 * dt / db_drop
 }
 
-/// Full acoustic invariant + diversity sweep across all 7 built-in presets x 12 seeds
-/// at `amount = 1.0`.
+/// The seeds the diversity spans are claimed over.
+const SWEEP_SEEDS: [u64; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+
+/// Acoustic invariants of all 7 built-in presets at `amount = 1.0`, on a quarter
+/// of the sweep's seeds.
 #[test]
-fn all_seven_presets_acoustic_invariants_and_diversity_at_full_amount() {
+fn all_seven_presets_acoustic_invariants_at_full_amount() {
+    acoustic_invariants_and_diversity(&SWEEP_SEEDS[..4]);
+}
+
+/// The whole sweep, 7 presets x 16 seeds, and the diversity across it: how far
+/// the rendered spectra, widths and decays spread is a statement about the
+/// population, and four seeds of it do not make it. Minutes of CPU.
+#[test]
+#[ignore = "slow: the whole seed sweep; run with `--ignored slow_`"]
+fn slow_all_seven_presets_acoustic_invariants_and_diversity_at_full_amount() {
+    acoustic_invariants_and_diversity(&SWEEP_SEEDS);
+}
+
+/// The part of the diversity that needs no render.
+#[test]
+fn the_sweeps_seeds_spread_the_unison_and_the_tuning() {
+    let c4 = usize::from(60u8 - LOWEST_KEY);
+    for name in BUILTIN_PRESETS {
+        let base = load_builtin(name);
+        let (mut detune, mut cents) = (Vec::new(), Vec::new());
+        for seed in SWEEP_SEEDS {
+            let notes = base.varied(Variation::new(1.0, seed)).unwrap().notes;
+            detune.push(notes.detune_cents[c4]);
+            cents.push(1200.0 * (notes.f0_hz[c4] / base.notes.f0_hz[c4]).log2());
+        }
+        let hi = |xs: &[f32]| xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let lo = |xs: &[f32]| xs.iter().copied().fold(f32::INFINITY, f32::min);
+        let (ratio, span) = (hi(&detune) / lo(&detune), hi(&cents) - lo(&cents));
+        assert!(ratio >= 1.50, "{name}: unison detune ratio {ratio:.2}x < 1.50x");
+        assert!(span >= 5.0, "{name}: C4 pitch spread {span:.2} c < 5.0 c");
+    }
+}
+
+fn acoustic_invariants_and_diversity(seeds: &[u64]) {
     assert_eq!(OPEN_PLATE_LEN, 2048);
 
     // Multi-register test piece for RMS, spectral balance, stereo S/M, and bass r0.
@@ -721,7 +757,6 @@ fn all_seven_presets_acoustic_invariants_and_diversity_at_full_amount() {
         .collect();
 
     let c4_idx = usize::from(60u8 - LOWEST_KEY);
-    let seeds: [u64; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
     let cc64_frames = (0.24 * SAMPLE_RATE) as usize;
 
     struct RowResult {
@@ -1018,6 +1053,9 @@ fn all_seven_presets_acoustic_invariants_and_diversity_at_full_amount() {
         println!("{}", row.line);
     }
 
+    if seeds != SWEEP_SEEDS {
+        return;
+    }
     for row in &rows {
         assert!(
             row.rel_ratio >= 1.50,
@@ -1062,8 +1100,22 @@ fn all_seven_presets_acoustic_invariants_and_diversity_at_full_amount() {
 /// - `default.toml` seed 25 (plus seeds 1..=50) stays strictly under `LIMIT_THRESHOLD` on FF10;
 /// - `concert-grand-d.toml` seed 100 stays within `+-3.0 dB` active RMS of base;
 /// - custom `stereo_corner_hz = 160 Hz` base (which starts coherent at `r0 >= 0.95`) stays `r0 >= 0.95` across seeds.
+///
+/// The headroom is read on the seeds a review named and the two loudest of the
+/// first hundred on each preset.
 #[test]
 fn acoustic_regressions_headroom_rms_and_low_corner_coherence() {
+    headroom_rms_and_low_corner_coherence(&[6, 13, 25, 31, 48, 63, 64, 76, 81, 100]);
+}
+
+/// The same with the headroom checked on 100 seeds.
+#[test]
+#[ignore = "slow: the whole seed sweep; run with `--ignored slow_`"]
+fn slow_acoustic_regressions_headroom_rms_and_low_corner_coherence() {
+    headroom_rms_and_low_corner_coherence(&(1..=100).collect::<Vec<_>>());
+}
+
+fn headroom_rms_and_low_corner_coherence(headroom_seeds: &[u64]) {
     let ff_chord: Vec<RenderEvent> = [36u8, 43, 48, 52, 55, 60, 64, 67, 72, 76]
         .into_iter()
         .map(|key| RenderEvent::new(0.0, Event::NoteOn { key, vel: 127 }))
@@ -1084,11 +1136,11 @@ fn acoustic_regressions_headroom_rms_and_low_corner_coherence() {
     .into_iter()
     .collect();
 
-    // 1. default.toml FF10 headroom across 100 seeds at full amount (incl. seeds 25, 31, 48, 76)
+    // 1. default.toml FF10 headroom across `headroom_seeds` at full amount
     //    plus intermediate strength `amount = 0.25` (incl. seed 48).
     let default_base = load_builtin("default.toml");
     let mut worst_default_ff_full = 0.0_f32;
-    for seed in 1_u64..=100 {
+    for &seed in headroom_seeds {
         let varied = default_base.varied(Variation::new(1.0, seed)).unwrap();
         let (l, r) = render_to_buffer(&varied, &ff_chord, 0.5);
         let peak = l.iter().chain(&r).fold(0.0_f32, |m, &v| m.max(v.abs()));
@@ -1110,7 +1162,8 @@ fn acoustic_regressions_headroom_rms_and_low_corner_coherence() {
         );
     }
     println!(
-        "default.toml FF10 max peak: amount=1.0 (100 seeds) {worst_default_ff_full:.5}, amount=0.25 {worst_default_ff_qtr:.5} (< {LIMIT_THRESHOLD:.5})"
+        "default.toml FF10 max peak: amount=1.0 ({} seeds) {worst_default_ff_full:.5}, amount=0.25 {worst_default_ff_qtr:.5} (< {LIMIT_THRESHOLD:.5})",
+        headroom_seeds.len()
     );
 
     // Hot-base headroom preservation: `salamander-c5.toml` (unvaried base FF10 ~0.9847)
@@ -1204,7 +1257,7 @@ fn acoustic_regressions_headroom_rms_and_low_corner_coherence() {
     }
 
     // 4. Upright cabinet + mic coloration presets stay strictly below LIMIT_THRESHOLD
-    //    on FF10 across 100 seeds at full amount and intermediate amount=0.25, and
+    //    on FF10 across `headroom_seeds` at full amount and intermediate amount=0.25, and
     //    converge continuously (both controls and synthesized FIR kernels) as amount -> 0+.
     for name in ["upright-parlour.toml", "vintage-honkytonk.toml"] {
         let base = load_builtin(name);
@@ -1215,7 +1268,7 @@ fn acoustic_regressions_headroom_rms_and_low_corner_coherence() {
             "{name} unvaried base FF10 peak {base_ff:.5} >= {LIMIT_THRESHOLD:.5}"
         );
         let mut worst_full = 0.0_f32;
-        for seed in 1_u64..=100 {
+        for &seed in headroom_seeds {
             let varied = base.varied(Variation::new(1.0, seed)).unwrap();
             let (l, r) = render_to_buffer(&varied, &ff_chord, 0.5);
             let peak = l.iter().chain(&r).fold(0.0_f32, |m, &v| m.max(v.abs()));
@@ -1235,7 +1288,8 @@ fn acoustic_regressions_headroom_rms_and_low_corner_coherence() {
             );
         }
         println!(
-            "{name} FF10 peak: base {base_ff:.5}, amount=1.0 (100 seeds) max {worst_full:.5} (< {LIMIT_THRESHOLD:.5})"
+            "{name} FF10 peak: base {base_ff:.5}, amount=1.0 ({} seeds) max {worst_full:.5} (< {LIMIT_THRESHOLD:.5})",
+            headroom_seeds.len()
         );
     }
 
