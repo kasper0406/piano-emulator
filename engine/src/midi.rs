@@ -49,18 +49,18 @@
 //!
 //! # A key that several parts play
 //!
-//! A part is one channel of one track. Every note on is a hold on its key, and
-//! the key comes up when the last hold on it ends. Within one tick, a note off
-//! that ends its part's earlier note comes before the key's new strike, and
-//! several note ons of one key are one strike at the loudest velocity. A note
-//! off from a part that holds nothing ends another part's earlier note, for
-//! files that write the two halves of a note on different tracks. Nothing else
-//! moves.
+//! A part is one channel of one track. A part holds a key from its note on to
+//! its next note off, however often it strikes the key in between, and the key
+//! comes up when no part holds it. Within one tick, a note off that ends an
+//! earlier note comes before the key's new strike, and several note ons of one
+//! key are one strike at the loudest velocity. A note off from a part that does
+//! not hold the key ends another part's earlier note, for files that write the
+//! two halves of a note on different tracks. Nothing else moves.
 //!
 //! Known limitations:
 //!
-//! - holds are counted, so a part that strikes a key twice and releases it once
-//!   keeps it down, to the end of the file if the other note off never comes;
+//! - overlapping notes of one key in one part all end at its first note off, so
+//!   that a part which strikes twice and releases once leaves no key down;
 //! - an All Notes Off ends the holds of its own channel only, though the engine
 //!   lifts every key; and strikes on either side of one in a tick stay separate;
 //! - pedals have no holds: the last message wins, whichever channel it is on.
@@ -235,12 +235,19 @@ struct Message {
     event: Event,
 }
 
+/// The hold a note off ends: its own part's, or another's from an earlier tick.
+fn ended_by(off: &Message, holds: &[(u64, Part)]) -> Option<usize> {
+    let own = holds.iter().position(|&(_, p)| p == off.part);
+    own.or_else(|| holds.iter().position(|&(t, _)| t < off.tick))
+}
+
 /// Plays every part of a file, sorted by tick, on the one keyboard. The module
 /// docs give the rules.
 fn merge_parts(messages: &[Message]) -> Vec<(u64, Event)> {
     let all_off = |m: &Message| matches!(m.event, Event::AllNotesOff | Event::AllSoundOff);
     let mut out = Vec::with_capacity(messages.len());
-    // The holds on each key, oldest first: when it was struck, and by whom.
+    // The holds on each key, oldest first, one a part: when it was last struck,
+    // and by whom.
     let mut holds: Vec<Vec<(u64, Part)>> = vec![Vec::new(); 128];
 
     for group in messages.chunk_by(|a, b| a.tick == b.tick && !all_off(a) && !all_off(b)) {
@@ -257,8 +264,11 @@ fn merge_parts(messages: &[Message]) -> Vec<(u64, Event)> {
                     for (m, done) in group.iter().zip(&mut done).skip(i) {
                         match m.event {
                             Event::NoteOff { key: k, .. } if k == key => {
-                                let ended = |&(t, p): &(u64, Part)| t < tick && p == m.part;
-                                if let Some(hold) = holds.iter().position(ended) {
+                                let earlier = |&hold: &usize| {
+                                    let (t, p) = holds[hold];
+                                    t < tick && (p == m.part || !strikers.contains(&m.part))
+                                };
+                                if let Some(hold) = ended_by(m, holds).filter(earlier) {
                                     *done = true;
                                     holds.remove(hold);
                                     if holds.is_empty() {
@@ -269,20 +279,21 @@ fn merge_parts(messages: &[Message]) -> Vec<(u64, Event)> {
                             Event::NoteOn { key: k, vel: v } if k == key => {
                                 *done = true;
                                 vel = vel.max(v);
-                                strikers.push((tick, m.part));
+                                strikers.push(m.part);
                             }
                             _ => {}
                         }
                     }
-                    holds.extend(strikers);
+                    for striker in strikers {
+                        holds.retain(|&(_, p)| p != striker);
+                        holds.push((tick, striker));
+                    }
                     out.push((tick, Event::NoteOn { key, vel }));
                     continue;
                 }
                 Event::NoteOff { key, .. } => {
                     let holds = &mut holds[key as usize];
-                    let own = holds.iter().position(|&(_, p)| p == part);
-                    let ended = own.or_else(|| holds.iter().position(|&(t, _)| t < tick));
-                    if let Some(hold) = ended {
+                    if let Some(hold) = ended_by(&group[i], holds) {
                         holds.remove(hold);
                         if !holds.is_empty() {
                             continue;

@@ -105,6 +105,19 @@ fn a_shared_key_is_released_by_its_last_holder() {
     }
 }
 
+/// A part holds a key once, however often it strikes it: its first note off lets
+/// go, unless another part holds the key too.
+#[test]
+fn a_key_struck_twice_is_released_once() {
+    let twice: Track = &[(0, 0x90, 60, 80), (240, 0x90, 60, 90), (480, 0x80, 60, 64)];
+    let other: Track = &[(0, 0x91, 60, 70), (960, 0x81, 60, 50)];
+    let strikes = [(0, on(60, 80)), (240, on(60, 90))];
+    let alone = events(&file(&[twice]));
+    assert_eq!(alone, [&strikes[..], &[(480, off(60, 64))]].concat());
+    let shared = events(&file(&[twice, other]));
+    assert_eq!(shared, [&strikes[..], &[(960, off(60, 50))]].concat());
+}
+
 /// Within a part, the end of an earlier note goes before the strike it meets,
 /// the end of a note struck at the same tick stays behind it, and nothing else
 /// changes place.
@@ -140,8 +153,15 @@ fn note_offs_on_a_track_of_their_own_end_the_notes_of_another() {
     let ons: Track = &[(0, 0x90, 60, 80), (480, 0x90, 60, 90)];
     let offs: Track = &[(480, 0x80, 60, 64), (960, 0x80, 60, 64)];
     for order in [[ons, offs], [offs, ons]] {
-        let events = events(&file(&order));
-        assert!(events.ends_with(&[(480, on(60, 90)), (960, off(60, 64))]));
+        assert_eq!(
+            events(&file(&order)),
+            [
+                (0, on(60, 80)),
+                (480, off(60, 64)),
+                (480, on(60, 90)),
+                (960, off(60, 64))
+            ]
+        );
     }
 }
 
