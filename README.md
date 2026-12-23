@@ -393,6 +393,7 @@ adapter change can move the reference the boards are barred against.
 piano-tuner adapt --list                      # the libraries described here
 data/fetch_bitklavier.sh                      # 2.59 GiB, md5+sha1+sha256 checked
 data/fetch_vcsl_knight_upright.sh             # 625 MiB, sha256 pinned at first fetch
+data/fetch_headroom_piano.sh                  # 140 MB, the recordings' sha256 pinned at first fetch
 ```
 
 Then the same stages, pointed at the new tree — the boards' bars come

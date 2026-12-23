@@ -130,6 +130,7 @@ fn the_libraries_the_tests_were_built_for_are_the_ones_on_disk() {
     for (id, built_for) in [
         ("bitklavier-piano-bar", cfg!(bitklavier_tree)),
         ("vcsl-knight-upright", cfg!(vcsl_tree)),
+        ("headroom-piano", cfg!(headroom_tree)),
     ] {
         let there = repo().join("data").join(id).is_dir();
         assert_eq!(built_for, there, "data/{id} is not as it was when this was built");
@@ -138,6 +139,7 @@ fn the_libraries_the_tests_were_built_for_are_the_ones_on_disk() {
         ("salamander", cfg!(salamander)),
         ("bitklavier-piano-bar", cfg!(bitklavier)),
         ("vcsl-knight-upright", cfg!(vcsl)),
+        ("headroom-piano", cfg!(headroom)),
     ] {
         let sfz = if id == "salamander" {
             salamander_sfz()
@@ -181,6 +183,12 @@ fn the_bitklavier_library_is_complete() {
 #[cfg_attr(not(vcsl_tree), ignore = "needs data/vcsl-knight-upright")]
 fn the_vcsl_library_is_complete() {
     library_is_complete("vcsl-knight-upright", 90, 53);
+}
+
+#[test]
+#[cfg_attr(not(headroom_tree), ignore = "needs data/headroom-piano")]
+fn the_headroom_library_is_complete() {
+    library_is_complete("headroom-piano", 150, 0);
 }
 
 /// A generated map has to be readable by the two things that read maps, and
@@ -235,6 +243,12 @@ fn the_vcsl_map_reads_the_same_to_the_survey_and_to_the_player() {
     map_reads_the_same_to_the_survey_and_to_the_player("vcsl-knight-upright", 45, 2);
 }
 
+#[test]
+#[cfg_attr(not(headroom), ignore = "needs data/headroom-piano")]
+fn the_headroom_map_reads_the_same_to_the_survey_and_to_the_player() {
+    map_reads_the_same_to_the_survey_and_to_the_player("headroom-piano", 30, 5);
+}
+
 /// The mechanism census, per library, and the two places the libraries differ
 /// from Salamander in a way a stage has to know about.
 fn mechanism_is_what_the_description_says(id: &str, expected: [(MechanismKind, usize); 4]) {
@@ -276,6 +290,21 @@ fn the_vcsl_mechanism_is_what_its_description_says() {
     );
 }
 
+/// It records the struck notes and nothing else.
+#[test]
+#[cfg_attr(not(headroom), ignore = "needs data/headroom-piano")]
+fn the_headroom_mechanism_is_what_its_description_says() {
+    mechanism_is_what_the_description_says(
+        "headroom-piano",
+        [
+            (MechanismKind::KeyOff, 0),
+            (MechanismKind::StringResonance, 0),
+            (MechanismKind::PedalDown, 0),
+            (MechanismKind::PedalUp, 0),
+        ],
+    );
+}
+
 /// The velocity bands are the abscissa of every velocity fit, so what they are
 /// is a decision and not an implementation detail (`DECISIONS.md` 519).
 #[test]
@@ -312,6 +341,12 @@ fn the_velocity_abscissa_of_each_library_is_pinned() {
     // The upright's two.
     let upright = LibrarySpec::find("vcsl-knight-upright").unwrap();
     assert_eq!(upright.bands.bands(), vec![(1, 63), (64, 127)]);
+
+    // The small grand's five, from the library's own map.
+    let small = LibrarySpec::find("headroom-piano").unwrap();
+    let small: Vec<u16> =
+        small.bands.bands().iter().map(|&(lo, hi)| (u16::from(lo) + u16::from(hi)) / 2).collect();
+    assert_eq!(small, vec![30, 74, 97, 112, 123]);
 }
 
 /// The layouts, and the tie-break the whole-tone library forced.

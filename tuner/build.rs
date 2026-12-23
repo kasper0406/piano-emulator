@@ -12,10 +12,11 @@
 use std::path::Path;
 
 /// The cfg each library sets, its directory under `data/`, and its map.
-const LIBRARIES: [(&str, &str, &str); 3] = [
+const LIBRARIES: [(&str, &str, &str); 4] = [
     ("salamander", "salamander", "SalamanderGrandPiano-V3+20200602.sfz"),
     ("bitklavier", "bitklavier-piano-bar", "bitklavier-piano-bar.sfz"),
     ("vcsl", "vcsl-knight-upright", "vcsl-knight-upright.sfz"),
+    ("headroom", "headroom-piano", "headroom-piano.sfz"),
 ];
 
 fn main() {
