@@ -77,6 +77,7 @@ use piano_emulator::types::{Event, BLOCK};
 
 use crate::audio::Audio;
 use crate::cache::{self, Fingerprint};
+use crate::estimate::level::{head_level_db, HEAD_S};
 use crate::SAMPLE_RATE;
 
 /// Bump when the *layout* of a key changes — i.e. when this module starts
@@ -90,6 +91,23 @@ const ENGINE_CACHE_VERSION: u32 = 1;
 /// nonlinearity, and long enough to include the board's field but not so long
 /// that every process pays for a second of DSP.
 const PROBE: (u8, u16, f32) = (60, 90, 0.35);
+
+/// The engine's level at one key, dB ([`head_level_db`]).
+///
+/// One render for the stage that fits a level and the gate that reads it: the
+/// silence before the strike, and where in a block the strike falls, move a
+/// level by up to 0.14 dB, which is a verdict when a key stands at its bar.
+pub fn engine_level_db(preset: &Preset, key: u8, velocity: u8) -> f64 {
+    const PREROLL_S: f64 = 0.05;
+    let strike = Event::NoteOn {
+        key,
+        vel: u16::from(velocity),
+    };
+    let events = [RenderEvent::new(PREROLL_S as f32, strike)];
+    let seconds = PREROLL_S + HEAD_S + 0.05;
+    let (left, right) = render_to_buffer(preset, &events, seconds as f32);
+    head_level_db(&[&left, &right], f64::from(SAMPLE_RATE))
+}
 
 /// One note, as the stereo boards render one: a strike at `preroll` samples
 /// into a buffer of `preroll + duration`, with the preroll then dropped.

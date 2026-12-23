@@ -41,7 +41,7 @@ use rayon::prelude::*;
 use piano_emulator::render::{render_to_buffer, RenderEvent};
 use piano_emulator::types::Event;
 use piano_tuner::estimate::colour::bracketing;
-use piano_tuner::estimate::melody::a_weighted_channels_db;
+use piano_tuner::estimate::level::{head_level_db, HEAD_S};
 use piano_tuner::estimate::presence::{
     clamp_top_octave_p1_sigma_scale, corrected_rows_screened, decay_residuals_screened, drops,
     errors_screened, interpolated_screened, mean_rows, partial_powers_db,
@@ -57,10 +57,9 @@ use piano_tuner::{audio, detect_onset, SampleLibrary, SAMPLE_RATE};
 
 const SR: f64 = SAMPLE_RATE as f64;
 
-/// The level stage's own velocity, window and per-channel reading, so that the
-/// level this stage pins is the number that stage wrote.
+/// The level stage's own velocity, so that the level this stage pins is the
+/// number that stage wrote.
 const LEVEL_VELOCITY: u8 = piano_tuner::realism::ODE_MELODY_VEL;
-const LEVEL_HEAD_S: f64 = 0.45;
 
 /// Silence before the strike in every render, and its length past the last
 /// window, with room for the onset search.
@@ -469,7 +468,7 @@ fn render(engine: &piano_emulator::preset::Preset, key: u8, vel: u8) -> Vec<Vec<
     ]
 }
 
-/// Each key's level as the level stage reads it: A-weighted, per channel.
+/// Each key's level as the level stage reads it.
 fn levels_of(engine: &piano_emulator::preset::Preset, closures: &[Closure]) -> Vec<f64> {
     closures
         .par_iter()
@@ -482,14 +481,8 @@ fn levels_of(engine: &piano_emulator::preset::Preset, closures: &[Closure]) -> V
                 },
             )];
             let (left, right) =
-                render_to_buffer(engine, &events, (PREROLL_S + LEVEL_HEAD_S + 0.05) as f32);
-            let skip = (PREROLL_S * SR) as usize;
-            let cut = |c: &[f32]| -> Vec<f32> {
-                let c = &c[skip.min(c.len())..];
-                c[..((LEVEL_HEAD_S * SR) as usize).min(c.len())].to_vec()
-            };
-            let (l, r) = (cut(&left), cut(&right));
-            a_weighted_channels_db(&[&l, &r], SR)
+                render_to_buffer(engine, &events, (PREROLL_S + HEAD_S + 0.05) as f32);
+            head_level_db(&[&left, &right], SR)
         })
         .collect()
 }
