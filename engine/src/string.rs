@@ -102,7 +102,9 @@
 //! [`Voicing`].
 
 use crate::modal::ModalBank;
-use crate::preset::{FalseBeat, StrikeDirection, UnisonField, Voicing, NOMINAL_STRIKE_VELOCITY};
+use crate::preset::{
+    FalseBeat, StrikeDirection, UnisonField, Voicing, MAX_SHARE_TILT, NOMINAL_STRIKE_VELOCITY,
+};
 use crate::resonance::BridgeFilter;
 use crate::types::{
     db_to_amp, velocity_from_midi, BLOCK, MAX_PARTIALS, MAX_PARTIAL_RATIO, MAX_UNISON, SAMPLE_RATE,
@@ -861,6 +863,10 @@ impl PartialSolution {
 /// taken about the row's mean, which is exactly 1, so the group's total
 /// excitation is the same at every velocity and nothing here is a second
 /// loudness law.
+///
+/// The strings an una corda blow reaches take the missed one's share in
+/// proportion to their own, so the hammer's whole force arrives and pushes on
+/// every string it meets — equally where the row gives none of them any.
 fn strike_vector(
     voicing: &Voicing,
     n: usize,
@@ -869,11 +875,22 @@ fn strike_vector(
     out: &mut [Cx; MAX_UNISON],
     tilt: &mut [Cx; MAX_UNISON],
 ) {
+    let mean = (0..struck)
+        .map(|j| f64::from(voicing.strike_share(j, n)))
+        .sum::<f64>()
+        / struck as f64;
+    let gain_k = gain_k * n as f64 / struck as f64;
     for (j, (slot, dslot)) in out[..n].iter_mut().zip(&mut tilt[..n]).enumerate() {
         if j < struck {
-            let share = f64::from(voicing.strike_share(j, n));
+            let mut share = f64::from(voicing.strike_share(j, n));
+            if struck < n {
+                share = if mean > 0.0 { share / mean } else { 1.0 };
+            }
             *slot = Cx::new(share * gain_k, 0.0);
-            *dslot = Cx::new((share - 1.0) * gain_k, 0.0);
+            // Under una corda no tilt takes a share below nothing. Where that
+            // binds, the total moves with the tilt, by a tenth at most.
+            let floor = if struck < n { -share / f64::from(MAX_SHARE_TILT) } else { -1.0 };
+            *dslot = Cx::new((share - 1.0).max(floor) * gain_k, 0.0);
         } else {
             *slot = Cx::ZERO;
             *dslot = Cx::ZERO;
@@ -2641,21 +2658,45 @@ mod tests {
             assert_eq!(a.hz, b.hz, "una corda moved a mode's frequency");
             assert_eq!(a.sigma, b.sigma, "una corda moved a mode's decay");
         }
-        // One string fewer under the hammer is a quieter note ...
-        assert!(s.partial_gain(1) < 0.8 * {
-            let mut plain = PianoString::new(
-                preset.string_params(60),
-                &preset.voicing,
-                PartialShaping::default(),
-            );
-            plain.set_una_corda(false);
-            plain.partial_gain(1)
-        });
-        // ... and putting the pedal back restores the mixture exactly.
+        // One string fewer under the hammer does not lose that string's share
+        // of the blow: the two it meets carry all of it, in another mixture.
+        let una_gain = s.partial_gain(1);
         s.set_una_corda(false);
+        assert!(
+            (una_gain / s.partial_gain(1) - 1.0).abs() < 0.01,
+            "una corda puts {una_gain} into the partial against {}",
+            s.partial_gain(1)
+        );
+        let moved = full
+            .iter()
+            .zip(&soft)
+            .fold(0.0f32, |m, (a, b)| m.max((a.gain_re - b.gain_re).abs()));
+        assert!(moved > 0.1 * una_gain, "una corda left the mixture alone");
+        // ... and putting the pedal back restores the mixture exactly.
         for (a, b) in full.iter().zip(&s.partial_modes(1)) {
             assert_eq!(a.gain_re, b.gain_re);
             assert_eq!(a.gain_im, b.gain_im);
+        }
+    }
+
+    /// A hammer pushes: whatever valid row the shares come from, an una corda
+    /// blow pulls on no string and gives those it meets the whole of its force.
+    #[test]
+    fn a_lopsided_group_is_never_pulled_by_the_hammer() {
+        let mut voicing = preset().voicing;
+        let tilt = f64::from(MAX_SHARE_TILT);
+        for row in [[0.2, 2.6, 0.2], [0.1, 2.8, 0.1], [0.0, 0.0, 3.0], [1.0, 1.0, 1.0]] {
+            voicing.unison_layout[2].share = row.to_vec();
+            let (mut u, mut d) = ([Cx::ZERO; MAX_UNISON], [Cx::ZERO; MAX_UNISON]);
+            strike_vector(&voicing, 3, 1.0, 2, &mut u, &mut d);
+            for tau in [-tilt, 0.0, tilt] {
+                assert!(u.iter().zip(&d).all(|(f, df)| f.re + tau * df.re >= -1.0e-12), "{row:?}");
+            }
+            assert!((u.iter().map(|f| f.re).sum::<f64>() - 3.0).abs() < 1.0e-6, "{row:?}");
+
+            // A normal strike's total does not know the tilt at all.
+            strike_vector(&voicing, 3, 1.0, 3, &mut u, &mut d);
+            assert!(d.iter().map(|df| df.re).sum::<f64>().abs() < 1.0e-6, "{row:?}");
         }
     }
 

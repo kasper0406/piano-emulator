@@ -459,6 +459,12 @@ impl Burst {
         self.limit = model.shape.limit;
     }
 
+    /// Lets what is left of the burst die at least as fast as `model`'s events
+    /// do. A change of slope and not of level, so it cannot click.
+    pub fn damp(&mut self, model: &EventModel) {
+        self.decay = self.decay.min(model.shape.decay);
+    }
+
     /// True while the burst still contributes anything audible.
     pub fn is_active(&self) -> bool {
         self.gain > 0.0

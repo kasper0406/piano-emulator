@@ -918,17 +918,23 @@ fn a_note_off_thumps_at_the_level_the_recordings_measured() {
             &[RenderEvent::new(0.0, Event::NoteOn { key, vel: 90 })],
             1.0,
         );
-        // Releases of a key that is not down: the thump on its own, with no
-        // string sound anywhere near it. Spaced a second apart, which is four
-        // envelope lifetimes of the longest key-off in the table.
+        // Releases of a key that was pressed without striking: the thump on its
+        // own, with no string sound anywhere near it, half a second after the
+        // damper's lift. Spaced a second apart, which is four envelope lifetimes
+        // of the longest key-off in the table.
         const RELEASES: usize = 16;
         let releases: Vec<RenderEvent> = (0..RELEASES)
-            .map(|i| RenderEvent::new(i as f32, Event::NoteOff { key, vel: 64 }))
+            .flat_map(|i| {
+                [
+                    RenderEvent::new(i as f32, Event::KeyDown { key }),
+                    RenderEvent::new(i as f32 + 0.5, Event::NoteOff { key, vel: 64 }),
+                ]
+            })
             .collect();
         let (l, r) = render_to_buffer(&preset, &releases, RELEASES as f32);
         let magnitude = magnitude(&l, &r);
         let thump: f32 = (0..RELEASES)
-            .map(|i| peak(&magnitude[range(i as f32, i as f32 + 1.0)]) / RELEASES as f32)
+            .map(|i| peak(&magnitude[range(i as f32 + 0.5, i as f32 + 1.0)]) / RELEASES as f32)
             .sum();
         assert!(
             db(thump) > -80.0,
@@ -1783,7 +1789,10 @@ fn mics_preserve_mono_fold_down_for_isolated_mechanism_events() {
     without_mics.voicing.mics = None;
 
     for key in [21u8, 36, 60, 84] {
-        let events = [RenderEvent::new(0.0, Event::NoteOff { key, vel: 64 })];
+        let events = [
+            RenderEvent::new(0.0, Event::KeyDown { key }),
+            RenderEvent::new(0.0, Event::NoteOff { key, vel: 64 }),
+        ];
         let (al, ar) = render_to_buffer(&with_mics, &events, 0.4);
         let (bl, br) = render_to_buffer(&without_mics, &events, 0.4);
         let mut diff_sq = 0.0f64;
