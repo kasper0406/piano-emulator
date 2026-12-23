@@ -18,6 +18,13 @@ use piano_emulator::types::{HIGHEST_KEY, LOWEST_KEY, NUM_KEYS};
 /// frequency. The Knight's recorded partials stay within 11 cents of where they
 /// start in 95 % of cells, the Yamaha's within 4.
 const BAR_CENTS: f32 = 15.0;
+/// The same under rows no shipped preset has, at the schema's rails. The engine
+/// bounds the string that is split, and a sibling on a lossy bridge may end a
+/// little past it (`engine::preset::MAX_FALSE_BEAT_CENTS`): C#2's fundamental on
+/// `upright-parlour`, which damps twice as fast since `DECISIONS.md` 671, by
+/// 15.3 cents, 45 dB down after 7 s. The preset's own row there names other
+/// partials.
+const RAIL_BAR_CENTS: f32 = 16.0;
 /// How far under the strike a partial still counts as audible.
 const FLOOR_DB: f32 = -45.0;
 
@@ -70,7 +77,7 @@ fn worst_pitch(string: &PianoString, k: usize) -> (f32, f32) {
 
 /// Every cell of a preset over the bar, over the velocity range and both
 /// hammers, for the first eight partials and any higher one a row names.
-fn cells_over_the_bar(name: &str, preset: &Preset) -> Vec<String> {
+fn cells_over_the_bar(name: &str, preset: &Preset, bar_cents: f32) -> Vec<String> {
     let mut over = Vec::new();
     for key in LOWEST_KEY..=HIGHEST_KEY {
         let shaping = preset.partial_shaping(key);
@@ -81,7 +88,7 @@ fn cells_over_the_bar(name: &str, preset: &Preset) -> Vec<String> {
                 .filter(|&k| k <= 8 || shaping.false_beat_at(k).is_some())
             {
                 let (cents, t) = worst_pitch(&string, k);
-                if cents.abs() > BAR_CENTS {
+                if cents.abs() > bar_cents {
                     over.push(format!(
                         "{name} key {key} partial {k} velocity {vel}: {cents:+.0} cents at {t:.1} s"
                     ));
@@ -97,7 +104,7 @@ fn cells_over_the_bar(name: &str, preset: &Preset) -> Vec<String> {
 fn every_partial_of_every_shipped_preset_keeps_its_pitch() {
     let over: Vec<String> = shipped()
         .iter()
-        .flat_map(|(name, preset)| cells_over_the_bar(name, preset))
+        .flat_map(|(name, preset)| cells_over_the_bar(name, preset, BAR_CENTS))
         .collect();
     assert!(
         over.is_empty(),
@@ -145,7 +152,7 @@ fn no_row_the_schema_accepts_can_move_a_partials_pitch() {
             preset
                 .validate()
                 .expect("rows at the schema's own rails load");
-            let over = cells_over_the_bar(&name, &preset);
+            let over = cells_over_the_bar(&name, &preset, RAIL_BAR_CENTS);
             assert!(
                 over.is_empty(),
                 "{} cells:\n{}",
@@ -172,7 +179,7 @@ fn a_split_on_the_sharp_string_keeps_its_pitch_too() {
         db: -3.0,
     }];
     preset.validate().expect("a legal preset");
-    let over = cells_over_the_bar("default", &preset);
+    let over = cells_over_the_bar("default", &preset, BAR_CENTS);
     assert!(over.is_empty(), "{}", over.join("\n"));
 }
 
