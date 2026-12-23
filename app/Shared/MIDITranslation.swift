@@ -9,14 +9,15 @@
 //
 //  What is read is what the engine reads, no more: note on / note off on every
 //  channel and every group, release velocity, CC 64 as a continuous sustain,
-//  CC 66 and CC 67 as switches, CC 120 as All Sound Off, and CC 123 as All
-//  Notes Off. Pitch bend, aftertouch, program change, per-note controllers,
+//  CC 66 and CC 67 as switches, CC 120 as All Sound Off, CC 121 as all three
+//  pedals up, and CC 123 as All Notes Off. Pitch bend, aftertouch, program change, per-note controllers,
 //  sysex and the whole utility layer are ignored — the Piano Profile's
 //  registered controllers are `DISTRIBUTION.md` M9.
 //
 //  SPDX-License-Identifier: MIT
 
 import CPianoEmulator
+import CoreMIDI
 import Foundation
 
 public enum MIDITranslation {
@@ -26,6 +27,7 @@ public enum MIDITranslation {
     static let ccSostenuto: UInt8 = 66
     static let ccUnaCorda: UInt8 = 67
     static let ccAllSoundOff: UInt8 = 120
+    static let ccResetAllControllers: UInt8 = 121
     static let ccAllNotesOff: UInt8 = 123
     /// A switched controller is down at 64 and up below it.
     static let switchThreshold: UInt8 = 64
@@ -132,56 +134,69 @@ public enum MIDITranslation {
     /// One controller change, either protocol. `position` is already 0…1;
     /// `down` is evaluated in the protocol's own integer space so Core MIDI's
     /// up-translation of CC 64 (`0x8000_0000`) engages switched pedals.
-    static func controller(_ index: UInt8, _ position: Float, down: Bool) -> pe_event_t? {
+    static func controller(
+        _ index: UInt8, _ position: Float, down: Bool, sink: (pe_event_t) -> Void
+    ) {
         switch index & 0x7F {
         case ccSustain:
-            return event(Kind.sustain, value: min(max(position, 0.0), 1.0))
+            sink(event(Kind.sustain, value: min(max(position, 0.0), 1.0)))
         case ccSostenuto:
-            return event(Kind.sostenuto, value: down ? 1.0 : 0.0)
+            sink(event(Kind.sostenuto, value: down ? 1.0 : 0.0))
         case ccUnaCorda:
-            return event(Kind.unaCorda, value: down ? 1.0 : 0.0)
+            sink(event(Kind.unaCorda, value: down ? 1.0 : 0.0))
         case ccAllSoundOff:
-            return event(Kind.allSoundOff)
+            sink(event(Kind.allSoundOff))
+        case ccResetAllControllers:
+            // MMA RP-015: the three pedals go up; notes held by a key stay.
+            sink(event(Kind.sustain))
+            sink(event(Kind.sostenuto))
+            sink(event(Kind.unaCorda))
         case ccAllNotesOff:
-            return event(Kind.allNotesOff)
+            sink(event(Kind.allNotesOff))
         default:
-            return nil
+            break
         }
     }
 
     /// One MIDI 1.0 channel-voice message, from its status nibble and data
     /// bytes. Shared by the byte path and the message-type-2 UMP path, so there
     /// is one set of rules.
-    public static func fromMIDI1(statusNibble: UInt8, d1: UInt8, d2: UInt8) -> pe_event_t? {
+    static func fromMIDI1(
+        statusNibble: UInt8, d1: UInt8, d2: UInt8, sink: (pe_event_t) -> Void
+    ) {
         switch statusNibble & 0x0F {
         case 0x9 where (d2 & 0x7F) > 0:
-            guard let key = playable(d1) else { return nil }
+            guard let key = playable(d1) else { return }
             // A 7-bit source stays in the legacy lane: the number on the wire
             // is the number in the event.
-            return event(Kind.noteOn, key: UInt32(key), vel: UInt32(d2 & 0x7F))
+            sink(event(Kind.noteOn, key: UInt32(key), vel: UInt32(d2 & 0x7F)))
         case 0x9:
             // Velocity 0 is the note-off half of a running-status note on.
-            guard let key = playable(d1) else { return nil }
-            return event(Kind.noteOff, key: UInt32(key), vel: defaultReleaseVelocity)
+            guard let key = playable(d1) else { return }
+            sink(event(Kind.noteOff, key: UInt32(key), vel: defaultReleaseVelocity))
         case 0x8:
-            guard let key = playable(d1) else { return nil }
+            guard let key = playable(d1) else { return }
             let released = d2 & 0x7F
-            return event(
-                Kind.noteOff, key: UInt32(key),
-                vel: released == 0 ? defaultReleaseVelocity : UInt32(released))
+            sink(
+                event(
+                    Kind.noteOff, key: UInt32(key),
+                    vel: released == 0 ? defaultReleaseVelocity : UInt32(released)))
         case 0xB:
             let value = d2 & 0x7F
-            return controller(d1, Float(value) / 127.0, down: value >= switchThreshold)
+            controller(d1, Float(value) / 127.0, down: value >= switchThreshold, sink: sink)
         default:
-            return nil
+            break
         }
     }
 
-    /// One MIDI 1.0 channel-voice message from a whole status byte. System
-    /// messages are not ours to read.
-    public static func fromMIDI1(statusByte: UInt8, d1: UInt8, d2: UInt8) -> pe_event_t? {
-        guard statusByte >= 0x80, statusByte < 0xF0 else { return nil }
-        return fromMIDI1(statusNibble: statusByte >> 4, d1: d1, d2: d2)
+    /// One MIDI 1.0 channel-voice message from a whole status byte, which is
+    /// what an `AURenderEventMIDI` carries: the host has already undone running
+    /// status. System messages are not ours to read.
+    public static func fromMIDI1(
+        statusByte: UInt8, d1: UInt8, d2: UInt8, sink: (pe_event_t) -> Void
+    ) {
+        guard statusByte >= 0x80, statusByte < 0xF0 else { return }
+        fromMIDI1(statusNibble: statusByte >> 4, d1: d1, d2: d2, sink: sink)
     }
 
     /// One MIDI 2.0 channel-voice UMP (message type 4).
@@ -189,26 +204,28 @@ public enum MIDITranslation {
     /// The note attribute is ignored: the only defined types are a MIDI 1.0
     /// articulation, a Profile-specific value and pitch 7.9, and none of them
     /// is something this instrument models yet.
-    public static func fromMIDI2(w0: UInt32, w1: UInt32) -> pe_event_t? {
+    static func fromMIDI2(w0: UInt32, w1: UInt32, sink: (pe_event_t) -> Void) {
         let status = UInt8((w0 >> 20) & 0x0F)
         let index = UInt8((w0 >> 8) & 0x7F)
         switch status {
         case 0x9:
             let v16 = UInt16(truncatingIfNeeded: w1 >> 16)
-            guard let key = playable(index) else { return nil }
+            guard let key = playable(index) else { return }
             // Velocity 0 is a *silent press* here, not a note off: MIDI 2.0
             // has a real note off, so nothing is overloaded.
-            return event(Kind.noteOn, key: UInt32(key), vel: UInt32(velocityFromUMP(v16)))
+            sink(event(Kind.noteOn, key: UInt32(key), vel: UInt32(velocityFromUMP(v16))))
         case 0x8:
             let v16 = UInt16(truncatingIfNeeded: w1 >> 16)
-            guard let key = playable(index) else { return nil }
-            return event(
-                Kind.noteOff, key: UInt32(key),
-                vel: v16 == 0 ? defaultReleaseVelocity : UInt32(velocityFromUMP(v16)))
+            guard let key = playable(index) else { return }
+            sink(
+                event(
+                    Kind.noteOff, key: UInt32(key),
+                    vel: v16 == 0 ? defaultReleaseVelocity : UInt32(velocityFromUMP(v16))))
         case 0xB:
-            return controller(index, Float(w1) / Float(UInt32.max), down: w1 >= umpSwitchThreshold)
+            controller(
+                index, Float(w1) / Float(UInt32.max), down: w1 >= umpSwitchThreshold, sink: sink)
         default:
-            return nil
+            break
         }
     }
 
@@ -238,34 +255,33 @@ public enum MIDITranslation {
             if i + length > count {
                 return
             }
-            var parsed: pe_event_t?
             switch messageType {
-            case 0x2: parsed = fromMIDI1Word(words[i])
-            case 0x4: parsed = fromMIDI2(w0: words[i], w1: words[i + 1])
-            default: parsed = nil
-            }
-            if let parsed {
-                sink(parsed)
+            case 0x2: fromMIDI1Word(words[i], sink: sink)
+            case 0x4: fromMIDI2(w0: words[i], w1: words[i + 1], sink: sink)
+            default: break
             }
             i += length
         }
     }
 
+    /// The same for a whole Core MIDI event list.
+    public static func parse(
+        _ eventList: UnsafePointer<MIDIEventList>, sink: (pe_event_t) -> Void
+    ) {
+        for packet in eventList.unsafeSequence() {
+            let words = UnsafeRawPointer(packet)
+                .advanced(by: MemoryLayout<MIDIEventPacket>.offset(of: \.words)!)
+                .assumingMemoryBound(to: UInt32.self)
+            parseUMP(words, count: Int(packet.pointee.wordCount), sink: sink)
+        }
+    }
+
     /// One MIDI 1.0 channel-voice UMP (message type 2): `[mt:4][group:4]
     /// [status:4][channel:4][d1:8][d2:8]`.
-    static func fromMIDI1Word(_ word: UInt32) -> pe_event_t? {
+    static func fromMIDI1Word(_ word: UInt32, sink: (pe_event_t) -> Void) {
         fromMIDI1(
             statusNibble: UInt8((word >> 20) & 0x0F),
             d1: UInt8((word >> 8) & 0x7F),
-            d2: UInt8(word & 0x7F))
-    }
-
-    /// A run of MIDI 1.0 bytes with no running status — which is what an
-    /// `AURenderEventMIDI` carries, since the host has already reassembled the
-    /// message for us.
-    public static func fromMIDI1Bytes(_ bytes: UnsafePointer<UInt8>, count: Int) -> pe_event_t? {
-        guard count >= 2 else { return nil }
-        return fromMIDI1(
-            statusByte: bytes[0], d1: bytes[1], d2: count >= 3 ? bytes[2] : 0)
+            d2: UInt8(word & 0x7F), sink: sink)
     }
 }

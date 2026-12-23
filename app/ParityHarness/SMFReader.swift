@@ -150,8 +150,11 @@ enum SMFReader {
                     d2 = bytes[cursor]
                     cursor += 1
                 }
-                if let event = translate(status: status, d1: d1, d2: d2) {
-                    events.append(TimedEvent(tick: tick, order: 0, event: event))
+                // `midi.rs::translate`. `render.c`'s copy differs in one message:
+                // it ignores CC 121, which here lifts the three pedals, so a
+                // file with one has no parity.
+                MIDITranslation.fromMIDI1(statusByte: status, d1: d1, d2: d2) {
+                    events.append(TimedEvent(tick: tick, order: 0, event: $0))
                 }
             }
             cursor = trackEnd
@@ -193,11 +196,6 @@ enum SMFReader {
         let lastEventSeconds = events.last?.timeSeconds ?? 0
         stableSort(&events) { $0.frame < $1.frame }
         return Performance(events: events, lastEventSeconds: lastEventSeconds)
-    }
-
-    /// `midi.rs::translate`, byte for byte with `render.c`'s copy of it.
-    private static func translate(status: UInt8, d1: UInt8, d2: UInt8) -> pe_event_t? {
-        MIDITranslation.fromMIDI1(statusByte: status, d1: d1, d2: d2)
     }
 
     /// `render.c`'s `stable_sort`: the index *after the previous sort* is

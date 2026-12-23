@@ -79,15 +79,12 @@ targets:
     sources:
       - path: AUv3/Sources
       - path: Shared
-      - path: ../presets/default.toml
+      # Every preset, flat in Resources. `build.sh` checks the result against
+      # `Shared/PresetLibrary.swift`, which is the list.
+      - path: ../presets
+        includes: ["*.toml"]
         buildPhase: resources
-      - path: ../presets/salamander-c5.toml
-        buildPhase: resources
-      - path: ../presets/felt-intimate.toml
-        buildPhase: resources
-      - path: ../presets/vintage-honkytonk.toml
-        buildPhase: resources
-      - path: ../presets/bright-stage.toml
+      - path: ../ATTRIBUTION.md
         buildPhase: resources
       - path: Support/CPianoEmulator
         buildPhase: none
@@ -109,15 +106,12 @@ targets:
     sources:
       - path: App/Sources
       - path: Shared
-      - path: ../presets/default.toml
+      # Every preset, flat in Resources. `build.sh` checks the result against
+      # `Shared/PresetLibrary.swift`, which is the list.
+      - path: ../presets
+        includes: ["*.toml"]
         buildPhase: resources
-      - path: ../presets/salamander-c5.toml
-        buildPhase: resources
-      - path: ../presets/felt-intimate.toml
-        buildPhase: resources
-      - path: ../presets/vintage-honkytonk.toml
-        buildPhase: resources
-      - path: ../presets/bright-stage.toml
+      - path: ../ATTRIBUTION.md
         buildPhase: resources
       - path: Support/CPianoEmulator
         buildPhase: none

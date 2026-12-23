@@ -797,9 +797,8 @@ cargo run -p piano-emulator -- render /tmp/reference.wav ffi/harness/phrase.mid 
     --preset presets/default.toml
 ```
 
-Those two WAVs hold the same 321 600 frames, sample for sample — md5
-`f0fcb07999c00ca60110cd537de8f09e` over the payload of each, and the same again
-through `--queue` (the SPSC path) and through the built-in preset (`-`).
+Those two WAVs hold the same 321 600 frames, sample for sample, and the same
+again through `--queue` (the SPSC path).
 `ffi/tests/harness.rs` builds and runs the same program against the CLI's own
 code path on every `cargo test`. Pass `--rate 44100` or `--rate 96000` to hear
 the boundary resampler doing its work.
@@ -844,6 +843,7 @@ terminal.
 ./app/build.sh --register       # ... and install to /Applications and launch once
 ./app/build.sh --auval          # ... and run auval
 ./app/build.sh --clean
+./app/test.sh                   # the Swift side's tests: swiftc only, no project
 ```
 
 You need Xcode (26.2 here) and [XcodeGen](https://github.com/yonaskolb/XcodeGen)
@@ -856,8 +856,7 @@ parity-harness                               the offline render harness
 ```
 
 Everything under `app/build/` and the generated `app/PianoEmulator.xcodeproj`
-are gitignored: the project is *generated* from the 157 lines of
-`app/project.yml`, because a four-thousand-line `pbxproj` is a build artifact.
+are gitignored: the project is *generated* from `app/project.yml`, because a four-thousand-line `pbxproj` is a build artifact.
 
 **Run it:**
 
@@ -867,8 +866,8 @@ open "app/build/Piano Emulator.app"
 
 Four playable octaves with an octave shift, velocity from where in the key you
 click (low on the key is a fast hammer, high is a slow one), a drag is a
-glissando, a continuous sustain slider, sostenuto, una corda, both factory
-presets, an output trim (the engine's output level, ahead of its limiter), a
+glissando, a continuous sustain slider, sostenuto, una corda, the seven
+factory presets, an output trim (the engine's output level, ahead of its limiter), a
 peak meter and a live voice count. It takes Core MIDI in from any
 keyboard, and it publishes a virtual destination called **Piano Emulator** so
 another app on the same Mac can play it with no cable.
@@ -894,10 +893,9 @@ window and no GUI session: it drives the audio unit's own render block with
 `AURenderEvent` lists at a host's block cadence and hashes the result.
 
 ```sh
-app/build/parity-harness presets/default.toml ffi/harness/phrase.mid
-app/build/parity-harness - ffi/harness/phrase.mid                  # the built-in preset
-app/build/parity-harness presets/salamander-c5.toml ffi/harness/phrase.mid
-app/build/parity-harness --component presets/default.toml ffi/harness/phrase.mid
+app/parity.sh app/build/parity-harness                             # built-in, default, salamander-c5
+app/parity.sh app/build/parity-harness presets/concert-grand-d.toml
+app/parity.sh app/build/parity-harness --component presets/default.toml
 ```
 
 The last one drives the **registered appex, out of process**, the way a DAW
@@ -905,11 +903,11 @@ does. What each run checks:
 
 | | |
 |---|---|
-| parity | the benchmark phrase at 128, 256, 512 and 1024-frame host buffers — all four must be md5 `f0fcb07999c00ca60110cd537de8f09e`, the number `DECISIONS.md` 383 recorded for the C harness (`e13cd0ac9d367126ca7bf2b64b147e04` for the measured preset) |
+| parity | the benchmark phrase at 128, 256, 512 and 1024-frame host buffers — all four must be, to the md5, what the C harness renders with the same library (`app/parity.sh` makes that render and passes it as `--reference`) |
 | grid | buffers that are *not* a multiple of the engine's 128 frames, where onsets can only land one block late — measured, not assumed |
 | rates | 44.1 and 96 kHz through the boundary resampler |
 | lifecycle | allocate / deallocate cycles with a sample-rate change between them |
-| state | `fullState` round-trip — the whole preset TOML, a schema version, and a refusal to read a state from a newer version |
+| state | `fullState` round-trip — the whole preset TOML, a schema version, and a refusal to read a state from a newer version (which `fullState` then hands back unchanged, `DECISIONS.md` 615) |
 | level | the output trim at -6, +6 and +12 dB is exactly that gain on the parity render, sample for sample, and a ten-note ff chord at +12 reaches the limiter, stays inside full scale and matches `pe_render` at the same level |
 | robustness | a parameter event under an address no parameter has, which is what a host reaching us through the AUv2 bridge actually sends |
 

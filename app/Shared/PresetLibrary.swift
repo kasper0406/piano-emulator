@@ -1,10 +1,9 @@
 //  PresetLibrary.swift — the shipped instruments, read out of the bundle.
 //
-//  `presets/*.toml` are copied into the appex (and into the container app, for
-//  the in-process fallback of `AudioHost`) by the Xcode target's resource
-//  phase; `app/build.sh` fails the build if either is missing, because a
-//  factory preset that is not in the bundle is a preset the plugin advertises
-//  and cannot load.
+//  This list is the only one. `app/project.yml` copies the whole of `presets/`
+//  into the appex (and into the container app, for the in-process fallback of
+//  `AudioHost`), and `app/build.sh` reads the `resource:` names below and fails
+//  the build if one of them is not in both bundles.
 //
 //  SPDX-License-Identifier: MIT
 
@@ -15,6 +14,10 @@ public struct PianoFactoryPreset: Sendable {
     public let name: String
     /// The resource, without the `.toml`.
     public let resource: String
+    /// The recordings the preset's parameters were estimated from, credited as
+    /// their licence asks (`ATTRIBUTION.md`, which ships in the bundle). `nil`
+    /// for a preset voiced by hand.
+    public var credit: String?
 }
 
 public enum PresetLibrary {
@@ -23,10 +26,27 @@ public enum PresetLibrary {
     /// are appended.
     public static let presets: [PianoFactoryPreset] = [
         PianoFactoryPreset(name: "Concert Grand", resource: "default"),
-        PianoFactoryPreset(name: "Salamander C5 (measured)", resource: "salamander-c5"),
+        PianoFactoryPreset(
+            name: "Salamander C5 (measured)", resource: "salamander-c5",
+            credit: """
+                Parameters estimated from the Salamander Grand Piano V3 by Alexander Holm, \
+                CC BY 3.0 (creativecommons.org/licenses/by/3.0)
+                """),
         PianoFactoryPreset(name: "Felt Intimate", resource: "felt-intimate"),
         PianoFactoryPreset(name: "Vintage Honkytonk", resource: "vintage-honkytonk"),
         PianoFactoryPreset(name: "Bright Stage", resource: "bright-stage"),
+        PianoFactoryPreset(
+            name: "Concert Grand D (measured)", resource: "concert-grand-d",
+            credit: """
+                Parameters estimated from the bitKlavier Grand Sample Library by Daniel Trueman, \
+                Princeton University, CC BY 4.0 (creativecommons.org/licenses/by/4.0)
+                """),
+        PianoFactoryPreset(
+            name: "Upright Parlour (measured)", resource: "upright-parlour",
+            credit: """
+                Parameters estimated from VCSL's Upright Piano, Knight by Versilian Studios LLC, \
+                sampled by Simon Dalzell, CC0 1.0
+                """),
     ]
 
     /// The bundle the AU implementation lives in — the appex when hosted, the

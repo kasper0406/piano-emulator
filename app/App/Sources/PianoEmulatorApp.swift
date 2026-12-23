@@ -1,7 +1,7 @@
 //  PianoEmulatorApp.swift — the container app, which is also the instrument.
 //
 //  It is a real instrument on its own: an on-screen keyboard with velocity, the
-//  three pedals, both factory presets, a level meter, and Core MIDI input for
+//  three pedals, the factory presets, a level meter, and Core MIDI input for
 //  anyone who has a keyboard. That is App Review 4.2.3(i)'s requirement and it
 //  is also just what you want when you are not in a DAW.
 //
@@ -17,7 +17,9 @@ struct PianoEmulatorApp: App {
     @StateObject private var host = AudioHost()
 
     var body: some Scene {
-        WindowGroup("Piano Emulator") {
+        // One window: there is one instrument, and its window starts and stops
+        // it.
+        Window("Piano Emulator", id: "piano") {
             ContentView(host: host)
                 .onAppear { host.start() }
                 .onDisappear { host.stop() }
@@ -61,6 +63,9 @@ struct ContentView: View {
                 Text(host.hosting?.rawValue ?? "not hosted").font(.callout.weight(.medium))
             }
             Text(host.statusLine).font(.caption).foregroundStyle(.secondary)
+            if let failure = host.failure {
+                Text(failure).font(.caption).foregroundStyle(.red)
+            }
             Text("MIDI out to the instrument: \(host.midiPath)")
                 .font(.caption).foregroundStyle(.secondary)
             Text(

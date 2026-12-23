@@ -46,23 +46,50 @@
  * block-aligned chunks without allocating. */
 #define PE_MAX_BLOCK_EVENTS 4096
 
+/* Events the plugin's own keyboard can have waiting for the next render. A power
+ * of two; the same capacity as the engine's own queue. */
+#define PE_POSTED_EVENTS 1024
+
+/* One of them. Atomic, because after a reset its slot can be written again while
+ * a render that has not seen the reset reads it; `pe_live_take` finds out. */
+typedef struct {
+    _Atomic uint32_t kind;
+    _Atomic uint32_t key;
+    _Atomic uint32_t vel;
+    _Atomic uint32_t value;
+} pe_posted_event;
+
+/* A published engine with the events waiting for it. They are made, retired and
+ * freed together, so an event can only reach the engine it was posted to.
+ *
+ *   head     UI -> audio. The next slot to fill.
+ *   tail     audio -> UI. The next slot to play.
+ *   reset    any -> audio. How many resets have been asked for (high half) and
+ *            `head` at the last of them (low half): what was posted before it
+ *            is dropped, what came after plays on.
+ *   applied_reset,
+ *   started  audio only.
+ */
+typedef struct {
+    struct pe_engine *engine;
+    _Atomic uint32_t head;
+    _Atomic uint32_t tail;
+    _Atomic uint64_t reset;
+    uint64_t applied_reset;
+    bool started;
+    pe_posted_event posted[PE_POSTED_EVENTS];
+} pe_live_engine;
+
 /* Everything the render block reads or writes.
  *
  * Ownership, field by field:
  *
- *   engine            main -> audio. Published with a release store when the
+ *   live              main -> audio. Published with a release store when the
  *                     preset changes; the audio thread loads it once per
  *                     render call. An engine is never destroyed while render
  *                     resources are allocated — the replaced ones are held and
  *                     freed in `deallocateRenderResources` — so the pointer
- *                     the audio thread loads is always live and never reused
- *                     during a live session.
- *   reset_generation  main -> audio. Incremented on allocate, deallocate, and
- *                     reset (never concurrent with a render). Paired with
- *                     `applied_engine` (which detects live preset swaps by
- *                     unique pointer identity) so the audio thread re-applies
- *                     all current parameters to any fresh, swapped, or reset
- *                     engine without racing `applied[]`.
+ *                     the audio thread loads is always live.
  *   params            any -> audio. Float bits, written by the parameter
  *                     tree's value observer, which a host may call from any
  *                     thread.
@@ -73,21 +100,14 @@
  *   applied           audio -> any. Atomic float bits of the last parameter
  *                     values pushed into the engine, so `appliedParameters`
  *                     can inspect them without a C data race.
- *   applied_engine,
- *   applied_reset_generation,
- *   event_scratch     audio only (aside from `deallocateRenderResources`
- *                     clearing `applied_engine` when no render is in flight).
+ *   event_scratch     audio only.
  */
 typedef struct {
-    _Atomic(void *) engine;
-    _Atomic uint64_t reset_generation;
+    _Atomic(pe_live_engine *) live;
     _Atomic uint32_t params[PE_PARAM_COUNT];
     _Atomic uint32_t voices;
     _Atomic uint32_t peak_left;
     _Atomic uint32_t peak_right;
-    /* Engine pointer and reset generation the `applied[]` cache belongs to. */
-    void *applied_engine;
-    uint64_t applied_reset_generation;
     /* Last parameter values pushed into the engine (atomic float bits), so a
      * render call only emits an event for a parameter that actually moved and
      * test/UI reads of `appliedParameters` never race the render thread. */
@@ -116,10 +136,6 @@ static inline uint32_t pe_float_to_bits(float f) {
 
 static inline void pe_state_init(pe_render_state *s) {
     memset(s, 0, sizeof *s);
-    atomic_store_explicit(&s->engine, (void *)0, memory_order_release);
-    atomic_store_explicit(&s->reset_generation, 1, memory_order_release);
-    s->applied_engine = (void *)0;
-    s->applied_reset_generation = 0;
     for (int i = 0; i < PE_PARAM_COUNT; i++) {
         atomic_store_explicit(&s->params[i], pe_float_to_bits(0.0f),
                               memory_order_relaxed);
@@ -132,39 +148,80 @@ static inline void pe_state_init(pe_render_state *s) {
                           pe_float_to_bits(0.0f), memory_order_relaxed);
 }
 
-static inline void *pe_state_engine(const pe_render_state *s) {
-    return atomic_load_explicit(&s->engine, memory_order_acquire);
+static inline pe_live_engine *pe_state_live(const pe_render_state *s) {
+    return atomic_load_explicit(&s->live, memory_order_acquire);
 }
 
-static inline void pe_state_set_engine(pe_render_state *s, void *engine) {
-    atomic_store_explicit(&s->engine, engine, memory_order_release);
+static inline void pe_state_set_live(pe_render_state *s, pe_live_engine *live) {
+    atomic_store_explicit(&s->live, live, memory_order_release);
 }
 
-static inline uint64_t pe_state_reset_generation(const pe_render_state *s) {
-    return atomic_load_explicit(&s->reset_generation, memory_order_acquire);
+static inline void pe_live_init(pe_live_engine *e, struct pe_engine *engine) {
+    memset(e, 0, sizeof *e);
+    e->engine = engine;
 }
 
-static inline void pe_state_bump_reset_generation(pe_render_state *s) {
-    atomic_fetch_add_explicit(&s->reset_generation, 1, memory_order_release);
+/* One producer at a time, and never beside `pe_live_request_reset`. False if
+ * the queue is full. */
+static inline bool pe_live_post(pe_live_engine *e, pe_event_t event) {
+    uint32_t head = atomic_load_explicit(&e->head, memory_order_relaxed);
+    uint32_t tail = atomic_load_explicit(&e->tail, memory_order_acquire);
+    uint32_t reset_at =
+        (uint32_t)atomic_load_explicit(&e->reset, memory_order_relaxed);
+    if (head - tail >= PE_POSTED_EVENTS && head - reset_at >= PE_POSTED_EVENTS)
+        return false;
+    pe_posted_event *slot = &e->posted[head % PE_POSTED_EVENTS];
+    atomic_store_explicit(&slot->kind, event.kind, memory_order_release);
+    atomic_store_explicit(&slot->key, event.key, memory_order_release);
+    atomic_store_explicit(&slot->vel, event.vel, memory_order_release);
+    atomic_store_explicit(&slot->value, pe_float_to_bits(event.value),
+                          memory_order_release);
+    atomic_store_explicit(&e->head, head + 1, memory_order_release);
+    return true;
 }
 
-static inline void *pe_state_applied_engine(const pe_render_state *s) {
-    return s->applied_engine;
+/* Asks the next render to reset the engine. */
+static inline void pe_live_request_reset(pe_live_engine *e) {
+    uint64_t count =
+        (atomic_load_explicit(&e->reset, memory_order_relaxed) >> 32) + 1;
+    uint32_t head = atomic_load_explicit(&e->head, memory_order_relaxed);
+    atomic_store_explicit(&e->reset, count << 32 | head, memory_order_release);
 }
 
-static inline void pe_state_set_applied_engine(pe_render_state *s,
-                                               void *engine) {
-    s->applied_engine = engine;
+/* Audio thread, first thing in a render: carries out a reset that was asked
+ * for. True if the engine is new or was reset, and wants its pedals back.
+ * `*end` is where this render's posted events stop; it is read before the reset,
+ * so nothing posted after a reset this render has not seen is among them. */
+static inline bool pe_live_begin(pe_live_engine *e, uint32_t *end) {
+    *end = atomic_load_explicit(&e->head, memory_order_acquire);
+    uint64_t reset = atomic_load_explicit(&e->reset, memory_order_acquire);
+    bool fresh = !e->started;
+    e->started = true;
+    if (reset == e->applied_reset) return fresh;
+    e->applied_reset = reset;
+    pe_reset(e->engine);
+    uint32_t tail = atomic_load_explicit(&e->tail, memory_order_relaxed);
+    if ((int32_t)((uint32_t)reset - tail) > 0)
+        atomic_store_explicit(&e->tail, (uint32_t)reset, memory_order_release);
+    return true;
 }
 
-static inline uint64_t
-pe_state_applied_reset_generation(const pe_render_state *s) {
-    return s->applied_reset_generation;
-}
-
-static inline void pe_state_set_applied_reset_generation(pe_render_state *s,
-                                                         uint64_t generation) {
-    s->applied_reset_generation = generation;
+/* Audio thread: the next posted event before `end`. */
+static inline bool pe_live_take(pe_live_engine *e, uint32_t end,
+                                pe_event_t *event) {
+    uint32_t tail = atomic_load_explicit(&e->tail, memory_order_relaxed);
+    if ((int32_t)(end - tail) <= 0) return false;
+    pe_posted_event *slot = &e->posted[tail % PE_POSTED_EVENTS];
+    event->kind = atomic_load_explicit(&slot->kind, memory_order_acquire);
+    event->key = atomic_load_explicit(&slot->key, memory_order_acquire);
+    event->vel = atomic_load_explicit(&slot->vel, memory_order_acquire);
+    event->value = pe_bits_to_float(
+        atomic_load_explicit(&slot->value, memory_order_acquire));
+    /* A reset since `pe_live_begin` dropped it, and may have reused its slot. */
+    if (atomic_load_explicit(&e->reset, memory_order_acquire) != e->applied_reset)
+        return false;
+    atomic_store_explicit(&e->tail, tail + 1, memory_order_release);
+    return true;
 }
 
 static inline float pe_state_param(const pe_render_state *s, int index) {
