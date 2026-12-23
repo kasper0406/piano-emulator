@@ -1636,9 +1636,9 @@ fn a_known_duplex_comes_back_from_the_engines_own_render_of_it() {
             mode.gain_db = gain_db;
         }
         // Read over the first half second after the release. The bank retires a
-        // mode at an absolute floor (`IDLE_ENERGY`), so the quieter a segment
+        // mode at an absolute floor (`CULL_AMPLITUDE`), so the quieter a segment
         // the sooner it stops dead, and a cut inside the analysis is not part
-        // of the decay whose level is being read: at -6 dB it falls 0.59 s after
+        // of the decay whose level is being read: at -6 dB it falls 0.51 s after
         // the release, and read over 0.65 s or more that segment fits no line
         // and is dropped. So this is the level law before the cull, and not a
         // claim that a segment that quiet survives a whole-recording read.
@@ -1979,10 +1979,12 @@ fn a_known_bridge_tilt_is_the_tilt_the_engines_own_filter_realises() {
 /// probes, and a key's drift is not a line in the spread any more: at C4 the
 /// spread of 0.30 drifts further than the ceiling of 0.40 does, so no two-point
 /// inversion can return it. It was one on the v1 instrument (0.119 / 0.273 /
-/// 0.202 come back) and v2's softer velocity curve alone ends it. Nothing shipped depends on it: the only
-/// caller, `tools::sympathetic::fit_pan_spread`, has been dead since
-/// `DECISIONS.md` 487 retired the field. Refit the inversion (more probes, a
-/// monotone range) before bringing that back.
+/// 0.202 come back) and v2's softer velocity curve alone ends it. A2 fails for
+/// another reason: `pan_spread_table` raises its 0.33 dB of drift to the 1.2 dB
+/// the recordings start at before inverting it. Nothing shipped depends on
+/// either: the only caller, `tools::sympathetic::fit_pan_spread`, has been dead
+/// since `DECISIONS.md` 487 retired the field. Refit the inversion (more probes,
+/// a monotone range) before bringing that back.
 #[test]
 #[ignore = "known gap (DECISIONS 604): spreads of 0.10 / 0.30 / 0.20 at A2 / C4 / C5 come back as 0.284 / 0.400 / 0.400 on presets/default.toml; the fit is dead code since D487; run with --ignored to read the current distance"]
 fn a_known_per_key_spread_comes_back_key_by_key() {

@@ -3426,7 +3426,7 @@ mod tests {
         let preset = Preset::default();
         assert!((preset.f0(69) - 440.0).abs() < 1e-4);
         assert!((preset.f0(60) - 261.6256).abs() < 1e-3);
-        // The file against this platform's `powf`: equal to a couple of ulps.
+        // The file against this platform's `powf`: equal to 2.4e-7 of itself.
         for key in LOWEST_KEY..=HIGHEST_KEY {
             assert!((preset.f0(key) / note_to_freq(key) - 1.0).abs() <= 2.0 * f32::EPSILON);
         }
