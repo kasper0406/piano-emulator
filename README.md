@@ -306,8 +306,18 @@ cargo run --release -p piano-tuner -- fit \
     data/salamander/SalamanderGrandPiano-V3+20200602.sfz --stage presence \
     --preset presets/salamander-c5.toml --out presets/salamander-c5.toml   # opt-in, per channel, pins each key's level
 cargo run --release -p piano-tuner -- fit \
+    data/salamander/SalamanderGrandPiano-V3+20200602.sfz --stage ring \
+    --preset presets/salamander-c5.toml --out presets/salamander-c5.toml \
+    $(seq -f '--key %g' 33 69)   # opt-in: what `presence` leaves ringing on, or gone; up to A4 here (DECISIONS.md 683)
+cargo run --release -p piano-tuner -- level \
+    data/salamander presets/salamander-c5.toml \
+    --passes 3 --out presets/salamander-c5.toml
+cargo run --release -p piano-tuner -- fit \
     data/salamander/SalamanderGrandPiano-V3+20200602.sfz --stage segments \
     --preset presets/salamander-c5.toml --out presets/salamander-c5.toml   # opt-in: no ringing segment louder than the recording has it; from the table `sympathetic` wrote, not its own output
+cargo run --release -p piano-tuner -- level \
+    data/salamander presets/salamander-c5.toml \
+    --passes 3 --out presets/salamander-c5.toml   # the segments took some level with them
 cargo run --release -p piano-tuner -- noise \
     data/salamander presets/salamander-c5.toml --stage law \
     --out presets/salamander-c5.toml   # last: the strike's velocity law, read on the presence-closed colour

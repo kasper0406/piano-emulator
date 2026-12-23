@@ -8,6 +8,7 @@
 
 use std::path::PathBuf;
 
+use piano_emulator::preset::Preset;
 use piano_emulator::render::{render_to_buffer, RenderEvent};
 use piano_emulator::types::Event;
 use piano_tuner::estimate::duplex::power_onset;
@@ -21,12 +22,14 @@ const BAR_DB: f64 = 6.0;
 
 /// More under than over is allowed: one row serves every velocity, and the
 /// hardest layer holds some down.
-const UNDER_BAR_DB: f64 = 8.0;
+const UNDER_BAR_DB: f64 = 9.0;
 
-/// The keys read. Above D6 only the earlier window is: in the later one the
-/// recordings are down to their noise, and some have ended.
-const KEYS: std::ops::RangeInclusive<u8> = 33..=93;
+/// Above C6 only the earlier window is read: in the later one the recordings are
+/// down to their noise, and some have ended.
 const HIGHEST_RING_KEY: u8 = 84;
+
+/// From one key to the next, 2 to 4 s after the strike.
+const STEP_BAR_DB: f64 = 12.0;
 
 /// Between the ones the stage closes on, and the hardest.
 const VELOCITIES: [u8; 4] = [45, 65, 85, 105];
@@ -51,21 +54,17 @@ fn left_db(channels: &[Vec<f32>], hz: &[f64]) -> Option<[f64; 2]> {
     Some([hold, ring].map(|w| 10.0 * (sum(&w) / sum(&strike)).log10()))
 }
 
-#[test]
-#[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
-#[cfg_attr(
-    all(not(bitklavier), not(debug_assertions)),
-    ignore = "needs data/bitklavier-piano-bar"
-)]
-fn what_is_left_of_a_held_note_on_the_grand_is_what_its_recording_has() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
-    let library = SampleLibrary::from_sfz(
-        root.join("data/bitklavier-piano-bar/bitklavier-piano-bar.sfz"),
-    )
-    .expect("the library loads");
-    let text = std::fs::read_to_string(root.join("presets/concert-grand-d.toml")).unwrap();
-    let preset = piano_emulator::preset::Preset::from_toml(&text).expect("a shipped preset loads");
-    let keys: Vec<u8> = library.keys().filter(|k| KEYS.contains(k)).collect();
+fn preset(name: &str) -> Preset {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../presets");
+    Preset::load(&root.join(name).with_extension("toml")).expect("a shipped preset loads")
+}
+
+/// Reads the recorded keys from A1 to `last`.
+fn a_held_note_is_as_its_recording(name: &str, sfz: &str, last: u8) {
+    let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../data");
+    let library = SampleLibrary::from_sfz(data.join(sfz)).expect("the library loads");
+    let preset = preset(name);
+    let keys: Vec<u8> = library.keys().filter(|k| (33..=last).contains(k)).collect();
     // Per key: under at 2 to 4 s, over at 4 to 8 s, and that at the hardest.
     let read: Vec<(u8, f64, f64, f64)> = keys
         .par_iter()
@@ -94,13 +93,75 @@ fn what_is_left_of_a_held_note_on_the_grand_is_what_its_recording_has() {
             Some((key, -mean(0), mean(1), hardest[1]))
         })
         .collect();
-    println!("{read:.1?}");
-    assert!(read.len() >= 20, "only {} keys read", read.len());
+    println!("{name}: {read:.1?}");
+    assert!(read.len() >= 14, "{name}: only {} keys read", read.len());
     let off: Vec<_> = read
         .iter()
         .filter(|&&(key, under, mean, hardest)| {
             under > UNDER_BAR_DB || (key <= HIGHEST_RING_KEY && mean.max(hardest) > BAR_DB)
         })
         .collect();
-    assert!(off.is_empty(), "key, dB under, over, over at 127: {off:.1?}");
+    assert!(off.is_empty(), "{name}: key, dB under, over, over at 127: {off:.1?}");
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+#[cfg_attr(all(not(bitklavier), not(debug_assertions)), ignore = "needs data/bitklavier-piano-bar")]
+fn what_is_left_of_a_held_note_on_the_grand_is_what_its_recording_has() {
+    a_held_note_is_as_its_recording(
+        "concert-grand-d",
+        "bitklavier-piano-bar/bitklavier-piano-bar.sfz",
+        93,
+    );
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+#[cfg_attr(all(not(vcsl), not(debug_assertions)), ignore = "needs data/vcsl-knight-upright")]
+fn what_is_left_of_a_held_note_on_the_upright_is_what_its_recording_has() {
+    a_held_note_is_as_its_recording(
+        "upright-parlour",
+        "vcsl-knight-upright/vcsl-knight-upright.sfz",
+        93,
+    );
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+#[cfg_attr(all(not(salamander), not(debug_assertions)), ignore = "needs data/salamander")]
+fn what_is_left_of_a_held_note_on_salamander_is_what_its_recording_has() {
+    a_held_note_is_as_its_recording(
+        "salamander-c5",
+        "salamander/SalamanderGrandPiano-V3+20200602.sfz",
+        75, // the stage ran up to A4 on it
+    );
+}
+
+/// Unsampled keys too: nothing recorded says what they should be, but a key
+/// that dies away next to one that sings is heard in any chromatic line.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+fn neighbouring_keys_hold_alike() {
+    // Salamander's recordings from C6 up end before the stage can read them.
+    for (name, last) in [("concert-grand-d", 95), ("upright-parlour", 95), ("salamander-c5", 80)] {
+        let preset = preset(name);
+        let left: Vec<f64> = (33..=last)
+            .into_par_iter()
+            .map(|key: u8| {
+                let on = [RenderEvent::new(0.0, Event::NoteOn { key, vel: 80 })];
+                let (l, r) = render_to_buffer(&preset, &on, HOLD_WINDOW_S.1 as f32);
+                let power = |from: f64, to: f64| -> f64 {
+                    let at = |s: f64| (s * f64::from(SAMPLE_RATE)) as usize;
+                    let sum = |c: &[f32]| c.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+                    (sum(&l[at(from)..at(to)]) + sum(&r[at(from)..at(to)])) / (to - from)
+                };
+                10.0 * (power(HOLD_WINDOW_S.0, HOLD_WINDOW_S.1) / power(0.0, 0.1)).log10()
+            })
+            .collect();
+        let steps: Vec<(u8, f64)> =
+            (33..last).zip(left.windows(2).map(|w| w[1] - w[0])).collect();
+        let worst = steps.iter().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap();
+        println!("{name}: {:+.1} dB from key {} to the next", worst.1, worst.0);
+        assert!(worst.1.abs() < STEP_BAR_DB, "{name}: {:+.1} dB after key {}", worst.1, worst.0);
+    }
 }

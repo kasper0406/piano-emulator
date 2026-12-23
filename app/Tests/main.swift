@@ -860,24 +860,27 @@ func the_trim_moves_in_order() throws {
 
 func the_tail_outlasts_the_strings() throws {
     for preset in PresetLibrary.presets.indices {
-        let unit = try makeUnit()
-        unit.currentPreset = unit.factoryPresets?[preset]
-        let player = try Player(unit)
-        player.midi(0xB0, 64, 127)
-        for key: UInt8 in [24, 36, 43, 48] { player.midi(0x90, key, 127) }
-        let peak = player.render(seconds: 0.5)
-        var levels: [String] = []
-        var last: Float = 1
-        var elapsed = 0.5
-        while elapsed < unit.tailTime {
-            last = player.render(seconds: 1)
-            elapsed += 1
-            if Int(elapsed) % 5 == 0 { levels.append(String(format: "%.0f", db(last))) }
+        // C, and A below it: the slowest partials are not on the same keys.
+        for down: UInt8 in [0, 3] {
+            let unit = try makeUnit()
+            unit.currentPreset = unit.factoryPresets?[preset]
+            let player = try Player(unit)
+            player.midi(0xB0, 64, 127)
+            for key: UInt8 in [24 - down, 36 - down, 43 - down, 48 - down] { player.midi(0x90, key, 127) }
+            let peak = player.render(seconds: 0.5)
+            var levels: [String] = []
+            var last: Float = 1
+            var elapsed = 0.5
+            while elapsed < unit.tailTime {
+                last = player.render(seconds: 1)
+                elapsed += 1
+                if Int(elapsed) % 5 == 0 { levels.append(String(format: "%.0f", db(last))) }
+            }
+            check(
+                db(last) < db(peak) - 50,
+                "\(PresetLibrary.presets[preset].resource): pedalled ff bass, down \(down), peaks at "
+                    + String(format: "%.0f dBFS, every 5 s ", db(peak)) + levels.joined(separator: " "))
         }
-        check(
-            db(last) < db(peak) - 50,
-            "\(PresetLibrary.presets[preset].resource): pedalled ff bass peaks at "
-                + String(format: "%.0f dBFS, every 5 s ", db(peak)) + levels.joined(separator: " "))
     }
 }
 

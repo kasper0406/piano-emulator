@@ -9,7 +9,8 @@
 //! seconds, per channel and against its own strike. A partial still over its
 //! recording from 4 s to 8 s gets a faster decay, and one that is well under it
 //! from 2 s to 4 s a slower one, as long as that does not put it over later
-//! (`piano_tuner::estimate::presence::ring_row`).
+//! (`piano_tuner::estimate::presence::ring_row`). None is left slower than
+//! `MIN_RING_SCALE`.
 //!
 //! It is over by the mean of `presence`'s four velocities or at the hardest
 //! layer, whichever is more: the harder a key is struck, the faster the piano's
@@ -17,8 +18,9 @@
 //!
 //! Run it after `presence`, which would undo it, and before `segments`. An
 //! unsampled key is held against the two recorded keys either side, as in
-//! `presence`; a recorded one with a layer that ends before the window does is
-//! named and left alone. From C7 up nothing is left by then.
+//! `presence`. A layer that ends before the window does is not read, and a
+//! recorded key with no other is named and left alone. From C7 up nothing is left
+//! by then.
 
 use rayon::prelude::*;
 
@@ -29,10 +31,10 @@ use piano_tuner::estimate::colour::bracketing;
 use piano_tuner::estimate::duplex::power_onset;
 use piano_tuner::estimate::presence::{
     hold_error, interpolated, mean_rows, ring_powers_db, ring_row, LOWEST_CLOSED_KEY,
-    RING_WINDOW_S, VELOCITIES,
+    MIN_RING_SCALE, RING_WINDOW_S, VELOCITIES,
 };
 use piano_tuner::preset::{
-    key_index, Preset, LOWEST_KEY, MAX_PARTIAL_SIGMA_SCALE, MIN_PARTIAL_SIGMA_SCALE, NUM_KEYS,
+    key_index, Preset, LOWEST_KEY, MAX_PARTIAL_SIGMA_SCALE, NUM_KEYS,
 };
 use piano_tuner::{audio, SampleLibrary, SAMPLE_RATE};
 
@@ -60,8 +62,8 @@ pub fn close_ring(
     let engine = engine_of(preset);
     let velocities: Vec<u8> = VELOCITIES.into_iter().chain([HARDEST]).collect();
     let declared: Vec<u8> = library.keys().collect();
-    // Per recorded key, at each velocity's own layer.
-    let recorded: Vec<(u8, Vec<Powers>)> = declared
+    // Per recorded key, at each velocity's own layer; `None` is one that ends.
+    let recorded: Vec<(u8, Vec<Option<Powers>>)> = declared
         .par_iter()
         .filter(|&&key| (LOWEST_CLOSED_KEY..=HIGHEST_RING_KEY).contains(&key))
         .map(|&key| {
@@ -76,12 +78,9 @@ pub fn close_ring(
                 };
                 let audio = audio::load_at(&s.path, SAMPLE_RATE)
                     .map_err(|e| format!("key {key}: {}: {e}", s.path.display()))?;
-                match read(&audio.channels, &hz, f0) {
-                    Some(p) => powers.push(p),
-                    None => return Ok(None),
-                }
+                powers.push(read(&audio.channels, &hz, f0));
             }
-            Ok(Some((key, powers)))
+            Ok(powers.iter().any(Option::is_some).then_some((key, powers)))
         })
         .collect::<Result<Vec<_>, String>>()?
         .into_iter()
@@ -94,9 +93,10 @@ pub fn close_ring(
         .filter(|k| (LOWEST_CLOSED_KEY..=HIGHEST_RING_KEY).contains(k) && !keys.contains(k))
         .collect();
     println!(
-        "{} recorded keys last {} s; left alone, for a layer that does not: {short:?}",
+        "{} recorded keys last {} s, not in every layer on {:?}; left alone, for none that does: {short:?}",
         keys.len(),
-        RING_WINDOW_S.1
+        RING_WINDOW_S.1,
+        recorded.iter().filter(|r| r.1.iter().any(Option::is_none)).map(|r| r.0).collect::<Vec<_>>()
     );
     let of = |key: u8| &recorded.iter().find(|r| r.0 == key).expect("recorded").1;
     preset.notes.partial_sigma_scale.resize(NUM_KEYS, Vec::new());
@@ -119,22 +119,31 @@ pub fn close_ring(
                 let (f0, hz) = partials(preset, &engine, key)?;
                 let (mut under, mut over) = (Vec::new(), Vec::new());
                 let mut drops = [Vec::new(), Vec::new()];
+                let mut hardest = vec![f64::NAN; hz.len()];
                 for (i, &v) in velocities.iter().enumerate() {
+                    let (Some(below), Some(above)) = (&of(lo)[i], &of(hi)[i]) else {
+                        continue;
+                    };
                     let on = [RenderEvent::new(0.05, Event::NoteOn { key, vel: u16::from(v) })];
                     let (l, r) = render_to_buffer(&engine, &on, RING_WINDOW_S.1 as f32 + 0.2);
                     let [strike, hold, ring] = read(&[l, r], &hz, f0)?;
                     let [_, held, rung] =
-                        interpolated(key, (lo, &of(lo)[i]), (hi, &of(hi)[i]), hz.len());
+                        interpolated(key, (lo, below), (hi, above), hz.len());
                     let less = |a: &[f64], b: &[f64]| -> Vec<f64> {
                         a.iter().zip(b).map(|(a, b)| a - b).collect()
                     };
-                    under.push(hold_error(&hold, &held, &rung));
-                    over.push(less(&ring, &rung));
+                    if v == HARDEST {
+                        hardest = less(&ring, &rung);
+                    } else {
+                        under.push(hold_error(&hold, &held, &rung));
+                        over.push(less(&ring, &rung));
+                    }
                     drops[0].push(less(&strike, &hold));
                     drops[1].push(less(&strike, &ring));
                 }
-                let hardest = over.pop()?;
-                under.pop();
+                if over.is_empty() {
+                    return None;
+                }
                 let over: Vec<f64> = mean_rows(&over)
                     .into_iter()
                     .zip(hardest)
@@ -157,7 +166,7 @@ pub fn close_ring(
         }
         for (_, index, mut row, _) in rows {
             for s in &mut row {
-                *s = s.clamp(MIN_PARTIAL_SIGMA_SCALE, MAX_PARTIAL_SIGMA_SCALE);
+                *s = s.clamp(MIN_RING_SCALE, MAX_PARTIAL_SIGMA_SCALE);
             }
             while row.last() == Some(&1.0) {
                 row.pop();
