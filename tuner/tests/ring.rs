@@ -13,11 +13,13 @@ use piano_tuner::estimate::presence::{ring_powers_db, RING_WINDOW_S};
 use piano_tuner::{audio, SampleLibrary, SAMPLE_RATE};
 use rayon::prelude::*;
 
-/// Mean over [`VELOCITIES`], one key. Two takes of one key differ by up to 5.
+/// One key, the mean over [`VELOCITIES`] and the hardest layer by itself. Two
+/// takes of one key differ by up to 5.
 const BAR_DB: f64 = 6.0;
 
-/// Between the ones the stage closes on.
+/// Between the ones the stage closes on, and the hardest.
 const VELOCITIES: [u8; 4] = [45, 65, 85, 105];
+const HARDEST: u8 = 127;
 
 /// All the partials together, 4 to 8 s, dB re their strike.
 fn ring_db(channels: &[Vec<f32>], hz: &[f64]) -> Option<f64> {
@@ -44,7 +46,7 @@ fn no_key_of_the_grand_rings_on_over_its_recording() {
     let text = std::fs::read_to_string(root.join("presets/concert-grand-d.toml")).unwrap();
     let preset = piano_emulator::preset::Preset::from_toml(&text).expect("a shipped preset loads");
     let keys: Vec<u8> = library.keys().filter(|k| (33..=84).contains(k)).collect();
-    let read: Vec<(u8, f64)> = keys
+    let read: Vec<(u8, f64, f64)> = keys
         .par_iter()
         .filter_map(|&key| {
             let params = preset.string_params(key);
@@ -54,6 +56,7 @@ fn no_key_of_the_grand_rings_on_over_its_recording() {
                 .collect();
             let over: Option<Vec<f64>> = VELOCITIES
                 .iter()
+                .chain([&HARDEST])
                 .map(|&v| {
                     let layers = library.layers(key);
                     let sample = layers.iter().find(|s| (s.lovel..=s.hivel).contains(&v))?;
@@ -64,11 +67,12 @@ fn no_key_of_the_grand_rings_on_over_its_recording() {
                 })
                 .collect();
             let over = over?; // a recording that ends before 8 s
-            Some((key, over.iter().sum::<f64>() / over.len() as f64))
+            let (hardest, over) = over.split_last()?;
+            Some((key, over.iter().sum::<f64>() / over.len() as f64, *hardest))
         })
         .collect();
     println!("{read:.1?}");
     assert!(read.len() >= 14, "only {} keys read", read.len());
-    let over: Vec<_> = read.iter().filter(|(_, db)| *db > BAR_DB).collect();
+    let over: Vec<_> = read.iter().filter(|(_, mean, hardest)| mean.max(*hardest) > BAR_DB).collect();
     assert!(over.is_empty(), "dB over the recording, by key: {over:.1?}");
 }

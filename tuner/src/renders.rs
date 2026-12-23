@@ -71,13 +71,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
-use piano_emulator::preset::{MicVoicing, ModalBand, Preset};
+use piano_emulator::preset::{FalseBeat, MicVoicing, ModalBand, Preset, MAX_FALSE_BEAT_HZ};
 use piano_emulator::render::{render_to_buffer, RenderEvent};
 use piano_emulator::types::{Event, BLOCK};
 
 use crate::audio::Audio;
 use crate::cache::{self, Fingerprint};
 use crate::estimate::level::{head_level_db, HEAD_S};
+use crate::preset::{LOWEST_KEY, NUM_KEYS};
 use crate::SAMPLE_RATE;
 
 /// Bump when the *layout* of a key changes — i.e. when this module starts
@@ -255,6 +256,21 @@ pub fn engine_fingerprint() -> Fingerprint {
             m.position_coloration = 0.75;
             preset.voicing.mics = Some(m);
             let events = [RenderEvent::new(0.0, Event::NoteOn { key, vel })];
+            let (left, right) = render_to_buffer(&preset, &events, duration_s);
+            print.samples(&left).samples(&right);
+        }
+        // Low keys with false beats at the schema's rail, where the engine holds
+        // the coupled modes under its bound (`DECISIONS.md` 673).
+        {
+            let mut preset = Preset::default();
+            preset.notes.false_beat = vec![Vec::new(); NUM_KEYS];
+            let keys = [37, 47];
+            for key in keys {
+                preset.notes.false_beat[usize::from(key - LOWEST_KEY)] = (1..=4)
+                    .map(|k| FalseBeat { k, hz: MAX_FALSE_BEAT_HZ, db: 0.0 })
+                    .collect();
+            }
+            let events = keys.map(|key| RenderEvent::new(0.0, Event::NoteOn { key, vel }));
             let (left, right) = render_to_buffer(&preset, &events, duration_s);
             print.samples(&left).samples(&right);
         }

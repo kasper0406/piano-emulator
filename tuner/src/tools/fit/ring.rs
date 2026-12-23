@@ -8,9 +8,14 @@
 //! channel and against its own strike, gets a faster decay
 //! (`piano_tuner::estimate::presence::shortened_row`).
 //!
+//! It is over by the mean of `presence`'s four velocities or at the hardest
+//! layer, whichever is more: the harder a key is struck, the faster the piano's
+//! partials fall, and one row serves every velocity.
+//!
 //! It only ever shortens. Run it after `presence`, which would undo it, and
 //! before `segments`. An unsampled key is held against the two recorded keys
-//! either side, as in `presence`. From C7 up nothing is left by then.
+//! either side, as in `presence`; a recorded one with a layer that ends before
+//! the window does is named and left alone. From C7 up nothing is left by then.
 
 use rayon::prelude::*;
 
@@ -29,6 +34,7 @@ use piano_tuner::{audio, SampleLibrary, SAMPLE_RATE};
 const SR: f64 = SAMPLE_RATE as f64;
 const HIGHEST_RING_KEY: u8 = 95;
 const PASSES: usize = 6;
+const HARDEST: u8 = 127;
 
 type Powers = [Vec<f64>; 2];
 
@@ -47,11 +53,10 @@ pub fn shorten_ring(
 ) -> Result<(), Box<dyn std::error::Error>> {
     println!("\n== notes.partial_sigma_scale, no partial ringing on over the recording ==");
     let engine = engine_of(preset);
-    // Per recorded key, at each velocity's own layer; one that ends before the
-    // window does has nothing to say.
-    let recorded: Vec<(u8, Vec<Powers>)> = library
-        .keys()
-        .collect::<Vec<u8>>()
+    let velocities: Vec<u8> = VELOCITIES.into_iter().chain([HARDEST]).collect();
+    let declared: Vec<u8> = library.keys().collect();
+    // Per recorded key, at each velocity's own layer.
+    let recorded: Vec<(u8, Vec<Powers>)> = declared
         .par_iter()
         .filter(|&&key| (LOWEST_CLOSED_KEY..=HIGHEST_RING_KEY).contains(&key))
         .map(|&key| {
@@ -59,7 +64,7 @@ pub fn shorten_ring(
                 return Ok(None);
             };
             let mut powers = Vec::new();
-            for v in VELOCITIES {
+            for &v in &velocities {
                 let layers = library.layers(key);
                 let Some(s) = layers.iter().find(|s| (s.lovel..=s.hivel).contains(&v)) else {
                     return Ok(None);
@@ -78,7 +83,16 @@ pub fn shorten_ring(
         .flatten()
         .collect();
     let keys: Vec<u8> = recorded.iter().map(|r| r.0).collect();
-    println!("{} recorded keys last {} s", keys.len(), RING_WINDOW_S.1);
+    let short: Vec<u8> = declared
+        .iter()
+        .copied()
+        .filter(|k| (LOWEST_CLOSED_KEY..=HIGHEST_RING_KEY).contains(k) && !keys.contains(k))
+        .collect();
+    println!(
+        "{} recorded keys last {} s; left alone, for a layer that does not: {short:?}",
+        keys.len(),
+        RING_WINDOW_S.1
+    );
     let of = |key: u8| &recorded.iter().find(|r| r.0 == key).expect("recorded").1;
     preset.notes.partial_sigma_scale.resize(NUM_KEYS, Vec::new());
     let before = preset.notes.partial_sigma_scale.clone();
@@ -88,6 +102,7 @@ pub fn shorten_ring(
         let rows: Vec<(u8, usize, Vec<f32>, f64)> = (LOWEST_CLOSED_KEY..=HIGHEST_RING_KEY)
             .into_par_iter()
             .filter(|key| only.is_empty() || only.contains(key))
+            .filter(|key| !short.contains(key))
             .filter_map(|key| {
                 let index = key_index(key)?;
                 let (lo, hi) = if keys.contains(&key) {
@@ -97,16 +112,22 @@ pub fn shorten_ring(
                 };
                 let (f0, hz) = partials(preset, &engine, key)?;
                 let (mut over, mut drop) = (Vec::new(), Vec::new());
-                for (i, v) in VELOCITIES.into_iter().enumerate() {
+                for (i, &v) in velocities.iter().enumerate() {
                     let on = [RenderEvent::new(0.05, Event::NoteOn { key, vel: u16::from(v) })];
                     let (l, r) = render_to_buffer(&engine, &on, RING_WINDOW_S.1 as f32 + 0.2);
                     let [strike, ring] = read(&[l, r], &hz, f0)?;
                     let [_, target] =
                         interpolated(key, (lo, &of(lo)[i]), (hi, &of(hi)[i]), hz.len());
-                    over.push(ring.iter().zip(&target).map(|(r, t)| r - t).collect());
+                    over.push(ring.iter().zip(&target).map(|(r, t)| r - t).collect::<Vec<f64>>());
                     drop.push(strike.iter().zip(&ring).map(|(s, r)| s - r).collect());
                 }
-                let (over, drop) = (mean_rows(&over), mean_rows(&drop));
+                let hardest = over.pop()?;
+                let over: Vec<f64> = mean_rows(&over)
+                    .into_iter()
+                    .zip(hardest)
+                    .map(|(mean, hardest)| mean.max(hardest))
+                    .collect();
+                let drop = mean_rows(&drop);
                 let row = shortened_row(&preset.notes.partial_sigma_scale[index], &over, &drop);
                 let worst = over.iter().copied().fold(f64::MIN, f64::max);
                 Some((key, index, row, worst))
