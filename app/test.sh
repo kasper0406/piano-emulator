@@ -44,6 +44,11 @@ swift -typecheck -parse-as-library "$here"/AUv3/Sources/*.swift "$here"/Shared/*
 mkdir -p "$out/parity"
 compile parity/parity-harness "$here"/ParityHarness/*.swift "$here"/Shared/*.swift
 "$here/parity.sh" "$out/parity/parity-harness"
+if "$out/parity/parity-harness" - "$root/ffi/harness/phrase.mid" --reference >/dev/null; then
+    echo "  FAIL  --reference without a render passes"
+    exit 1
+fi
+echo "  ok    --reference without a render is refused"
 
 # `build.sh` with a compiler that fails, beside the products of a build that
 # worked: it must fail too, and not pass the old app off as the new one.
