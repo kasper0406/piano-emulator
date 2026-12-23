@@ -1,21 +1,24 @@
-//! Stage `ring` of `fit`: **no partial rings on longer than the piano has it**.
+//! Stage `ring` of `fit`: **what is left of a held note is what the piano has
+//! left of it**.
 //!
 //! `presence` closes each partial's decay rate on the first two seconds. A low
 //! partial that beats can be at the bottom of its beat there, or at the top, and
-//! the rate that fits it then leaves the partial far over the recording a few
-//! seconds on (`DECISIONS.md` 683). Here every key from A1 up is held for eight
-//! seconds, and a partial that is still over its recording from 4 s to 8 s, per
-//! channel and against its own strike, gets a faster decay
-//! (`piano_tuner::estimate::presence::shortened_row`).
+//! a treble one falls fast at first and slowly after; the rate that fits those
+//! two seconds then leaves the partial far over the recording a few seconds on,
+//! or gone (`DECISIONS.md` 683). Here every key from A1 up is held for eight
+//! seconds, per channel and against its own strike. A partial still over its
+//! recording from 4 s to 8 s gets a faster decay, and one that is well under it
+//! from 2 s to 4 s a slower one, as long as that does not put it over later
+//! (`piano_tuner::estimate::presence::ring_row`).
 //!
 //! It is over by the mean of `presence`'s four velocities or at the hardest
 //! layer, whichever is more: the harder a key is struck, the faster the piano's
-//! partials fall, and one row serves every velocity.
+//! partials fall, and one row serves every velocity. It is under by the mean.
 //!
-//! It only ever shortens. Run it after `presence`, which would undo it, and
-//! before `segments`. An unsampled key is held against the two recorded keys
-//! either side, as in `presence`; a recorded one with a layer that ends before
-//! the window does is named and left alone. From C7 up nothing is left by then.
+//! Run it after `presence`, which would undo it, and before `segments`. An
+//! unsampled key is held against the two recorded keys either side, as in
+//! `presence`; a recorded one with a layer that ends before the window does is
+//! named and left alone. From C7 up nothing is left by then.
 
 use rayon::prelude::*;
 
@@ -25,10 +28,12 @@ use piano_emulator::types::Event;
 use piano_tuner::estimate::colour::bracketing;
 use piano_tuner::estimate::duplex::power_onset;
 use piano_tuner::estimate::presence::{
-    interpolated, mean_rows, ring_powers_db, shortened_row, LOWEST_CLOSED_KEY, RING_WINDOW_S,
-    VELOCITIES,
+    hold_error, interpolated, mean_rows, ring_powers_db, ring_row, LOWEST_CLOSED_KEY,
+    RING_WINDOW_S, VELOCITIES,
 };
-use piano_tuner::preset::{key_index, Preset, MAX_PARTIAL_SIGMA_SCALE, NUM_KEYS};
+use piano_tuner::preset::{
+    key_index, Preset, LOWEST_KEY, MAX_PARTIAL_SIGMA_SCALE, MIN_PARTIAL_SIGMA_SCALE, NUM_KEYS,
+};
 use piano_tuner::{audio, SampleLibrary, SAMPLE_RATE};
 
 const SR: f64 = SAMPLE_RATE as f64;
@@ -36,7 +41,7 @@ const HIGHEST_RING_KEY: u8 = 95;
 const PASSES: usize = 6;
 const HARDEST: u8 = 127;
 
-type Powers = [Vec<f64>; 2];
+type Powers = [Vec<f64>; 3];
 
 fn read(channels: &[Vec<f32>], partial_hz: &[f64], f0: f64) -> Option<Powers> {
     let start = power_onset(channels, SR);
@@ -46,12 +51,12 @@ fn read(channels: &[Vec<f32>], partial_hz: &[f64], f0: f64) -> Option<Powers> {
 
 /// Runs the stage on `preset` in place. `only`, if not empty, restricts it to
 /// those keys.
-pub fn shorten_ring(
+pub fn close_ring(
     preset: &mut Preset,
     library: &SampleLibrary,
     only: &[u8],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    println!("\n== notes.partial_sigma_scale, no partial ringing on over the recording ==");
+    println!("\n== notes.partial_sigma_scale, what is left of a held note ==");
     let engine = engine_of(preset);
     let velocities: Vec<u8> = VELOCITIES.into_iter().chain([HARDEST]).collect();
     let declared: Vec<u8> = library.keys().collect();
@@ -99,7 +104,8 @@ pub fn shorten_ring(
 
     for pass in 1..=PASSES {
         let engine = engine_of(preset);
-        let rows: Vec<(u8, usize, Vec<f32>, f64)> = (LOWEST_CLOSED_KEY..=HIGHEST_RING_KEY)
+        // Per key: its row, and the partials most over and most under.
+        let rows: Vec<(u8, usize, Vec<f32>, [f64; 2])> = (LOWEST_CLOSED_KEY..=HIGHEST_RING_KEY)
             .into_par_iter()
             .filter(|key| only.is_empty() || only.contains(key))
             .filter(|key| !short.contains(key))
@@ -111,35 +117,47 @@ pub fn shorten_ring(
                     bracketing(&keys, key)?
                 };
                 let (f0, hz) = partials(preset, &engine, key)?;
-                let (mut over, mut drop) = (Vec::new(), Vec::new());
+                let (mut under, mut over) = (Vec::new(), Vec::new());
+                let mut drops = [Vec::new(), Vec::new()];
                 for (i, &v) in velocities.iter().enumerate() {
                     let on = [RenderEvent::new(0.05, Event::NoteOn { key, vel: u16::from(v) })];
                     let (l, r) = render_to_buffer(&engine, &on, RING_WINDOW_S.1 as f32 + 0.2);
-                    let [strike, ring] = read(&[l, r], &hz, f0)?;
-                    let [_, target] =
+                    let [strike, hold, ring] = read(&[l, r], &hz, f0)?;
+                    let [_, held, rung] =
                         interpolated(key, (lo, &of(lo)[i]), (hi, &of(hi)[i]), hz.len());
-                    over.push(ring.iter().zip(&target).map(|(r, t)| r - t).collect::<Vec<f64>>());
-                    drop.push(strike.iter().zip(&ring).map(|(s, r)| s - r).collect());
+                    let less = |a: &[f64], b: &[f64]| -> Vec<f64> {
+                        a.iter().zip(b).map(|(a, b)| a - b).collect()
+                    };
+                    under.push(hold_error(&hold, &held, &rung));
+                    over.push(less(&ring, &rung));
+                    drops[0].push(less(&strike, &hold));
+                    drops[1].push(less(&strike, &ring));
                 }
                 let hardest = over.pop()?;
+                under.pop();
                 let over: Vec<f64> = mean_rows(&over)
                     .into_iter()
                     .zip(hardest)
                     .map(|(mean, hardest)| mean.max(hardest))
                     .collect();
-                let drop = mean_rows(&drop);
-                let row = shortened_row(&preset.notes.partial_sigma_scale[index], &over, &drop);
-                let worst = over.iter().copied().fold(f64::MIN, f64::max);
+                let under = mean_rows(&under);
+                let drop = drops.map(|d| mean_rows(&d));
+                let row = ring_row(&preset.notes.partial_sigma_scale[index], &under, &over, &drop);
+                let worst = [
+                    over.iter().copied().fold(f64::MIN, f64::max),
+                    -under.iter().copied().fold(f64::MAX, f64::min),
+                ];
                 Some((key, index, row, worst))
             })
             .collect();
-        let worst = rows.iter().max_by(|a, b| a.3.total_cmp(&b.3));
-        if let Some((key, _, _, db)) = worst {
-            println!("pass {pass}: the partial most over is {db:+.1} dB, on key {key}");
+        for (i, side) in ["over", "under"].into_iter().enumerate() {
+            if let Some(r) = rows.iter().max_by(|a, b| a.3[i].total_cmp(&b.3[i])) {
+                println!("pass {pass}: the partial most {side} is {:.1} dB, on key {}", r.3[i], r.0);
+            }
         }
         for (_, index, mut row, _) in rows {
             for s in &mut row {
-                *s = s.min(MAX_PARTIAL_SIGMA_SCALE);
+                *s = s.clamp(MIN_PARTIAL_SIGMA_SCALE, MAX_PARTIAL_SIGMA_SCALE);
             }
             while row.last() == Some(&1.0) {
                 row.pop();
@@ -147,14 +165,25 @@ pub fn shorten_ring(
             preset.notes.partial_sigma_scale[index] = row;
         }
     }
-    for (key, (was, is)) in (piano_tuner::preset::LOWEST_KEY..)
-        .zip(before.iter().zip(&preset.notes.partial_sigma_scale))
+    for (key, (was, is)) in
+        (LOWEST_KEY..).zip(before.iter().zip(&preset.notes.partial_sigma_scale))
     {
+        if was == is {
+            continue;
+        }
+        // As in `presence`: a recorded key's row is now a measurement, and an
+        // unsampled one's is not.
+        let drawn = &mut preset.notes.synthesized_decay;
+        drawn.retain(|&k| k != key);
+        if !keys.contains(&key) {
+            drawn.push(key);
+            drawn.sort_unstable();
+        }
         let moved: Vec<String> = is
             .iter()
             .enumerate()
             .map(|(k, &s)| (k, was.get(k).copied().unwrap_or(1.0), s))
-            .filter(|(_, a, b)| b / a > 1.02)
+            .filter(|(_, a, b)| (b / a).ln().abs() > 0.02)
             .map(|(k, a, b)| format!("p{} {a:.2} to {b:.2}", k + 1))
             .collect();
         if !moved.is_empty() {

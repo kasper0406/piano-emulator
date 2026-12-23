@@ -60,8 +60,8 @@
 //!    (`super::presence`, `DECISIONS.md` 560-563). **Opt-in**, on the
 //!    finished preset, in place of `colour`.
 //! 8. **The ring** — a partial still over its recording 4 to 8 s into a held note
-//!    gets a faster decay (`super::ring`, `DECISIONS.md` 683). **Opt-in**, after
-//!    `presence`.
+//!    gets a faster decay, and one gone by 2 to 4 s a slower one (`super::ring`,
+//!    `DECISIONS.md` 683). **Opt-in**, after `presence`.
 //! 9. **The segments' cap** — each `notes.duplex` segment brought down to what
 //!    the struck recording of its key has at its frequency (`super::segments`,
 //!    `DECISIONS.md` 672). **Opt-in** and last: it is read against the note.
@@ -644,7 +644,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
 
     // ---- 8. no partial ringing on longer than the recording has it -------------
     if stages.iter().any(|s| s == "ring") {
-        super::ring::shorten_ring(&mut preset, &library, &only)?;
+        super::ring::close_ring(&mut preset, &library, &only)?;
     }
 
     // ---- 9. the segments, no louder than the recording has them -------------

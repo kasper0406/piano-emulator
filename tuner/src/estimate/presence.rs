@@ -62,9 +62,18 @@ pub const WINDOWS_S: [(f64, f64); 3] = [(0.0, 0.1), (0.2, 1.0), (1.0, 2.0)];
 /// beats a low partial has.
 pub const RING_WINDOW_S: (f64, f64) = (4.0, 8.0);
 
-/// How far over its recording a partial may ring there, dB. Two takes of one
-/// beating partial differ by about this.
+/// Where the same stage hears whether a partial went too soon. Not in
+/// [`RING_WINDOW_S`], where a treble recording is down to its noise.
+pub const HOLD_WINDOW_S: (f64, f64) = (2.0, 4.0);
+
+/// How far over its recording a partial may ring in [`RING_WINDOW_S`], and how
+/// far under it may be in [`HOLD_WINDOW_S`], dB. Two takes of one beating
+/// partial differ by about this.
 pub const RING_SLACK_DB: f64 = 3.0;
+
+/// A recorded partial has to fall this much, dB, from [`HOLD_WINDOW_S`] to
+/// [`RING_WINDOW_S`] for the first to be read as the note: noise does not fall.
+pub const MIN_HOLD_FALL_DB: f64 = 6.0;
 
 /// Number of windows.
 pub const WINDOWS: usize = WINDOWS_S.len();
@@ -459,14 +468,15 @@ pub fn partial_powers_db(
     powers_in(&WINDOWS_S, channels, partial_hz, f0, sample_rate)
 }
 
-/// [`partial_powers_db`] in the strike and in [`RING_WINDOW_S`].
+/// [`partial_powers_db`] in the strike, in [`HOLD_WINDOW_S`] and in
+/// [`RING_WINDOW_S`].
 pub fn ring_powers_db(
     channels: &[&[f32]],
     partial_hz: &[f64],
     f0: f64,
     sample_rate: f64,
-) -> Option<[Vec<f64>; 2]> {
-    let windows = [WINDOWS_S[0], RING_WINDOW_S];
+) -> Option<[Vec<f64>; 3]> {
+    let windows = [WINDOWS_S[0], HOLD_WINDOW_S, RING_WINDOW_S];
     powers_in(&windows, channels, partial_hz, f0, sample_rate)
 }
 
@@ -676,19 +686,39 @@ pub fn corrected_rows(
     (g, s)
 }
 
-/// One pass of `fit --stage ring`: `partial_sigma_scale` raised where a partial
-/// rings on at more than [`RING_SLACK_DB`] over the recording. `over` is render
-/// minus recording in [`RING_WINDOW_S`] and `drop` the render's own fall to it
-/// from the strike, dB. It never lowers a cell, and a NaN moves nothing.
-pub fn shortened_row(sigma: &[f32], over: &[f64], drop: &[f64]) -> Vec<f32> {
+/// Render minus recording in [`HOLD_WINDOW_S`], dB, where the recording's
+/// partial is still falling there ([`MIN_HOLD_FALL_DB`]); NaN where it is not.
+pub fn hold_error(rendered: &[f64], hold: &[f64], ring: &[f64]) -> Vec<f64> {
+    rendered
+        .iter()
+        .zip(hold.iter().zip(ring))
+        .map(|(r, (h, g))| if h - g >= MIN_HOLD_FALL_DB { r - h } else { f64::NAN })
+        .collect()
+}
+
+/// One pass of `fit --stage ring` over a key's `partial_sigma_scale`. `hold` and
+/// `ring` are render minus recording in [`HOLD_WINDOW_S`] and [`RING_WINDOW_S`],
+/// and `drop` the render's own fall to each from the strike, dB.
+///
+/// A partial more than [`RING_SLACK_DB`] over in `ring` is shortened. One that
+/// is not, and is more than that under in `hold`, is lengthened, and never by
+/// enough to put it over in `ring`. A NaN moves nothing.
+pub fn ring_row(sigma: &[f32], hold: &[f64], ring: &[f64], drop: &[Vec<f64>; 2]) -> Vec<f32> {
     let mut row = sigma.to_vec();
-    if row.len() < over.len() {
-        row.resize(over.len(), 1.0);
+    if row.len() < ring.len() {
+        row.resize(ring.len(), 1.0);
     }
-    for ((s, &over), &drop) in row.iter_mut().zip(over).zip(drop) {
-        if over > RING_SLACK_DB && drop.is_finite() {
-            let step = (over - RING_SLACK_DB) / drop.max(MIN_DROP_DB[1]);
-            *s = (f64::from(*s) * step.min(MAX_LOG_SIGMA_STEP).exp()) as f32;
+    for (k, s) in row.iter_mut().enumerate().take(ring.len()) {
+        let [to_hold, to_ring] = [0, 1].map(|w| drop[w][k].max(MIN_DROP_DB[1]));
+        // The share of its own fall the partial has to gain, or may lose.
+        let room = (ring[k] - RING_SLACK_DB) / to_ring;
+        let step = if room > 0.0 {
+            room
+        } else {
+            ((hold[k] + RING_SLACK_DB) / to_hold).min(0.0).max(room)
+        };
+        if step.is_finite() {
+            *s = (f64::from(*s) * step.clamp(-MAX_LOG_SIGMA_STEP, MAX_LOG_SIGMA_STEP).exp()) as f32;
         }
     }
     row
@@ -1028,24 +1058,42 @@ mod tests {
     }
 
     #[test]
-    fn a_partial_that_rings_on_is_shortened_and_no_other() {
-        let (sigma, over) = ([0.25f32, 0.25, 1.0], [15.0, 2.9, -20.0, f64::NAN]);
-        let row = shortened_row(&sigma, &over, &[24.0, 24.0, 24.0, 24.0]);
-        // Half as fast again: 12 dB more over a fall of 24.
-        assert!((row[0] / 0.25 - 0.5f32.exp()).abs() < 1e-6, "{row:?}");
-        assert_eq!(row[1..], [0.25, 1.0, 1.0]);
+    fn a_partial_that_rings_on_is_shortened_and_one_that_went_is_lengthened() {
+        let drop = [vec![12.0; 5], vec![24.0; 5]];
+        // Over; inside the slack on both sides; gone too soon; gone too soon with
+        // 3 dB of room left at the end; not read.
+        let hold = [-9.0, -2.9, -6.0, -9.0, f64::NAN];
+        let ring = [15.0, 2.9, -20.0, 0.0, -20.0];
+        let row = ring_row(&[0.25; 4], &hold, &ring, &drop);
+        assert_eq!(row.len(), 5);
+        let step = |k: usize, was: f64| (f64::from(row[k]) / was).ln();
+        // 12 dB more over a fall of 24, 3 less over 12, and 3 less over 24.
+        for (k, was, expected) in [
+            (0, 0.25, 0.5), (1, 0.25, 0.0), (2, 0.25, -0.25), (3, 0.25, -0.125), (4, 1.0, 0.0),
+        ] {
+            assert!((step(k, was) - expected).abs() < 1e-6, "{k}: {row:?}");
+        }
+    }
+
+    #[test]
+    fn noise_does_not_lengthen_a_partial() {
+        let e = hold_error(&[-60.0, -60.0], &[-50.0, -50.0], &[-56.0, -51.0]);
+        assert_eq!(e[0], -10.0);
+        assert!(e[1].is_nan());
     }
 
     #[test]
     fn the_ring_is_read_against_the_strike() {
         let (f0, amp, sigma) = (110.0, [0.3, 0.1], [0.5, 0.2]);
         let x = note(f0, &amp, &sigma, 8.2, 0.0);
-        let [strike, ring] = ring_powers_db(&[&x], &hz(f0, 2), f0, SR).expect("reads");
+        let [strike, hold, ring] = ring_powers_db(&[&x], &hz(f0, 2), f0, SR).expect("reads");
         for k in 0..2 {
-            // exp(-2 sigma t) over a Hann window of 4 s about 6 s, from 0.05 s.
-            let fall = 8.686 * sigma[k] * (6.0 - 0.05);
-            let read = strike[k] - ring[k];
-            assert!((read - fall).abs() < 1.0, "{k}: {read:.1} against {fall:.1}");
+            // exp(-2 sigma t) over a Hann window about 3 s and 6 s, from 0.05 s.
+            for (row, at) in [(&hold, 3.0), (&ring, 6.0)] {
+                let fall = 8.686 * sigma[k] * (at - 0.05);
+                let read = strike[k] - row[k];
+                assert!((read - fall).abs() < 1.0, "{k}: {read:.1} against {fall:.1}");
+            }
         }
         assert!(ring_powers_db(&[&x[..7 * 48_000]], &hz(f0, 2), f0, SR).is_none());
     }

@@ -186,7 +186,7 @@ lid_scale = 0.8
 
 [soundboard.open_plate]
 plate_mix = 0.7
-stereo_width = 0.33
+stereo_width = 0.3
 stereo_corner_hz = 285.0
 t60_lf_s = 0.072
 t60_mid_s = 0.043
