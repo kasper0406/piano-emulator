@@ -14,8 +14,8 @@
 //! 100 ms and compared with the same partial numbers on the two recordings
 //! that bracket it; the error is taken out of the row, damped; and the key's
 //! **level is put back** where it was before the stage ran, read the way the
-//! level stage reads it (A-weighted, the first 0.45 s of the mono fold-down,
-//! at the melody's velocity), so `notes.partial_gains`' per-key level
+//! level stage reads it (`estimate::level::head_level_db`, here on the mono
+//! fold-down, at the melody's velocity), so `notes.partial_gains`' per-key level
 //! (`DECISIONS.md` 457) is not this stage's to move. [`PASSES`] closures.
 //!
 //! **What it leaves alone.** Recorded keys: their rows are measurements of
@@ -61,7 +61,7 @@ use piano_tuner::estimate::colour::{
     bracketing, corrected_row, group_errors, interpolated_target, partial_groups,
     partial_shares_db, BANDS, DAMPING, LOWEST_CLOSED_KEY, PASSES, WINDOW_S,
 };
-use piano_tuner::estimate::melody::a_weighted_db;
+use piano_tuner::estimate::level::{head_level_db, HEAD_S};
 use piano_tuner::estimate::shaping::MAX_ROW_CELLS;
 use piano_tuner::preset::{key_index, Preset, HIGHEST_KEY, MAX_PARTIAL_GAIN, MIN_PARTIAL_GAIN};
 use piano_tuner::{audio, detect_onset, SampleLibrary, SAMPLE_RATE};
@@ -72,10 +72,9 @@ const SR: f64 = SAMPLE_RATE as f64;
 /// per-key table of the preset was measured at.
 const COLOUR_VELOCITY: u8 = 90;
 
-/// The level stage's own velocity, window and fold-down, so that the level
-/// this stage pins is the number that stage wrote.
+/// The level stage's own velocity, so that the level this stage pins is read
+/// where that stage wrote it.
 const LEVEL_VELOCITY: u8 = piano_tuner::realism::ODE_MELODY_VEL;
-const LEVEL_HEAD_S: f64 = 0.45;
 
 /// Silence before the strike in every render; and how long a render for the
 /// colour is — the onset search plus the window, with room.
@@ -275,13 +274,12 @@ fn partials(
     Some((f64::from(preset.notes.f0_hz[index]), hz))
 }
 
-/// Mono fold-down of one strike at `PREROLL_S`, from `skip_s` into the render.
+/// Mono fold-down of one strike at `PREROLL_S`, the preroll included.
 fn strike(
     engine: &piano_emulator::preset::Preset,
     key: u8,
     vel: u8,
     seconds: f64,
-    skip_s: f64,
 ) -> Vec<f32> {
     let events = [RenderEvent::new(
         PREROLL_S as f32,
@@ -291,10 +289,8 @@ fn strike(
         },
     )];
     let (left, right) = render_to_buffer(engine, &events, (PREROLL_S + seconds) as f32);
-    let skip = (skip_s * SR) as usize;
     left.iter()
         .zip(&right)
-        .skip(skip)
         .map(|(&l, &r)| 0.5 * (l + r))
         .collect()
 }
@@ -305,22 +301,20 @@ fn strike(
 /// `PREROLL_S`, and cutting at `PREROLL_S` first would cut off the attack this
 /// window is aligned on.
 fn colour_render(engine: &piano_emulator::preset::Preset, key: u8) -> Vec<f32> {
-    let mono = strike(engine, key, COLOUR_VELOCITY, COLOUR_RENDER_S, 0.0);
+    let mono = strike(engine, key, COLOUR_VELOCITY, COLOUR_RENDER_S);
     let start = (detect_onset(&mono, SR) * SR).round() as usize;
     let mut cut = mono[start.min(mono.len())..].to_vec();
     cut.truncate((WINDOW_S * SR) as usize + 1);
     cut
 }
 
-/// Each key's level as the level stage reads it.
+/// Each key's level by the level stage's reader, on this stage's fold-down.
 fn levels_of(engine: &piano_emulator::preset::Preset, closures: &[Closure]) -> Vec<f64> {
     closures
         .par_iter()
         .map(|c| {
-            // The level tool's own convention: cut at `PREROLL_S`.
-            let mono = strike(engine, c.key, LEVEL_VELOCITY, LEVEL_HEAD_S + 0.05, PREROLL_S);
-            let n = ((LEVEL_HEAD_S * SR) as usize).min(mono.len());
-            a_weighted_db(&mono[..n], SR)
+            let mono = strike(engine, c.key, LEVEL_VELOCITY, HEAD_S + 0.05);
+            head_level_db(&[&mono], SR)
         })
         .collect()
 }

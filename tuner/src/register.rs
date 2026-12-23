@@ -70,6 +70,7 @@ use rustfft::{num_complex::Complex, FftPlanner};
 
 use crate::audio::Audio;
 use crate::cache::{self, Fingerprint};
+use crate::estimate::melody::Taper;
 use crate::realism::VelocityLayers;
 use crate::renders::{EngineRenders, NoteSpec};
 use crate::sampler::{Sampler, SamplerEvent, TimedEvent, SAMPLER_VERSION};
@@ -83,7 +84,9 @@ pub const VELOCITIES: [u8; 5] = [30, 45, 60, 75, 90];
 
 /// The level window, from the note's own onset.
 pub const LEVEL_S: (f64, f64) = (0.0, 0.5);
-/// The strike window.
+/// The strike window, read with [`Taper::Onset`]: through a Hann window, its
+/// first 10 ms — where the band above 4 kHz is loudest against the note —
+/// would count at −9 dB and less.
 pub const STRIKE_S: (f64, f64) = (0.0, 0.05);
 /// The sustain window the body band is read in.
 pub const BODY_S: (f64, f64) = (0.2, 0.5);
@@ -279,10 +282,10 @@ fn window<C: AsRef<[f32]>>(
     (hi <= n).then(|| channels.iter().map(|c| &c.as_ref()[lo..hi]).collect())
 }
 
-/// The Hann-windowed power spectrum of a window, DC first, with the bin
-/// spacing: **each channel's** power spectrum, summed. Never the fold-down,
-/// which cancels a spaced pair's partials (`DECISIONS.md` 560, 571).
-fn power(channels: &[&[f32]], sample_rate: f64) -> (Vec<f64>, f64) {
+/// The tapered power spectrum of a window, DC first, with the bin spacing:
+/// **each channel's** power spectrum, summed. Never the fold-down, which
+/// cancels a spaced pair's partials (`DECISIONS.md` 560, 571).
+fn power(channels: &[&[f32]], sample_rate: f64, taper: Taper) -> (Vec<f64>, f64) {
     let n = channels.iter().map(|c| c.len()).max().unwrap_or(0).max(2);
     let fft = FftPlanner::new().plan_fft_forward(n);
     let half = n / 2 + 1;
@@ -290,8 +293,8 @@ fn power(channels: &[&[f32]], sample_rate: f64) -> (Vec<f64>, f64) {
     for x in channels {
         let mut buf: Vec<Complex<f64>> = (0..n)
             .map(|i| {
-                let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos();
-                Complex::new(f64::from(x.get(i).copied().unwrap_or(0.0)) * w, 0.0)
+                let v = f64::from(x.get(i).copied().unwrap_or(0.0));
+                Complex::new(v * taper.weight(i, n), 0.0)
             })
             .collect();
         fft.process(&mut buf);
@@ -341,11 +344,11 @@ fn band(p: &[f64], spacing: f64, lo: f64, hi: f64) -> f64 {
 /// The share of `lo..hi` in the whole band of a window, dB; NaN for a window
 /// that is missing or silent, which is a cell not read and not a reading of
 /// minus infinity.
-fn share(x: Option<Vec<&[f32]>>, sample_rate: f64, lo: f64, hi: f64) -> f64 {
+fn share(x: Option<Vec<&[f32]>>, sample_rate: f64, lo: f64, hi: f64, taper: Taper) -> f64 {
     let Some(x) = x else {
         return f64::NAN;
     };
-    let (p, spacing) = power(&x, sample_rate);
+    let (p, spacing) = power(&x, sample_rate, taper);
     let whole = band(&p, spacing, FLOOR_HZ, sample_rate / 2.0 + 1.0);
     if whole > 0.0 {
         db(band(&p, spacing, lo, hi) / whole)
@@ -382,9 +385,16 @@ pub fn read<C: AsRef<[f32]>>(channels: &[C], sample_rate: f64, key: u8) -> Readi
             sample_rate,
             STRIKE_SPLIT_HZ,
             nyquist,
+            Taper::Onset,
         ),
         body_db: body_band(key).map_or(f64::NAN, |(lo, hi)| {
-            share(window(channels, sample_rate, BODY_S), sample_rate, lo, hi)
+            share(
+                window(channels, sample_rate, BODY_S),
+                sample_rate,
+                lo,
+                hi,
+                Taper::Sustain,
+            )
         }),
     }
 }
@@ -1224,8 +1234,8 @@ pub struct UpperReading {
 }
 
 /// Reads one note's upper bands from wherever its onset is, by the same
-/// detector and the same Hann-windowed share as the strike column: per
-/// channel, each channel's power spectrum summed.
+/// detector as the strike column and Hann-windowed: per channel, each channel's
+/// power spectrum summed.
 pub fn read_upper<C: AsRef<[f32]>>(channels: &[C], sample_rate: f64, _key: u8) -> UpperReading {
     let skip = onset_frames(channels, sample_rate);
     let channels = from(channels, skip);
@@ -1238,6 +1248,7 @@ pub fn read_upper<C: AsRef<[f32]>>(channels: &[C], sample_rate: f64, _key: u8) -
                     sample_rate,
                     lo,
                     hi,
+                    Taper::Sustain,
                 )
             })
         }),
@@ -2100,8 +2111,14 @@ mod tests {
         // Equal amplitudes at 1 kHz and 8 kHz: half the energy is above 4 kHz.
         let r = read(&[tone(&[(1_000.0, 0.5), (8_000.0, 0.5)], 0.6)], SR, 72);
         assert!((r.strike_hf_db - db(0.5)).abs() < 0.1, "{r:?}");
-        // Nothing above the split reads as a very small share, not as zero.
-        let r = read(&[tone(&[(1_000.0, 0.5)], 0.6)], SR, 72);
+        // Nothing above the split reads as a very small share, not as zero. The
+        // tone swells in, because one that starts at once does so with a click
+        // (-49 dB of it above 4 kHz), and the strike is what the share reads.
+        let mut swell = tone(&[(1_000.0, 0.5)], 0.6);
+        for (i, v) in swell.iter_mut().take((0.010 * SR) as usize).enumerate() {
+            *v *= (std::f64::consts::FRAC_PI_2 * i as f64 / (0.010 * SR)).sin().powi(2) as f32;
+        }
+        let r = read(&[&swell[..]], SR, 72);
         assert!(r.strike_hf_db < -60.0, "{r:?}");
     }
 
@@ -2187,6 +2204,23 @@ mod tests {
         // not read rather than read as something.
         assert_eq!(body_band(33), None);
         assert!(read(&[tone(&[(55.0, 0.5)], 0.6)], SR, 33).body_db.is_nan());
+    }
+
+    /// The strike share counts the strike: 6 kHz at a fifth of the note's
+    /// amplitude for the first 10 ms reads as its energy's share of the window.
+    #[test]
+    fn the_strike_share_counts_the_first_ten_milliseconds() {
+        let x: Vec<f32> = (0..(0.6 * SR) as usize)
+            .map(|i| {
+                let t = i as f64 / SR;
+                let sine = |hz: f64| (2.0 * std::f64::consts::PI * hz * t).sin();
+                (0.5 * sine(500.0) + if t < 0.010 { 0.1 * sine(6_000.0) } else { 0.0 }) as f32
+            })
+            .collect();
+        let r = read(&[&x[..]], SR, 71);
+        // The window's 50 ms less what its fade-out takes.
+        let burst = db(0.04 * 0.010 / 0.047);
+        assert!((r.strike_hf_db - burst).abs() < 0.5, "{r:?} against {burst:.1}");
     }
 
     #[test]

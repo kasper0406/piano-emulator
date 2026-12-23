@@ -313,6 +313,9 @@ cargo run --release -p piano-tuner -- stereo  # the stereo A/B into renders/ster
 cargo run --release -p forensics --bin verify_milestone_b -- [old-preset.toml]
 ```
 
+After a change to the engine that moves how loud a key is, `tuner/relevel.sh` puts the per-key level of
+the three measured presets back without re-running the rest; its header says what to do next.
+
 ### Another piano: the library adapter
 
 The factory is not Salamander-shaped any more. What a sample library *is* —
