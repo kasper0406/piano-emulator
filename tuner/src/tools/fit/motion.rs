@@ -641,7 +641,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
 
     // ---- 8. the segments, no louder than the recording has them -------------
     if stages.iter().any(|s| s == "segments") {
-        super::segments::cap_segments(&mut preset, &library, &only);
+        super::segments::cap_segments(&mut preset, &library, &only)?;
     }
 
     if let Some(path) = out {

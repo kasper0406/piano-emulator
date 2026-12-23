@@ -909,6 +909,18 @@ fn strike_vector(
 /// hammer always reaches — so a split written here is heard under both pedals.
 const SPLIT_STRING: usize = 0;
 
+/// The highest frequency in a solved block, rad/s.
+fn top_of(block: &[BlockMode]) -> f64 {
+    block.iter().map(|m| m.lambda.im).fold(0.0, f64::max)
+}
+
+/// How often a split may give way to the bound on where it sounds.
+const BOUND_STEPS: usize = 12;
+/// How far a split may take a group that sounds over the bound without it.
+const BOUND_SLACK_CENTS: f64 = 0.5;
+/// One cent, as a relative step in frequency.
+const CENT: f64 = std::f64::consts::LN_2 / 1200.0;
+
 /// The `2N` modes of partial `k`, at a given scale on the whole loss budget.
 ///
 /// `scale` multiplies `sigma_int` and `gamma_v` together, which is the only free
@@ -963,6 +975,10 @@ fn partial_modes(
     strike_vector(voicing, n, gain_k, (n - 1).max(1), &mut u_una, &mut d_una);
     let leak = horizontal_leak(voicing);
 
+    let tau = f64::from(std::f32::consts::TAU);
+    let hz = params.partial_freq(k);
+    let highest = tau * f64::from(hz + max_false_beat_hz(hz));
+
     let mut solution = PartialSolution::empty();
     let mut block = [BlockMode::default(); MAX_UNISON];
     for (plane, &c) in [c_v, c_h].iter().enumerate() {
@@ -975,15 +991,33 @@ fn partial_modes(
                 // This plane decays slower, so the companion ends up carrying
                 // the partial. What is bounded is therefore where it sounds:
                 // the string's own detuning, the bridge's pull and the split.
-                let tau = f64::from(std::f32::consts::TAU);
-                let hz = params.partial_freq(k);
                 let unsplit = plane_omegas[SPLIT_STRING] - c.im;
-                let highest = tau * f64::from(hz + max_false_beat_hz(hz));
                 plane_omegas[SPLIT_STRING] +=
                     (tau * f64::from(fb.hz)).min((highest - unsplit).max(0.0));
             }
         }
-        let found = block_solve(&plane_omegas[..n], sigma_int, c, &mut block);
+        let mut found = block_solve(&plane_omegas[..n], sigma_int, c, &mut block);
+        // The bridge pushes the modes of a lossy group apart, so the highest of
+        // them can still sound over the bound: by a cent on B2 of
+        // `upright-parlour`. The split gives way by as much until none does; a
+        // mode moves by less than its string, so this comes down onto the bound
+        // and not past it. A group that is over it with no split at all, C3 of
+        // `salamander-c5`, is its own unison's doing: the split may add
+        // [`BOUND_SLACK_CENTS`] to that.
+        if horizontal && split.is_some() && top_of(&block[..found]) > highest {
+            let mut unsplit = [BlockMode::default(); MAX_UNISON];
+            let count = block_solve(&omegas[..n], sigma_int, c, &mut unsplit);
+            let slack = BOUND_SLACK_CENTS * CENT * highest;
+            let bound = highest.max(top_of(&unsplit[..count]) + slack);
+            for _ in 0..BOUND_STEPS {
+                let over = top_of(&block[..found]) - bound;
+                if over <= 0.1 * slack {
+                    break;
+                }
+                plane_omegas[SPLIT_STRING] -= over;
+                found = block_solve(&plane_omegas[..n], sigma_int, c, &mut block);
+            }
+        }
         let plane_gain = if horizontal { leak } else { 1.0 };
         // The false beat's own drive is a **second term beside the leak**, not a
         // factor inside it: the whole point of the mechanism is that the split

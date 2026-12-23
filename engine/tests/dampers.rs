@@ -365,15 +365,21 @@ fn una_corda_is_softer_without_a_step_at_the_string_breaks() {
                 let step = |una| strike(&preset, key, vel, una).0 - strike(&preset, key - 1, vel, una).0;
                 let (full, una) = (step(false), step(true));
                 println!("{name} key {key} vel {vel}: a string more {full:+.2} dB, una corda {una:+.2}");
-                // Each break against its own normal strike, so that a preset's key
-                // levels do not count. From one string to two the hammer under the
-                // pedal meets one on either side and gains nothing: 3 dB short at
-                // most, strings adding as power (it was 5.2 when the missed string's
-                // share of the blow was lost). From two to three it goes from one
-                // met to two, the larger step: by 6.0 - 3.5 dB for strings in phase.
-                let step = una - full;
+                // The hammer under the pedal goes from one string met to two where
+                // the normal one goes from two to three, by at most 6.0 - 3.5 dB
+                // more, strings in phase: that is the margin over its own normal
+                // strike. It may be no quieter for a string gained; from one
+                // string to two it gains none, the one it meets being on either
+                // side, and falls short of the normal strike by 3 dB at most,
+                // strings adding as power (5.2 when the missed string's share of
+                // the blow was lost).
+                let no_quieter = if strings(key - 1) == 1 {
+                    una - full > -3.0
+                } else {
+                    una > -1.0
+                };
                 assert!(
-                    -3.0 < step && step < 2.5,
+                    no_quieter && una - full < 2.5,
                     "{name}, vel {vel}: at key {key} the unison gains a string: {full:+.1} dB, \
                      and {una:+.1} under una corda"
                 );
