@@ -1,7 +1,8 @@
 #!/bin/sh
 # parity.sh — runs a built parity harness against the C harness's render of the
 # same preset and phrase, made here from the same library build. No recorded
-# hash: a change of the sound changes both sides.
+# hash: a change of the sound changes both sides. The first preset also plays
+# `cc121.mid`, a Reset All Controllers with the three pedals down.
 #
 #   app/parity.sh <parity-harness> [--component] [preset.toml|-]...
 #
@@ -26,7 +27,11 @@ fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 sh "$root/ffi/harness/build.sh" "$root/target/dist" "$work/render"
+parity() {
+    "$work/render" "$1" "$root/ffi/harness/$2" "$work/reference.wav"
+    "$harness" "$1" "$root/ffi/harness/$2" --reference "$work/reference.wav" $component
+}
 for preset in "$@"; do
-    "$work/render" "$preset" "$root/ffi/harness/phrase.mid" "$work/reference.wav"
-    "$harness" "$preset" "$root/ffi/harness/phrase.mid" --reference "$work/reference.wav" $component
+    parity "$preset" phrase.mid
 done
+parity "$1" cc121.mid

@@ -51,10 +51,10 @@ pub mod resample;
 
 use piano_emulator::engine::{Engine, EventSender};
 use piano_emulator::preset::Preset;
-use piano_emulator::types::enable_flush_to_zero;
+use piano_emulator::types::FlushToZero;
 use piano_emulator::{Event, PedalEvent, BLOCK};
-use resample::Boundary;
-use std::cell::{Cell, UnsafeCell};
+use resample::{Boundary, MAX_SINC_CHUNK};
+use std::cell::UnsafeCell;
 use std::ffi::{c_char, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -68,7 +68,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// 4 added `PE_EVENT_ALL_NOTES_OFF`, `PE_EVENT_ALL_SOUND_OFF`,
 /// `pe_timed_event_t`, and `pe_render_events` for unified host/engine event
 /// scheduling across 44.1 / 48 / 96 kHz.
-pub const PE_ABI_VERSION: u32 = 4;
+/// 5 added `pe_latency_frames`; at a host rate other than 48 kHz a timed event
+/// now lands behind its timestamp by that constant.
+pub const PE_ABI_VERSION: u32 = 5;
 
 /// The engine's own sample rate, in Hz. A host running at exactly this rate
 /// gets the resampler bypassed and is sample-for-sample what the offline
@@ -482,9 +484,11 @@ struct Audio {
     /// Exact 48 kHz engine frames pulled from `engine.process` since create /
     /// load / reset / hard silence.
     engine_frames: u64,
-    /// High-water mark of scheduled `engine_frame`s so recomputing lead while
-    /// consuming cached sinc output never places a later event before an
-    /// already-pending earlier event.
+    /// Engine frames a timed event is scheduled behind its host timestamp: 0 on
+    /// the bypass. See `event_latency`.
+    latency: u64,
+    /// High-water mark of scheduled `engine_frame`s, so an event never lands
+    /// before an already-pending earlier one.
     last_scheduled_engine: u64,
     /// Monotonic sequence counter for FIFO tie-breaking in `EventHeap`.
     next_seq: u64,
@@ -542,30 +546,25 @@ impl Audio {
         self.engine_frames.max(self.last_scheduled_engine)
     }
 
+    /// The engine frame an event at `abs_host` takes effect: the start of the
+    /// 128-frame engine block (`DECISIONS.md` 55) containing its timestamp plus
+    /// `latency`, never backwards. Off the bypass that block has never been
+    /// pulled yet, so the mapping depends on the timestamp alone and not on the
+    /// host's buffer sizes.
+    ///
+    /// A level at frame 0 of a stream is the level it starts at, not a change to
+    /// ramp to, so it does not wait.
     #[inline]
-    fn current_lead(&self, base_host: u64) -> u64 {
-        match self.boundary {
-            Boundary::Bypass => 0,
-            Boundary::Sinc(_) => self
-                .engine_frames
-                .saturating_sub(self.host_to_engine_ceil(base_host)),
+    fn map_host_to_engine_frame(&self, abs_host: u64, floor: u64, action: ScheduledAction) -> u64 {
+        if abs_host == 0 && !self.started && matches!(action, ScheduledAction::OutputLevelDb(_)) {
+            return 0;
         }
-    }
-
-    #[inline]
-    fn map_host_to_engine_frame(&self, abs_host: u64, lead: u64, floor: u64) -> u64 {
-        match self.boundary {
-            Boundary::Bypass => {
-                // Exact 128-frame engine block containing `abs_host`
-                // (`DECISIONS.md` 55), never backwards.
-                let block_start = abs_host - (abs_host % BLOCK as u64);
-                block_start.max(floor)
-            }
-            Boundary::Sinc(_) => self
-                .host_to_engine_ceil(abs_host)
-                .saturating_add(lead)
-                .max(floor),
-        }
+        let frame = self
+            .host_to_engine_ceil(abs_host)
+            .saturating_add(self.latency);
+        let block_start = frame - (frame % BLOCK as u64);
+        debug_assert!(self.latency == 0 || block_start >= self.engine_frames);
+        block_start.max(floor)
     }
 
     fn apply_action(&mut self, action: ScheduledAction, level_db_atomic: &AtomicU32) {
@@ -679,13 +678,12 @@ impl Audio {
         if (end - start) <= self.scheduled.remaining_capacity() {
             let base_host = self.host_frames;
             let floor = self.floor_engine();
-            let lead = self.current_lead(base_host);
             let seg_pos = *pos as u64;
             for i in start..end {
                 let b = self.batch[i];
                 let local_off = b.offset.saturating_sub(seg_pos);
                 let abs_host = base_host.saturating_add(local_off);
-                let target_engine = self.map_host_to_engine_frame(abs_host, lead, floor);
+                let target_engine = self.map_host_to_engine_frame(abs_host, floor, b.action);
                 let seq = self.alloc_seq();
                 self.push_ordered(
                     ScheduledItem {
@@ -714,12 +712,14 @@ impl Audio {
             }
             let base_host = self.host_frames;
             let floor = self.floor_engine();
-            let lead = self.current_lead(base_host);
             let local_off = off.saturating_sub(*pos as u64);
-            let target_engine =
-                self.map_host_to_engine_frame(base_host.saturating_add(local_off), lead, floor);
             for i in g..g_end {
                 let b = self.batch[i];
+                let target_engine = self.map_host_to_engine_frame(
+                    base_host.saturating_add(local_off),
+                    floor,
+                    b.action,
+                );
                 if target_engine <= self.engine_frames && self.scheduled.is_empty() {
                     self.last_scheduled_engine = self.last_scheduled_engine.max(target_engine);
                     self.apply_action(b.action, level_db_atomic);
@@ -963,12 +963,11 @@ impl Audio {
                     } else {
                         let base_host = self.host_frames;
                         let floor = self.floor_engine();
-                        let lead = self.current_lead(base_host);
                         let local_off = off.saturating_sub(pos as u64);
                         let target_engine = self.map_host_to_engine_frame(
                             base_host.saturating_add(local_off),
-                            lead,
                             floor,
+                            action,
                         );
                         if target_engine <= self.engine_frames {
                             self.drain_due(level_db_atomic);
@@ -1060,6 +1059,54 @@ impl Audio {
     }
 }
 
+/// Engine frames a timed event is scheduled behind its host timestamp: the least
+/// that never puts an event, moved back to the start of its block, in audio the
+/// boundary has already pulled. Onsets fall `(-BLOCK, 0]` engine frames from
+/// timestamp + latency, the spread the bypass has about no latency at all.
+///
+/// The host's position, the resampler's chunk and the block grid come round to
+/// where they started, within 2352 host frames at 44.1 kHz and 256 at 96, so one
+/// cycle is run and measured. Where the ratio of the rates is not exact in
+/// binary, `rubato`'s position drifts, and after hours it can ask for one frame
+/// more in a chunk that ends on a whole engine frame, where it rounds up. That
+/// frame is counted from the start: it can cost a whole block. A rate whose cycle is too long to
+/// run gets both worst cases added. Leaves the boundary reset.
+fn event_latency(boundary: &mut Boundary, host_rate: f64) -> u64 {
+    if matches!(boundary, Boundary::Bypass) {
+        return 0;
+    }
+    let block = BLOCK as u64;
+    let chunk = MAX_SINC_CHUNK as u64;
+    let engine_frames = |host: u64| host as f64 * PE_ENGINE_SAMPLE_RATE as f64 / host_rate;
+    let mut latency = (boundary.max_lead_frames() + BLOCK - 1) as u64;
+    let (mut pulled, mut least) = (0u64, 0u64);
+    for host in 1..=16_384u64 {
+        let mut count = |l: &mut [f32], r: &mut [f32]| {
+            l.fill(0.0);
+            r.fill(0.0);
+            pulled += l.len() as u64;
+        };
+        boundary.render(&mut count, &mut [0.0], &mut [0.0]);
+        let position = engine_frames(host);
+        let chunk_end = engine_frames(host.next_multiple_of(chunk));
+        let drift = u64::from(!ratio_is_exact(host_rate) && chunk_end.fract() == 0.0);
+        let free = (pulled + drift).next_multiple_of(block);
+        least = least.max(free - position.ceil() as u64);
+        if host % chunk == 0 && position % block as f64 == 0.0 {
+            latency = least;
+            break;
+        }
+    }
+    boundary.reset();
+    latency
+}
+
+/// Whether the engine frames per host frame are a short binary fraction, as at
+/// 96 and 32 kHz but not at 44.1, so that the resampler steps without rounding.
+fn ratio_is_exact(host_rate: f64) -> bool {
+    (PE_ENGINE_SAMPLE_RATE as f64 / host_rate * 1024.0).fract() == 0.0
+}
+
 /// An engine, its boundary resampler and its preset. Opaque to C.
 ///
 /// The fields are in `UnsafeCell`s and are handed out one at a time rather than
@@ -1078,14 +1125,9 @@ pub struct pe_engine {
     level_db: AtomicU32,
     host_sample_rate: f64,
     max_frames: u32,
+    /// `Audio::latency` in host frames, for `pe_latency_frames`.
+    latency_frames: u32,
     bypassed: bool,
-}
-
-thread_local! {
-    /// ARM flush-to-zero is per-thread, so it has to be set on the thread that
-    /// renders — which, in a plugin, is a thread the host made and we never see
-    /// the start of. The first `pe_render` on a thread sets it.
-    static FLUSH_TO_ZERO: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Widest host block we will accept. Well past any real device; the point is
@@ -1098,8 +1140,11 @@ const MAX_HOST_RATE: f64 = 768_000.0;
 
 impl pe_engine {
     fn build(preset: Preset, toml: String, host_sample_rate: f64, max_frames: u32) -> Option<Self> {
-        let boundary = Boundary::new(host_sample_rate, max_frames)?;
+        let mut boundary = Boundary::new(host_sample_rate, max_frames)?;
         let bypassed = matches!(boundary, Boundary::Bypass);
+        let latency = event_latency(&mut boundary, host_sample_rate);
+        let latency_frames =
+            (latency as f64 * host_sample_rate / PE_ENGINE_SAMPLE_RATE as f64).ceil() as u32;
         let (engine, sender) = Engine::new(&preset);
         Some(pe_engine {
             audio: UnsafeCell::new(Audio {
@@ -1108,6 +1153,7 @@ impl pe_engine {
                 host_sample_rate,
                 host_frames: 0,
                 engine_frames: 0,
+                latency,
                 last_scheduled_engine: 0,
                 next_seq: 0,
                 scheduled: EventHeap::new(SCHEDULED_EVENT_CAPACITY * 2),
@@ -1129,6 +1175,7 @@ impl pe_engine {
             level_db: AtomicU32::new(0.0f32.to_bits()),
             host_sample_rate,
             max_frames,
+            latency_frames,
             bypassed,
         })
     }
@@ -1185,9 +1232,9 @@ pub extern "C" fn pe_abi_version() -> u32 {
 ///
 /// The engine starts on the built-in default preset — a complete, shippable
 /// instrument — so a host that never calls `pe_load_preset_toml` still makes
-/// a piano. `max_frames` sizes the resampler's chunk: a host that renders
-/// exactly that many frames gets one resampler call per render. Rendering more
-/// than `max_frames` in one call is still correct and still allocation-free.
+/// a piano. `max_frames` is checked and handed back by `pe_max_frames`, and
+/// sizes nothing: any render length is correct and allocation-free, and gives
+/// the same stream.
 ///
 /// At exactly 48000 Hz the resampler is not built at all and the host's buffers
 /// go straight to the engine.
@@ -1370,9 +1417,9 @@ pub unsafe extern "C" fn pe_last_error(engine: *const pe_engine) -> *const c_cha
 /// is pulled through the boundary sinc, which asks the engine for as many
 /// frames as it needs.
 ///
-/// Allocation-free, lock-free, syscall-free. The first call on a thread sets
-/// that thread's ARM flush-to-zero bit, which is why it must be the audio
-/// thread that calls it.
+/// Allocation-free, lock-free, syscall-free. Denormals are flushed to zero for
+/// the length of the call, and the calling thread's own floating-point mode is
+/// restored before it returns.
 ///
 /// **Thread: audio.** Never call it concurrently with itself or with any
 /// main-thread entry point.
@@ -1395,12 +1442,14 @@ pub unsafe extern "C" fn pe_render(
 /// resampler output chunk is pulled.
 ///
 /// At 48 kHz this applies events on the engine's exact 128-frame block grid
-/// (`DECISIONS.md` 55), bit-identical to `Engine::process`. At non-48 kHz
-/// rates (`44.1`, `96 kHz`, etc.) every event's `frame_offset` is mapped onto
-/// the 48 kHz source timeline using exact rational arithmetic with causal
-/// render-ahead compensation, preserving event separation without
-/// resampler-chunk collapse and starting offset-zero events immediately on a
-/// fresh engine.
+/// (`DECISIONS.md` 55), bit-identical to `Engine::process`. At any other rate
+/// every event sounds `pe_latency_frames` after its `frame_offset`, on the same
+/// 128-frame engine grid. That delay is constant from the first frame of a
+/// stream and does not depend on how the host cuts its buffers.
+/// `PE_EVENT_ALL_OFF` and `PE_EVENT_ALL_SOUND_OFF` are not delayed: they apply
+/// what is still waiting and silence the output at their own offset, at every
+/// rate. A `PE_EVENT_OUTPUT_LEVEL` at the first frame of a stream is the level it
+/// starts at.
 ///
 /// `events` may be null when `event_count == 0`. Allocation-free, lock-free,
 /// syscall-free.
@@ -1476,14 +1525,9 @@ pub unsafe extern "C" fn pe_render_events(
                 std::ptr::write_bytes(right, 0, n);
                 return;
             }
-            let _ = FLUSH_TO_ZERO.try_with(|set| {
-                if !set.get() {
-                    enable_flush_to_zero();
-                    set.set(true);
-                }
-            });
         }
 
+        let _denormals = FlushToZero::enter();
         let audio = state.audio();
         // Sync out-of-band output level set by `pe_set_output_level`.
         let wanted = state.level_db();
@@ -1541,8 +1585,10 @@ pub unsafe extern "C" fn pe_render_events(
     });
 }
 
-/// Applies an event immediately, at the start of the next block the engine
-/// renders.
+/// Applies an event at the start of the next render: the same as a
+/// `pe_render_events` event at offset 0 of it. At 48 kHz that is the next block
+/// the engine renders; at any other rate it is `pe_latency_frames` later, except
+/// that `PE_EVENT_ALL_OFF` and `PE_EVENT_ALL_SOUND_OFF` silence at once.
 ///
 /// This is the plugin path: a host hands an AUv3 its MIDI on the audio thread,
 /// in the render block's event list, so the events for a block are applied
@@ -1566,19 +1612,20 @@ pub unsafe extern "C" fn pe_event(engine: *mut pe_engine, event: pe_event_t) {
         let Some(action) = event.to_action() else {
             return;
         };
+        let _denormals = FlushToZero::enter();
         let audio = state.audio();
-        // Preserve FIFO order against any scheduled event already due at the
-        // current engine frame before applying this immediate event.
         if action.is_hard_silence() {
             audio.drain_all_scheduled(&state.level_db);
             audio.apply_action(action, &state.level_db);
             audio.reset_timeline(false);
-        } else if !audio.scheduled.is_empty() {
-            let floor = audio.floor_engine();
+        } else if audio.latency > 0 || !audio.scheduled.is_empty() {
+            // Never ahead of an event still waiting for its frame.
+            let engine_frame =
+                audio.map_host_to_engine_frame(audio.host_frames, audio.floor_engine(), action);
             let seq = audio.alloc_seq();
             audio.push_ordered(
                 ScheduledItem {
-                    engine_frame: floor,
+                    engine_frame,
                     seq,
                     action,
                 },
@@ -1624,6 +1671,7 @@ pub unsafe extern "C" fn pe_set_pedals_silent(
         };
         let sos = sostenuto.is_finite() && sostenuto >= 0.5;
         let uc = una_corda.is_finite() && una_corda >= 0.5;
+        let _denormals = FlushToZero::enter();
         let audio = state.audio();
         audio.drain_due(&state.level_db);
         audio.engine.set_pedals_silent(sus, sos, uc);
@@ -1635,8 +1683,11 @@ pub unsafe extern "C" fn pe_set_pedals_silent(
 /// one the engine understands; never blocks, never allocates.
 ///
 /// This is the standalone app's path: CoreMIDI callbacks and the UI post here,
-/// and the audio thread drains the queue before every block it renders. A
-/// plugin has no use for it — see `pe_event`.
+/// and the audio thread drains the queue before every block it renders. An
+/// event therefore acts at the engine's next block at every rate, without
+/// `pe_latency_frames`, and off 48 kHz it overtakes a `pe_event` or
+/// `pe_render_events` event still waiting for its frame: play one handle through
+/// one path or the other. A plugin has no use for it — see `pe_event`.
 ///
 /// **Thread: any one thread.** The queue is single-producer: two threads
 /// posting at once is undefined. Serialise them, or give each its own engine.
@@ -1682,10 +1733,10 @@ pub unsafe extern "C" fn pe_post_event(engine: *mut pe_engine, event: pe_event_t
 /// synthesizes; audio synthesized before that still comes out first, at the
 /// gain it was made with. That is up to 127 engine frames when the host renders
 /// in other than whole 128-frame blocks, and at a rate other than 48 kHz also
-/// the resampler's buffered output (up to `max_frames` host frames) and its
-/// filter delay. So a change reaches the host's output within about one
-/// `max_frames` buffer plus the 20 ms ramp, not on the frame it was set; an
-/// all-off through the queue likewise takes effect at the engine's next block,
+/// the resampler's buffered output (up to 16 host frames) and its filter's
+/// look-ahead (2.7 ms). It does not wait for `pe_latency_frames`: off 48 kHz it
+/// acts ahead of a `PE_EVENT_OUTPUT_LEVEL` still waiting, which then replaces it.
+/// An all-off through the queue likewise takes effect at the engine's next block,
 /// after any audio already synthesized, as it always has.
 ///
 /// The limiter bounds the engine's own 48 kHz samples by full scale. At any
@@ -1785,6 +1836,31 @@ pub unsafe extern "C" fn pe_host_sample_rate(engine: *const pe_engine) -> f64 {
     })
 }
 
+/// Host frames from an event's timestamp to the sound it makes, for the host's
+/// latency compensation: 0 at 48000 Hz, 250 (5.7 ms) at 44100, 510 (5.3 ms) at
+/// 96000.
+///
+/// Off 48 kHz the resampler has to have rendered past the host's position, so
+/// an event plays a constant time after its timestamp. The figure depends on
+/// the host rate alone: it holds from the first frame after `pe_create`,
+/// `pe_reset` or a preset load, for any buffer sizes, and never changes for one
+/// engine. As at 48 kHz, an onset is then quantised to the 128-frame engine
+/// block containing it, so it falls up to 2.7 ms *before* timestamp + latency.
+/// `pe_post_event` and `pe_set_output_level` do not wait for it.
+///
+/// Added in ABI version 5.
+///
+/// **Thread: any.**
+///
+/// # Safety
+/// `engine` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn pe_latency_frames(engine: *const pe_engine) -> u32 {
+    guard(0, || {
+        engine.as_ref().map_or(0, |state| state.latency_frames)
+    })
+}
+
 /// Whether the boundary resampler is bypassed — true exactly when the host runs
 /// at 48000 Hz, in which case the output is bit-identical to the engine's own.
 ///
@@ -1848,6 +1924,47 @@ mod tests {
         std::panic::set_hook(hook);
         assert_eq!(caught, pe_status::PE_ERR_PANIC);
         assert_eq!(passed_through, 42);
+    }
+
+    /// A host frame that is a whole engine frame converts to it, and not to the
+    /// one after, however long the stream has run.
+    #[test]
+    fn host_frames_convert_to_engine_frames_exactly() {
+        for (rate, host, engine) in [(44_100.0, 147, 160), (96_000.0, 2, 1), (11_025.0, 147, 640)] {
+            let handle = pe_create(rate, 512);
+            let audio = unsafe { (*handle).audio() };
+            for k in [0u64, 1, 4, 1_000_003, 1 << 40] {
+                assert_eq!(audio.host_to_engine_ceil(k * host), k * engine, "{rate} Hz");
+            }
+            unsafe { pe_destroy(handle) };
+        }
+    }
+
+    /// No event is put in audio already pulled, and some event is put in the
+    /// very next block with no frame to spare. Where the resampler drifts, a
+    /// chunk that ends on a whole engine frame counts as one frame longer, as it
+    /// is after hours (first at frame 387,047,457 at 44.1 kHz, 536,871,153 at 144).
+    #[test]
+    fn the_latency_is_the_least_that_is_safe() {
+        for rate in [
+            22_050.0, 44_100.0, 48_048.0, 88_200.0, 96_000.0, 144_000.0, 192_000.0,
+        ] {
+            let mut boundary = Boundary::new(rate, 512).unwrap();
+            let latency = event_latency(&mut boundary, rate);
+            let exact = [96_000.0, 192_000.0].contains(&rate);
+            let (mut pulled, mut spare) = (0u64, u64::MAX);
+            for host in 1..=40_000u64 {
+                let mut count = |l: &mut [f32], _: &mut [f32]| pulled += l.len() as u64;
+                boundary.render(&mut count, &mut [0.0], &mut [0.0]);
+                let frame = (host * 48_000).div_ceil(rate as u64) + latency;
+                let whole = host.next_multiple_of(16) * 48_000 % rate as u64 == 0;
+                let drift = u64::from(whole && !exact);
+                let free = (pulled + drift).next_multiple_of(BLOCK as u64);
+                assert!(frame >= free, "{rate} Hz: an event at {host} is in the past");
+                spare = spare.min(frame - free);
+            }
+            assert_eq!(spare, 0, "{rate} Hz");
+        }
     }
 
     /// The header's level range is the engine's, restated for cbindgen.

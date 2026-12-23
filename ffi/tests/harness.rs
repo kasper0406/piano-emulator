@@ -13,7 +13,7 @@
 
 use piano_emulator::midi;
 use piano_emulator::preset::Preset;
-use piano_emulator::render::{render_to_wav, render_to_wav_at_level};
+use piano_emulator::render::{render_to_buffer, render_to_wav, render_to_wav_at_level};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -282,6 +282,40 @@ fn the_c_harness_sets_the_output_level_the_cli_sets() {
         }
         println!("{label} at +9 dB: md5 {}", payload_md5(&samples));
     }
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// Reset All Controllers lifts all three pedals in C as it does in `midi.rs`: a
+/// note held by the first two alone, and one struck afterwards without the third.
+#[test]
+fn the_c_harness_lifts_the_pedals_on_cc_121_as_the_file_reader_does() {
+    let scratch = scratch("cc121");
+    let binary = build_harness(&scratch);
+    // C4 under the three pedals, let go at 0.5 s; the reset at 1.5 s; E4 at 3.2 s.
+    let midi_path = workspace_root().join("ffi/harness/cc121.mid");
+    let out = scratch.join("cc121.wav");
+    let file = std::fs::read(&midi_path).expect("the fixture");
+    let performance = midi::parse(&file).expect("the fixture parses");
+
+    let mut command = Command::new(&binary);
+    let run = command.arg("-").arg(&midi_path).arg(&out).output();
+    assert!(run.expect("the harness runs").status.success());
+    let (l, r) = render_to_buffer(
+        &Preset::default(),
+        &performance.events,
+        performance.duration_s(),
+    );
+    let reference: Vec<f32> = l.iter().zip(&r).flat_map(|(&l, &r)| [l, r]).collect();
+    assert!(
+        read_wav(&out).1 == reference,
+        "C and Rust read CC 121 apart"
+    );
+    // A second after the reset the dampers have long landed.
+    let tail = &reference[2 * 48_000 * 5 / 2..2 * 48_000 * 3];
+    assert!(
+        tail.iter().all(|v| v.abs() < 1.0e-3),
+        "the pedal is still down"
+    );
     let _ = std::fs::remove_dir_all(&scratch);
 }
 

@@ -374,22 +374,121 @@ pub enum Event {
     AllOff,
 }
 
-/// Enable ARM flush-to-zero so denormal string states cannot stall the audio
-/// thread. Must be called from the audio thread itself: FPCR is per-thread.
-pub fn enable_flush_to_zero() {
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: reads and writes the calling thread's own FPCR; setting the FZ
-    // bit only changes denormal handling for this thread.
-    unsafe {
-        let mut fpcr: u64;
-        core::arch::asm!("mrs {0}, fpcr", out(reg) fpcr, options(nomem, nostack));
-        core::arch::asm!("msr fpcr, {0}", in(reg) fpcr | (1 << 24), options(nomem, nostack));
+/// Flush-to-zero on the calling thread for as long as this lives, so that
+/// denormal string states cannot stall the audio thread. The mode is per thread
+/// and the thread is the host's, which may change it between two callbacks: take
+/// one at the top of each, and the host's own mode is back when it drops.
+#[must_use = "the mode is restored when this drops"]
+pub struct FlushToZero {
+    /// The host's control register, if entering changed it.
+    host: Option<ControlRegister>,
+    /// The register belongs to this thread, so the guard stays on it.
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl FlushToZero {
+    pub fn enter() -> FlushToZero {
+        let host = read_float_control();
+        let changed = host & FLUSH_BITS != FLUSH_BITS;
+        if changed {
+            write_float_control(host | FLUSH_BITS);
+        }
+        FlushToZero {
+            host: changed.then_some(host),
+            _thread: std::marker::PhantomData,
+        }
     }
 }
+
+impl Drop for FlushToZero {
+    fn drop(&mut self) {
+        if let Some(host) = self.host {
+            write_float_control(host);
+        }
+    }
+}
+
+// The control register, and the bits that stop denormals in it. The `asm!`
+// blocks do not claim `nomem`, so that no load or store of a render moves out
+// of the guard's scope.
+
+/// FPCR.FZ flushes denormal inputs and results both.
+#[cfg(target_arch = "aarch64")]
+const FLUSH_BITS: ControlRegister = 1 << 24;
+#[cfg(target_arch = "aarch64")]
+type ControlRegister = u64;
+
+#[cfg(target_arch = "aarch64")]
+fn read_float_control() -> ControlRegister {
+    let fpcr: u64;
+    // SAFETY: reads the calling thread's own FPCR.
+    unsafe { core::arch::asm!("mrs {0}, fpcr", out(reg) fpcr, options(nostack)) };
+    fpcr
+}
+
+#[cfg(target_arch = "aarch64")]
+fn write_float_control(fpcr: ControlRegister) {
+    // SAFETY: `fpcr` is this thread's own value, with FZ at most changed.
+    unsafe { core::arch::asm!("msr fpcr, {0}", in(reg) fpcr, options(nostack)) };
+}
+
+/// MXCSR.FTZ (results) and MXCSR.DAZ (inputs).
+#[cfg(target_arch = "x86_64")]
+const FLUSH_BITS: ControlRegister = 1 << 15 | 1 << 6;
+#[cfg(target_arch = "x86_64")]
+type ControlRegister = u32;
+
+#[cfg(target_arch = "x86_64")]
+fn read_float_control() -> ControlRegister {
+    let mut mxcsr = 0u32;
+    // SAFETY: stores the calling thread's own MXCSR into a live `u32`.
+    unsafe { core::arch::asm!("stmxcsr [{0}]", in(reg) &mut mxcsr, options(nostack)) };
+    mxcsr
+}
+
+#[cfg(target_arch = "x86_64")]
+fn write_float_control(mxcsr: ControlRegister) {
+    // SAFETY: `mxcsr` is this thread's own value, with FTZ and DAZ at most
+    // changed, so no reserved bit is set.
+    unsafe { core::arch::asm!("ldmxcsr [{0}]", in(reg) &mxcsr, options(nostack)) };
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+const FLUSH_BITS: ControlRegister = 0;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+type ControlRegister = u32;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+fn read_float_control() -> ControlRegister {
+    0
+}
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+fn write_float_control(_: ControlRegister) {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Half the smallest normal number: exactly zero while denormals flush.
+    fn half_of_the_smallest_normal() -> f32 {
+        std::hint::black_box(f32::MIN_POSITIVE) * std::hint::black_box(0.5)
+    }
+
+    #[test]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    fn denormals_flush_inside_the_guard_and_only_there() {
+        assert!(half_of_the_smallest_normal() > 0.0);
+        {
+            let _outer = FlushToZero::enter();
+            assert_eq!(half_of_the_smallest_normal(), 0.0);
+            drop(FlushToZero::enter());
+            assert_eq!(
+                half_of_the_smallest_normal(),
+                0.0,
+                "an inner guard ended the outer"
+            );
+        }
+        assert!(half_of_the_smallest_normal() > 0.0);
+    }
 
     #[test]
     fn concert_pitch() {

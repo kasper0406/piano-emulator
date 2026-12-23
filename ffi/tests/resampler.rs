@@ -385,17 +385,13 @@ fn the_boundary_costs_a_fraction_of_a_percent_of_a_core() {
 }
 
 /// How far ahead of the host clock the engine runs, which is the second of
-/// `DISTRIBUTION.md`'s "two honest consequences" — and the one that is easy to
-/// mistake for latency.
+/// `DISTRIBUTION.md`'s "two honest consequences".
 ///
-/// It is not latency. The source is a generator, not a stream: when the filter
-/// wants look-ahead it *pulls more frames* rather than delaying what it has, so
-/// there is nothing to report to the host and nothing to compensate. What it
-/// does mean is that an event handed to `pe_event` lands against an engine that
-/// has already rendered this many frames past the host's position — an event
-/// timing offset, not a delay. At 256 taps it is half the filter, 2.7 ms;
-/// `DISTRIBUTION.md` estimated 1.3 ms from a 128-tap filter, and the tap count
-/// is what the alias floor cost.
+/// The source is a generator, not a stream: when the filter wants look-ahead it
+/// *pulls more frames* rather than delaying what it has, so the signal is not
+/// late. An event is: it cannot land in frames that are already rendered, so
+/// this look-ahead is the floor of `pe_latency_frames` (`tests/latency.rs`). At
+/// 256 taps it is half the filter, 2.7 ms.
 #[test]
 fn the_engine_runs_ahead_of_the_host_rather_than_behind_it() {
     assert_eq!(
@@ -412,5 +408,23 @@ fn the_engine_runs_ahead_of_the_host_rather_than_behind_it() {
             "{host_rate} Hz: {ahead} frames is not half a {} -tap filter",
             piano_emulator_ffi::resample::SINC_LEN
         );
+        // The bound the ABI schedules by holds at every request length, and is
+        // no looser than its one frame for rounding and one for the `ceil`s.
+        let mut most = 0.0f64;
+        let mut bound = 0.0;
+        for request in [1usize, 7, 16, 17, 100, 441] {
+            let mut boundary = Boundary::new(host_rate, 512).unwrap();
+            bound = boundary.max_lead_frames() as f64;
+            let (mut l, mut r) = (vec![0.0f32; request], vec![0.0f32; request]);
+            let mut pulled = 0usize;
+            for call in 1..=20_000 / request {
+                let mut source = |l: &mut [f32], _: &mut [f32]| pulled += l.len();
+                boundary.render(&mut source, &mut l, &mut r);
+                let host = ((call * request) as f64 * ENGINE_RATE / host_rate).ceil();
+                most = most.max(pulled as f64 - host);
+            }
+        }
+        println!("{host_rate:>7.0} Hz: at most {most} engine frames ahead, bound {bound}");
+        assert!((bound - 2.0..=bound).contains(&most));
     }
 }

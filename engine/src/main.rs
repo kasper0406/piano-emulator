@@ -282,6 +282,9 @@ fn open_midi_in(
         [] => println!("midi in: no sources connected"),
         names => println!("midi in: {} ({})", names.join(", "), live.protocol()),
     }
+    for (name, status) in live.refused() {
+        eprintln!("midi in: could not connect to '{name}' (OSStatus {status})");
+    }
     if let Some(name) = live.virtual_destination() {
         println!("midi in: also listening as '{name}'");
     }
