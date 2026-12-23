@@ -250,6 +250,7 @@ impl Engine {
                     *r |= v.damper_lift() >= DAMPERS_RAISED;
                 }
                 self.pedals.set_sostenuto(on, &raised);
+                self.settle_rumble();
             }
             PedalEvent::UnaCorda(on) => self.pedals.set_una_corda(on),
         }
@@ -271,9 +272,7 @@ impl Engine {
         let held = self.held;
         self.pedals.set_sostenuto(sostenuto, &held);
         self.tray_down = self.pedals.sustain() >= DAMPERS_RAISED;
-        if !self.tray_down {
-            self.pedal_down.1.damp(&self.pedal_up.0);
-        }
+        self.settle_rumble();
         self.pedals.set_una_corda(una_corda);
         for v in &mut self.voices {
             v.snap_dampers(&self.pedals);
@@ -303,7 +302,16 @@ impl Engine {
         } else {
             let (model, burst) = &mut self.pedal_up;
             burst.trigger(model, drive, seed);
-            self.pedal_down.1.damp(model);
+            self.settle_rumble();
+        }
+    }
+
+    /// The pedal-down rumble is the undamped strings', so it ends when dampers
+    /// come back to them: not while sostenuto still holds up all that the
+    /// sustain pedal raised.
+    fn settle_rumble(&mut self) {
+        if !self.tray_down && self.moving_dampers() > 0.0 {
+            self.pedal_down.1.damp(&self.pedal_up.0);
         }
     }
 
