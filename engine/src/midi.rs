@@ -40,10 +40,30 @@
 //!   rather than as a switch;
 //! - CC 66 sostenuto and CC 67 una corda, which are switches on the pedal
 //!   itself (a lever either catches the damper levers or it does not);
+//! - CC 120 All Sound Off, CC 123 All Notes Off, and CC 121 Reset All
+//!   Controllers, which lifts the three pedals;
 //! - the tempo map: every SetTempo meta event, from any track.
 //!
 //! Everything else — program changes, aftertouch, pitch bend, lyrics — is
 //! ignored: the engine has no use for it.
+//!
+//! # A key that several parts play
+//!
+//! A part is one channel of one track. Every note on is a hold on its key, and
+//! the key comes up when the last hold on it ends. Within one tick, a note off
+//! that ends its part's earlier note comes before the key's new strike, and
+//! several note ons of one key are one strike at the loudest velocity. A note
+//! off from a part that holds nothing ends another part's earlier note, for
+//! files that write the two halves of a note on different tracks. Nothing else
+//! moves.
+//!
+//! Known limitations:
+//!
+//! - holds are counted, so a part that strikes a key twice and releases it once
+//!   keeps it down, to the end of the file if the other note off never comes;
+//! - an All Notes Off ends the holds of its own channel only, though the engine
+//!   lifts every key; and strikes on either side of one in a tick stay separate;
+//! - pedals have no holds: the last message wins, whichever channel it is on.
 
 #[cfg(target_os = "macos")]
 pub mod live;
@@ -100,7 +120,16 @@ const CC_SUSTAIN: u8 = 64;
 const CC_SOSTENUTO: u8 = 66;
 const CC_UNA_CORDA: u8 = 67;
 const CC_ALL_SOUND_OFF: u8 = 120;
+const CC_RESET_CONTROLLERS: u8 = 121;
 const CC_ALL_NOTES_OFF: u8 = 123;
+
+/// What Reset All Controllers does to a piano: RP-015 lists the three pedals
+/// among the controllers it returns to zero.
+const PEDALS_UP: [Event; 3] = [
+    Event::Pedal(PedalEvent::Sustain(0.0)),
+    Event::Pedal(PedalEvent::Sostenuto(false)),
+    Event::Pedal(PedalEvent::UnaCorda(false)),
+];
 
 /// A switched controller is down at 64 and up below it — the convention every
 /// sustain-capable controller follows.
@@ -163,29 +192,113 @@ pub fn parse(bytes: &[u8]) -> Result<MidiPerformance, MidiError> {
 
     let clock = Clock::new(smf.header.timing, &tracks)?;
 
-    let mut events: Vec<(u64, RenderEvent)> = Vec::new();
-    for track in &tracks {
-        for &(tick, kind) in track {
-            let TrackEventKind::Midi { message, .. } = kind else {
+    let mut messages: Vec<Message> = Vec::new();
+    for (track, kinds) in tracks.iter().enumerate() {
+        for &(tick, kind) in kinds {
+            let TrackEventKind::Midi { channel, message } = kind else {
                 continue;
             };
-            let Some(event) = translate(message) else {
-                continue;
-            };
-            events.push((tick, RenderEvent::new(clock.seconds(tick) as f32, event)));
+            let part = (track, channel.as_int());
+            let push = |event| messages.push(Message { tick, part, event });
+            match message {
+                MidiMessage::Controller { controller, .. }
+                    if controller.as_int() == CC_RESET_CONTROLLERS =>
+                {
+                    PEDALS_UP.into_iter().for_each(push)
+                }
+                _ => translate(message).into_iter().for_each(push),
+            }
         }
     }
-    // Stable by tick, so simultaneous events keep the order the file gives
-    // them — a note off written just before a note on of the same key at the
-    // same tick must stay in that order or the note is left hanging.
-    events.sort_by_key(|(tick, _)| *tick);
+    // Stable by tick, so simultaneous events keep the order the file gives them
+    // where `merge_parts` does not say otherwise.
+    messages.sort_by_key(|m| m.tick);
 
-    let events: Vec<RenderEvent> = events.into_iter().map(|(_, e)| e).collect();
+    let events: Vec<RenderEvent> = merge_parts(&messages)
+        .into_iter()
+        .map(|(tick, event)| RenderEvent::new(clock.seconds(tick) as f32, event))
+        .collect();
     let last_event_s = events.last().map_or(0.0, |e| e.time_s);
     Ok(MidiPerformance {
         events,
         last_event_s,
     })
+}
+
+/// The track and channel a message came on.
+type Part = (usize, u8);
+
+#[derive(Clone, Copy)]
+struct Message {
+    tick: u64,
+    part: Part,
+    event: Event,
+}
+
+/// Plays every part of a file, sorted by tick, on the one keyboard. The module
+/// docs give the rules.
+fn merge_parts(messages: &[Message]) -> Vec<(u64, Event)> {
+    let all_off = |m: &Message| matches!(m.event, Event::AllNotesOff | Event::AllSoundOff);
+    let mut out = Vec::with_capacity(messages.len());
+    // The holds on each key, oldest first: when it was struck, and by whom.
+    let mut holds: Vec<Vec<(u64, Part)>> = vec![Vec::new(); 128];
+
+    for group in messages.chunk_by(|a, b| a.tick == b.tick && !all_off(a) && !all_off(b)) {
+        // Messages an earlier one of the group has already dealt with.
+        let mut done = vec![false; group.len()];
+        for (i, &Message { tick, part, event }) in group.iter().enumerate() {
+            if done[i] {
+                continue;
+            }
+            match event {
+                Event::NoteOn { key, mut vel } => {
+                    let holds = &mut holds[key as usize];
+                    let mut strikers = Vec::new();
+                    for (m, done) in group.iter().zip(&mut done).skip(i) {
+                        match m.event {
+                            Event::NoteOff { key: k, .. } if k == key => {
+                                let ended = |&(t, p): &(u64, Part)| t < tick && p == m.part;
+                                if let Some(hold) = holds.iter().position(ended) {
+                                    *done = true;
+                                    holds.remove(hold);
+                                    if holds.is_empty() {
+                                        out.push((tick, m.event));
+                                    }
+                                }
+                            }
+                            Event::NoteOn { key: k, vel: v } if k == key => {
+                                *done = true;
+                                vel = vel.max(v);
+                                strikers.push((tick, m.part));
+                            }
+                            _ => {}
+                        }
+                    }
+                    holds.extend(strikers);
+                    out.push((tick, Event::NoteOn { key, vel }));
+                    continue;
+                }
+                Event::NoteOff { key, .. } => {
+                    let holds = &mut holds[key as usize];
+                    let own = holds.iter().position(|&(_, p)| p == part);
+                    let ended = own.or_else(|| holds.iter().position(|&(t, _)| t < tick));
+                    if let Some(hold) = ended {
+                        holds.remove(hold);
+                        if !holds.is_empty() {
+                            continue;
+                        }
+                    }
+                }
+                Event::AllNotesOff => holds
+                    .iter_mut()
+                    .for_each(|h| h.retain(|&(_, p)| p.1 != part.1)),
+                Event::AllSoundOff => holds.iter_mut().for_each(Vec::clear),
+                _ => {}
+            }
+            out.push((tick, event));
+        }
+    }
+    out
 }
 
 fn translate(message: MidiMessage) -> Option<Event> {
@@ -441,6 +554,18 @@ mod tests {
 
         let p = parse(&file).expect("parses");
         assert_eq!(at(&p, 0), (1.0, Event::NoteOn { key: 48, vel: 80 }));
+    }
+
+    /// Reset All Controllers lifts all three pedals (RP-015).
+    #[test]
+    fn reset_all_controllers_lifts_the_pedals() {
+        let mut track = Vec::new();
+        event(0, &[0xb0, CC_SUSTAIN, 127], &mut track);
+        event(480, &[0xb0, 121, 0], &mut track);
+        let p = parse(&smf(DIVISION, &track)).expect("parses");
+        let events: Vec<Event> = p.events[1..].iter().map(|e| e.event).collect();
+        assert_eq!(events, PEDALS_UP);
+        assert_eq!(p.events[3].time_s, 0.5);
     }
 
     /// Release velocity is carried through, and the two ways a file can say
