@@ -48,8 +48,9 @@
 //!   gain is the neighbour's gain.
 //! * **Nothing is written past [`MAX_LEVEL_DB`]**, which is the *recording's*
 //!   own worst key-to-key level residual and not a number anyone chose.
-//! * **No key is left further from its neighbours than the piano's own worst
-//!   key is from its own** ([`evenness_corrections_db`]).
+//! * **A key further from its neighbours than the piano's own worst key is from
+//!   its own is brought back** ([`evenness_corrections_db`]), as far as one gain
+//!   can; the step between two keys is not looked at.
 
 use crate::estimate::melody::{a_weighted_channels_db, theil_sen, Taper};
 use crate::estimate::texture::LogLine;
