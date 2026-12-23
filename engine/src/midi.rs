@@ -295,9 +295,9 @@ fn merge_parts(messages: &[Message]) -> Vec<(u64, Event)> {
                     let holds = &mut holds[key as usize];
                     if let Some(hold) = ended_by(&group[i], holds) {
                         holds.remove(hold);
-                        if !holds.is_empty() {
-                            continue;
-                        }
+                    }
+                    if !holds.is_empty() {
+                        continue;
                     }
                 }
                 Event::AllNotesOff => holds

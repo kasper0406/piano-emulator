@@ -118,6 +118,23 @@ fn a_key_struck_twice_is_released_once() {
     assert_eq!(shared, [&strikes[..], &[(960, off(60, 50))]].concat());
 }
 
+/// Nor does its second note off let go of a key another part has struck at that
+/// very tick.
+#[test]
+fn a_spare_note_off_does_not_end_another_parts_new_note() {
+    let twice: Track = &[
+        (0, 0x90, 60, 80),
+        (240, 0x90, 60, 90),
+        (480, 0x80, 60, 64),
+        (720, 0x80, 60, 64),
+    ];
+    let next: Track = &[(720, 0x91, 60, 70), (1920, 0x81, 60, 50)];
+    for order in [[twice, next], [next, twice]] {
+        let events = events(&file(&order));
+        assert!(events.ends_with(&[(720, on(60, 70)), (1920, off(60, 50))]));
+    }
+}
+
 /// Within a part, the end of an earlier note goes before the strike it meets,
 /// the end of a note struck at the same tick stays behind it, and nothing else
 /// changes place.
