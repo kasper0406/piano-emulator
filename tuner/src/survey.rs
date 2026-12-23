@@ -18,18 +18,18 @@
 //!   reduced by the estimator that does not care what the two quietest layers
 //!   did. What genuinely varies with velocity — the excitation spectrum — is
 //!   kept per layer and is exactly what the felt fit reads.
-//! * **What not to write.** A recording of somebody else's piano has no
-//!   newtons-to-amplitude calibration in it, so the felt stiffness is not
-//!   identifiable at all (`estimate::hammer`) and the hammer mass is degenerate
-//!   with it. Neither is the strike position, for a different reason: a
-//!   microphone a few centimetres above the string picks each partial up
-//!   through that partial's own mode shape at the microphone's position, which
-//!   is a `sin(k pi x)` comb of exactly the form the strike estimator inverts,
-//!   and the two combs are not separable from one recording. What the fit
-//!   returns on close-miked material is therefore the microphone's comb, not
-//!   the hammer's — right to divide out of an excitation spectrum, wrong to
-//!   write into a preset. Those tables are left as the base preset has them,
-//!   and the survey reports what it saw instead of writing it.
+//! * **What not to write.** The felt: a recording does not determine its
+//!   stiffness (`estimate::hammer`), and the exponents and masses fitted to
+//!   real recordings do not agree with themselves (`DECISIONS.md` 641). Neither
+//!   is the strike position, for a different reason: a microphone a few
+//!   centimetres above the string picks each partial up through that partial's
+//!   own mode shape at the microphone's position, which is a `sin(k pi x)` comb
+//!   of exactly the form the strike estimator inverts, and the two combs are
+//!   not separable from one recording. What the fit returns on close-miked
+//!   material is therefore the microphone's comb, not the hammer's — right to
+//!   divide out of an excitation spectrum, wrong to write into a preset. Those
+//!   tables are left as the base preset has them, and the survey reports what
+//!   it saw instead of writing it.
 //!
 //! Tracking is cached to disk keyed by the recording and the transform
 //! geometry, because it is the only expensive step: the fits that follow run in
@@ -41,8 +41,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::error::{Error, Result};
 use crate::estimate::decay::{DecayConfig, DecayCurve, DecayFit, PolarizationSplit, LN_1000};
 use crate::estimate::hammer::{
-    fit_hammer, fit_velocity_map, FeltParams, HammerConfig, HammerFit, LayerSpectrum,
-    SpectrumWeighting, VelocityMap,
+    fit_hammer, fit_velocity_map, HammerConfig, HammerFit, LayerSpectrum, VelocityMap,
 };
 use crate::estimate::inharmonic::InharmonicConfig;
 use crate::estimate::noise::{EventMetrics, MechanismMeasurements};
@@ -374,7 +373,7 @@ impl NoteSurvey {
     /// The note's strike point, as a fit rather than a number.
     ///
     /// The hammer sits where it sits whatever the key was struck at, so all
-    /// sixteen layers measure one quantity; but [`LayerSpectrum::from_decays`]
+    /// sixteen layers measure one quantity; but [`LayerSpectrum::ladder`]
     /// needs a whole [`StrikeFit`] (it divides by the fitted comb), so what is
     /// returned is the layer's fit nearest the note's median rather than a
     /// synthetic one.
@@ -457,6 +456,9 @@ impl NoteSurvey {
 pub struct HammerReport {
     pub key: u8,
     pub fit: HammerFit,
+    /// The exponent from every other layer, and from the rest: how far they are
+    /// apart is what the fit's own error is worth on this note.
+    pub halves: [Option<f64>; 2],
     /// `(MIDI velocity, hammer speed)` per layer, in the library's order.
     pub layers: Vec<(u8, f64)>,
 }
@@ -590,9 +592,7 @@ impl Survey {
     ///
     /// The contact the hammer meets — impedance, string count, the reflection
     /// delay — comes from `base`: those are not measurable from a recording and
-    /// the fit needs them to mean anything. The newtons-to-amplitude gain is
-    /// left unknown, which is what a recording of somebody else's piano is; see
-    /// [`HammerConfig::gain`].
+    /// the fit needs them to mean anything.
     pub fn hammer(&self, key: u8, base: &Preset, config: &HammerConfig) -> Result<HammerReport> {
         let note = self
             .note(key)
@@ -605,37 +605,33 @@ impl Survey {
         let f0 = note
             .f0_hz()
             .ok_or_else(|| Error::Estimate(format!("key {key} has no pitch")))?;
-        let weighting = SpectrumWeighting::default();
-        let layers: Vec<LayerSpectrum> = note
+        let analyses: Vec<_> = note
             .layers
             .iter()
-            .map(|l| LayerSpectrum::from_decays(l.layer, &l.analysis.decays, strike, &weighting))
+            .map(|l| (&l.analysis.trajectories, &l.analysis.decays))
             .collect();
-        let start = FeltParams {
-            mass: f64::from(base.notes.hammer_mass[index]),
-            stiffness: f64::from(base.notes.hammer_stiffness[index]),
-            exponent: f64::from(base.notes.hammer_exponent[index]),
+        let layers = LayerSpectrum::ladder(&analyses, strike);
+        let config = HammerConfig {
+            contact: config.contact.for_note(
+                f0,
+                strike.position,
+                f64::from(base.notes.unison[index]),
+                f64::from(base.notes.impedance[index]),
+            ),
+            ..*config
         };
-        let fit = fit_hammer(
-            &layers,
-            &start,
-            &HammerConfig {
-                contact: config.contact.for_note(
-                    f0,
-                    strike.position,
-                    f64::from(base.notes.unison[index]),
-                    f64::from(base.notes.impedance[index]),
-                ),
-                ..*config
-            },
-        )?;
+        let fit = fit_hammer(&layers, &config)?;
+        let halves = [0, 1].map(|first| {
+            let half: Vec<_> = layers.iter().skip(first).step_by(2).cloned().collect();
+            fit_hammer(&half, &config).ok().map(|fit| fit.felt.exponent)
+        });
         let pairs = note
             .layers
             .iter()
             .map(|l| l.midi_velocity)
             .zip(fit.velocities.iter().copied())
             .collect();
-        Ok(HammerReport { key, fit, layers: pairs })
+        Ok(HammerReport { key, fit, halves, layers: pairs })
     }
 
     /// How much faster the engine's vertical bank runs than the `sigma` tables

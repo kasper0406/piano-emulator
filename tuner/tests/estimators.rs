@@ -18,7 +18,6 @@
 
 use piano_tuner::estimate::hammer::{
     contact_pulse, fit_hammer, ContactConfig, FeltParams, HammerConfig, LayerSpectrum,
-    SpectrumWeighting,
 };
 use piano_tuner::estimate::{DecayConfig, StrikeConfig, UnisonConfig};
 use piano_tuner::preset::{equal_temperament, key_index, vertical_decay_factor, Preset, PresetBuilder};
@@ -298,33 +297,14 @@ fn the_hammer_and_the_velocity_layers_survive_the_whole_chain() {
         "strike {:.4} vs {strike}",
         fit.position
     );
-    let layers: Vec<LayerSpectrum> = analyses
-        .iter()
-        .enumerate()
-        .map(|(index, analysis)| {
-            LayerSpectrum::from_decays(
-                index as u8,
-                &analysis.decays,
-                &fit,
-                &SpectrumWeighting::default(),
-            )
-        })
-        .collect();
+    let tracks: Vec<_> = analyses.iter().map(|a| (&a.trajectories, &a.decays)).collect();
+    let layers = LayerSpectrum::ladder(&tracks, &fit);
 
     let config = HammerConfig {
         contact,
-        // The chain's calibration is known here — it is the `gain` the test
-        // rendered with — which is what makes the stiffness identifiable at
-        // all (see the module docs).
-        gain: Some(0.02),
         ..HammerConfig::default()
     };
-    let start = FeltParams {
-        mass: felt.mass * 1.3,
-        stiffness: felt.stiffness * 0.7,
-        exponent: 2.4,
-    };
-    let fit = fit_hammer(&layers, &start, &config).unwrap();
+    let fit = fit_hammer(&layers, &config).unwrap();
     assert!(
         (fit.felt.mass / felt.mass - 1.0).abs() < 0.1,
         "mass {:.5} vs {:.5}",
