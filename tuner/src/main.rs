@@ -879,12 +879,13 @@ fn report_directivity(library: &piano_tuner::SampleLibrary, config: &SurveyConfi
     Some(spread)
 }
 
-/// The felt fit, note by note, each number with its standard error. Reported
+/// The felt fit, note by note, each number with its standard error, which knows
+/// nothing of other minima; how far the halves are apart does. Reported
 /// rather than written (see `survey`'s module header).
 fn report_hammer(survey: &Survey, base: &Preset, workers: usize) -> Result<Vec<HammerReport>> {
     let config = HammerConfig::default();
     println!(
-        "\n key    felt p          of each half   base p   mass g            K known to  \
+        "\n key    felt p          of each half   base p   mass g, known to       K known to  \
          softest..loudest m/s, known to  residual"
     );
     let pool = rayon::ThreadPoolBuilder::new()
@@ -900,17 +901,18 @@ fn report_hammer(survey: &Survey, base: &Preset, workers: usize) -> Result<Vec<H
             Ok(report) => {
                 let index = key_index(note.key).expect("a surveyed key");
                 let (fit, error) = (&report.fit, &report.fit.error);
+                let half = |i: usize| report.halves[i].map_or("-".into(), |p| format!("{p:.2}"));
                 println!(
-                    "{:>4}  {:>6.2} +- {:<5.2}  {:>5.2} {:>5.2}  {:>6.2}  {:>7.2} +- {:>4.0} %  \
+                    "{:>4}  {:>6.2} +- {:<5.2}  {:>5} {:>5}  {:>6.2}  {:>7.2} x/÷ {:<8.1e}  \
                      x/÷ {:<8.1e}  {:>6.2}..{:<6.2} x/÷ {:<8.1e}  {:>6.2} dB",
                     note.key,
                     fit.felt.exponent,
                     error.exponent,
-                    report.halves[0].unwrap_or(f64::NAN),
-                    report.halves[1].unwrap_or(f64::NAN),
+                    half(0),
+                    half(1),
                     base.notes.hammer_exponent[index],
                     1000.0 * fit.felt.mass,
-                    100.0 * error.mass,
+                    error.mass.exp(),
                     error.stiffness.exp(),
                     fit.velocities.first().copied().unwrap_or(f64::NAN),
                     fit.velocities.last().copied().unwrap_or(f64::NAN),

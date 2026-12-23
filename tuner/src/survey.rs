@@ -621,7 +621,8 @@ impl Survey {
         };
         let fit_of = |analyses: &[_]| fit_hammer(&LayerSpectrum::ladder(analyses, strike), &config);
         let fit = fit_of(&analyses)?;
-        // The halves share the note's pitch and strike point and nothing else.
+        // The halves share the note's pitch and its strike fit, contact width
+        // included, and no measured level.
         let halves = [0, 1].map(|first| {
             let half: Vec<_> = analyses.iter().skip(first).step_by(2).copied().collect();
             fit_of(&half).ok().map(|fit| fit.felt.exponent)
