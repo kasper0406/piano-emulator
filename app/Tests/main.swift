@@ -477,6 +477,27 @@ func the_plugin_view_plays_in_order() throws {
         player.render()
     }
 
+    // A pedal that goes down after the panic button and before the next render.
+    for held: Float in [0, 1] {
+        controller.sustain = held
+        controller.noteOn(key: 48, velocity: 100)
+        player.render(seconds: 0.2)
+        controller.panic()
+        controller.sustain = 1
+        let after = player.render(seconds: 0.2)
+        check(after < 0.001, "panic with sustain at \(held) silences: \(db(after)) dBFS")
+        check(
+            unit.appliedParameters[0] == 1 && parameter(PianoParameter.sustain).value == 1,
+            "and a pedal put down right after it is down: \(unit.appliedParameters[0])")
+        controller.noteOn(key: 48, velocity: 100)
+        player.render(seconds: 0.2)
+        controller.noteOff(key: 48)
+        let caught = left()
+        check(caught > 0.001, "and holds a key: \(db(caught)) dBFS")
+        controller.panic()
+        player.render()
+    }
+
     // The host's panic is for a key played before it, too.
     for cc: UInt8 in [120, 123] {
         for (form, send) in [("bytes", player.midi), ("UMP", player.ump)] {
@@ -1115,6 +1136,24 @@ func the_app_follows_the_hardware() throws {
             held.receive($0, from: source, forward: sender.send(eventList:))
         }
     }
+    // A keyboard's pedal goes down once the panic button has let go of
+    // everything: the view changes after that.
+    held.add(1)
+    controller.sustain = 1
+    var pressed = false
+    let watching = controller.objectWillChange.sink {
+        guard !pressed else { return }
+        pressed = true
+        play(1, 0xB0, 64, 127)
+    }
+    controller.panic()
+    watching.cancel()
+    _ = try peak(seconds: 0.1)
+    check(
+        pressed && sustain() == 1 && held.position(64) == 1,
+        "a pedal pressed after the panic button stays down: \(sustain())")
+    held.remove([1], release: sender.send)
+
     for renderBetween in [true, false] {
         let when = renderBetween ? "in a later render" : "in the same render"
         held.add(1)

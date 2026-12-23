@@ -352,8 +352,12 @@ final class AUMIDISender: PianoNoteSink, @unchecked Sendable {
 
     func resendPedals() { held.resendPedals(send) }
 
-    func allNotesOff() {
-        // The controller lifts the pedals after this.
-        held.releaseAll { send(status: 0xB0, d1: 123, d2: 0) }
+    @discardableResult
+    func allNotesOff() -> Bool {
+        held.releaseAll {
+            send(status: 0xB0, d1: 123, d2: 0)
+            send(status: 0xB0, d1: 121, d2: 0)
+        }
+        return true
     }
 }
