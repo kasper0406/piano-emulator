@@ -48,7 +48,8 @@ while index < arguments.count {
         useComponent = true
     case "--reference":
         index += 1
-        if index < arguments.count { referenceURL = URL(fileURLWithPath: arguments[index]) }
+        guard index < arguments.count else { fail("--reference wants the C harness's render") }
+        referenceURL = URL(fileURLWithPath: arguments[index])
     case "--out":
         index += 1
         if index < arguments.count { outputDirectory = URL(fileURLWithPath: arguments[index]) }

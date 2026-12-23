@@ -57,6 +57,8 @@ public final class AudioHost: ObservableObject {
     private let graphQueue = DispatchQueue(label: "dev.pianoemulator.graph", qos: .userInitiated)
     /// Between `start` and `stop`, whether or not the engine has got there yet.
     private var wanted = false
+    /// Counts the stops: a start that one of them overtook is not the next one's.
+    private var session = 0
     private var instantiating = false
     private var audioUnit: AVAudioUnit?
     private var configurationObserver: NSObjectProtocol?
@@ -96,6 +98,7 @@ public final class AudioHost: ObservableObject {
     public func stop() {
         guard wanted else { return }
         wanted = false
+        session += 1
         if let configurationObserver {
             NotificationCenter.default.removeObserver(configurationObserver)
         }
@@ -142,9 +145,13 @@ public final class AudioHost: ObservableObject {
         guard wanted, let unit = audioUnit else { return }
         if controller == nil { statusLine = "stringing the piano…" }
         let engine = self.engine
+        let session = self.session
         graphQueue.async { [weak self] in
             let outcome = Result { try AudioHost.connectAndStart(engine, unit) }
-            DispatchQueue.main.async { self?.didRun(unit, outcome) }
+            DispatchQueue.main.async {
+                guard let self, self.session == session else { return }
+                self.didRun(unit, outcome)
+            }
         }
     }
 
@@ -175,7 +182,6 @@ public final class AudioHost: ObservableObject {
     }
 
     private func didRun(_ unit: AVAudioUnit, _ outcome: Result<Double, Error>) {
-        guard wanted else { return }
         switch outcome {
         case .failure(let error):
             failure = error.localizedDescription
@@ -314,9 +320,11 @@ final class AUMIDISender: PianoNoteSink, @unchecked Sendable {
     ) {
         var list = MIDIEventList()
         var word: UInt32 = (0x2 << 28) | (UInt32(status) << 16) | (UInt32(d1) << 8) | UInt32(d2)
-        let packet = MIDIEventListInit(&list, ._1_0)
-        _ = MIDIEventListAdd(&list, MemoryLayout<MIDIEventList>.size, packet, 0, 1, &word)
-        body(&list)
+        withUnsafeMutablePointer(to: &list) {
+            let packet = MIDIEventListInit($0, ._1_0)
+            _ = MIDIEventListAdd($0, MemoryLayout<MIDIEventList>.size, packet, 0, 1, &word)
+            body($0)
+        }
     }
 
     /// What is played on screen goes the way of a keyboard's MIDI, so that the
@@ -344,8 +352,12 @@ final class AUMIDISender: PianoNoteSink, @unchecked Sendable {
 
     func resendPedals() { held.resendPedals(send) }
 
-    func allNotesOff() {
-        // The controller lifts the pedals after this.
-        held.releaseAll { send(status: 0xB0, d1: 123, d2: 0) }
+    @discardableResult
+    func allNotesOff() -> Bool {
+        held.releaseAll {
+            send(status: 0xB0, d1: 123, d2: 0)
+            send(status: 0xB0, d1: 121, d2: 0)
+        }
+        return true
     }
 }
