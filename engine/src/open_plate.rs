@@ -24,7 +24,8 @@
 //!    crossover (`HP2 - LP2` vs `HP2`) and Niemitalo 4+4 real-pole allpass 90-degree
 //!    phase splitter so both ears `|H + D|` and `|H - D|` stay smooth (`p95 - p5 <= 3 dB`),
 //!    L/R balanced, comb-free (`max|autocorr| < 0.01`), and naturally decorrelated above
-//!    `stereo_corner_hz` while staying mono-coherent in the bass.
+//!    `stereo_corner_hz` while staying mono-coherent in the bass. Below `SIDE_SPLIT_HZ` the
+//!    quadrature side alternates in sign (`side_gain`), so that neither ear leads.
 //! 4. Exact unity broadband RMS normalization: `||h||_2^2 + ||d||_2^2 == 1.0`.
 
 use crate::preset::{MicVoicing, OpenPlateVoicing};
@@ -946,6 +947,42 @@ fn hilbert_allpass_pair(x: &[f64]) -> (Vec<f64>, Vec<f64>) {
     (y2, y1_del)
 }
 
+/// Above this the side keeps one quadrature sign (Hz). The ear does not follow fine
+/// structure there, and a constant phase has no group delay, so it moves nothing. It also
+/// sets which partials below it lean which way, and within 1.5-2 kHz it was picked for the
+/// fitted preset's gates (`DECISIONS.md` 620).
+const SIDE_SPLIT_HZ: f64 = 1_850.0;
+
+/// Period of the side's alternation below [`SIDE_SPLIT_HZ`], octaves. Not a divisor of an
+/// octave, so a note's first partials fall on both sides.
+const SIDE_CYCLE_OCT: f64 = 0.8;
+
+/// Cycles after which the side is off, at one of its own nulls (175 Hz). Further down a
+/// cycle is too narrow for the kernel's length.
+const SIDE_CYCLES: f64 = 4.25;
+
+/// Most time the side is designed to put between the ears for one steady partial (s);
+/// cutting the kernel to length makes it up to 400 us. At low frequencies a partial cannot
+/// be both wide and centred: with side-to-mid ratio `jq` it arrives `2 atan(q) / (2 pi f)`
+/// apart, whatever the sign. Chosen for a steady image; recorded keys lag far more
+/// (`DECISIONS.md` 620).
+const SIDE_MAX_LAG_S: f64 = 300.0e-6;
+
+/// Real gain on the quadrature side, whose ratio to the mid is `q` at `hz`. With one sign at
+/// every frequency the left ear lagged the right by a median 170-330 us.
+fn side_gain(hz: f64, q: f64) -> f64 {
+    let octaves_below = (SIDE_SPLIT_HZ / hz.max(1.0)).log2();
+    if octaves_below <= 0.0 {
+        return 1.0;
+    }
+    let cycles = octaves_below / SIDE_CYCLE_OCT;
+    if cycles >= SIDE_CYCLES {
+        return 0.0;
+    }
+    let bound = (PI * hz.max(1.0) * SIDE_MAX_LAG_S).min(1.3).tan();
+    (TAU * cycles).cos() * (bound / q).min(1.0)
+}
+
 fn l2_norm(v: &[f64]) -> f64 {
     v.iter().map(|&x| x * x).sum::<f64>().sqrt()
 }
@@ -1477,16 +1514,17 @@ fn synthesize_kernels_inner(
 
     const PLATE_SIDE_BLEND: f64 = 0.06;
     let body_side_scale = PLATE_SIDE_BLEND * q_max * plate_mix.min(1.0);
-    let mut h = vec![0.0f64; OPEN_PLATE_LEN];
-    let mut d = vec![0.0f64; OPEN_PLATE_LEN];
+    let mut re_d = vec![0.0f64; DESIGN_FFT];
+    let mut im_d = vec![0.0f64; DESIGN_FFT];
     for i in 0..OPEN_PLATE_LEN {
-        h[i] = h_a1[i] * win_causal[i];
-        d[i] = (q_max * d_a2[i] + body_side_scale * side_hp[i] * win_causal[i]) * win_causal[i];
+        re_d[i] = q_max * d_a2[i] * win_causal[i];
     }
-    d[0] = 0.0;
-
-    // 5. Four-pass causal spectral polish to remove low-frequency window truncation ripple
-    //    while keeping L and R ears balanced and smooth (`p95 - p5 <= 2 dB`).
+    fft_f64_in_place(&mut re_d, &mut im_d, false);
+    // Where `side_gain` takes power out of the side the ears keep their level, and the mid
+    // gives two fifths of the difference.
+    let mut mid_tgt = vec![1.0f64; DESIGN_FFT];
+    // Cutting the kernel at time zero spills side into the bass. Each pass halves it there.
+    let mut side_hold = vec![1.0f64; DESIGN_FFT];
     let mut ear_tgt = vec![1.0f64; DESIGN_FFT];
     for (k, slot) in ear_tgt.iter_mut().enumerate() {
         let bin = if k <= DESIGN_FFT / 2 { k } else { DESIGN_FFT - k };
@@ -1496,10 +1534,26 @@ fn synthesize_kernels_inner(
         let xf4 = xf2 * xf2;
         let q_eff = q_max * xf4 / (1.0 + xf4);
         *slot = (1.0 + q_eff * q_eff).sqrt();
+        let gain = side_gain(f, q_eff);
+        mid_tgt[k] = ((1.0 + q_eff * q_eff) / (1.0 + (gain * q_eff).powi(2))).powf(0.2);
+        if gain == 0.0 {
+            side_hold[k] = 0.5;
+        }
+        re_d[k] *= gain;
+        im_d[k] *= gain;
     }
+    fft_f64_in_place(&mut re_d, &mut im_d, true);
 
-    let mut re_d = vec![0.0f64; DESIGN_FFT];
-    let mut im_d = vec![0.0f64; DESIGN_FFT];
+    let mut h = vec![0.0f64; OPEN_PLATE_LEN];
+    let mut d = vec![0.0f64; OPEN_PLATE_LEN];
+    for i in 0..OPEN_PLATE_LEN {
+        h[i] = h_a1[i] * win_causal[i];
+        d[i] = (re_d[i] + body_side_scale * side_hp[i] * win_causal[i]) * win_causal[i];
+    }
+    d[0] = 0.0;
+
+    // 5. Four-pass causal spectral polish to remove low-frequency window truncation ripple
+    //    while keeping L and R ears balanced and smooth (`p95 - p5 <= 2 dB`).
     for _ in 0..4 {
         re[..OPEN_PLATE_LEN].copy_from_slice(&h);
         re[OPEN_PLATE_LEN..].fill(0.0);
@@ -1513,11 +1567,11 @@ fn synthesize_kernels_inner(
 
         for k in 0..DESIGN_FFT {
             let h_mag = re[k].hypot(im[k]).max(1.0e-12);
-            let h_scale = (1.0 / h_mag).powf(0.70);
+            let h_scale = (mid_tgt[k] / h_mag).powf(0.70);
             let hr = re[k] * h_scale;
             let hi = im[k] * h_scale;
-            let dr = re_d[k];
-            let di = im_d[k];
+            let dr = re_d[k] * side_hold[k];
+            let di = im_d[k] * side_hold[k];
 
             let (mut lr, mut li) = (hr + dr, hi + di);
             let (mut rr, mut ri) = (hr - dr, hi - di);
