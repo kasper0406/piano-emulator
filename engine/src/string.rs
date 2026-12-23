@@ -102,7 +102,9 @@
 //! [`Voicing`].
 
 use crate::modal::ModalBank;
-use crate::preset::{FalseBeat, StrikeDirection, UnisonField, Voicing, NOMINAL_STRIKE_VELOCITY};
+use crate::preset::{
+    max_false_beat_hz, FalseBeat, StrikeDirection, UnisonField, Voicing, NOMINAL_STRIKE_VELOCITY,
+};
 use crate::resonance::BridgeFilter;
 use crate::types::{
     db_to_amp, velocity_from_midi, BLOCK, MAX_PARTIALS, MAX_PARTIAL_RATIO, MAX_UNISON, SAMPLE_RATE,
@@ -954,8 +956,14 @@ fn partial_modes(
         let mut plane_omegas = omegas;
         if horizontal {
             if let Some(fb) = split {
+                // This plane decays slower, so the companion ends up carrying
+                // the partial. What is bounded is where it sounds: the split,
+                // and the pull the compensation has already added back.
+                let tau = f64::from(std::f32::consts::TAU);
+                let pulled = compensation - c.im;
+                let bound = tau * f64::from(max_false_beat_hz(params.partial_freq(k)));
                 plane_omegas[SPLIT_STRING] +=
-                    f64::from(std::f32::consts::TAU) * f64::from(fb.hz);
+                    (tau * f64::from(fb.hz)).min((bound - pulled).max(0.0));
             }
         }
         let found = block_solve(&plane_omegas[..n], sigma_int, c, &mut block);
