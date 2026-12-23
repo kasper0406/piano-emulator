@@ -1059,7 +1059,8 @@ pub struct SoundboardVoicing {
     /// Direct/board balance: `out = (1 - mix) * panned + mix * board`.
     #[serde(serialize_with = "short::scalar")]
     pub board_mix: f32,
-    /// Weight of the body-mode bank in the board's drive signal.
+    /// Weight of the body-mode bank in the board's drive signal; with `open_plate`, the
+    /// level of the ring it leaves after the blow.
     #[serde(serialize_with = "short::scalar")]
     pub body_mix: f32,
     /// Broadband gain correction that makes the board path unity, so
@@ -1090,7 +1091,8 @@ pub struct SoundboardVoicing {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_plate: Option<OpenPlateVoicing>,
     /// Body modes. Their frequencies are kept off the equal-tempered grid so
-    /// no single key is emphasised.
+    /// no single key is emphasised. With `open_plate` they ring 3 times as long as `q`
+    /// says.
     pub body_modes: Vec<BodyMode>,
     /// The strings' **radiated response between their partials**.
     ///
@@ -1160,7 +1162,8 @@ pub struct BodyMode {
     pub hz: f32,
     #[serde(serialize_with = "short::scalar")]
     pub q: f32,
-    /// Peak gain relative to the board's drive signal.
+    /// Peak gain relative to the board's drive signal. With `open_plate`, the mode's weight
+    /// in the ring after the blow, before the ring's own band (`DECISIONS.md` 660).
     #[serde(serialize_with = "short::scalar")]
     pub gain: f32,
 }

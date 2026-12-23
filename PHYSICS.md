@@ -393,6 +393,10 @@ sits *after* the microphone — the separation Pianoteq also makes, its instrume
 third, convolution stage. Not available here at any setting: the FDN cannot be lengthened into a room without changing
 the instrument's own colour, because it lives inside the board path.
 
+The board's own ring is not a room and is in the engine: 50-250 Hz go on for some tenths of a second after the
+blow, on the body modes, driven by the hammer's force (`DECISIONS.md` 660, which also says how much of the recorded
+ring was put down to the room).
+
 **Build & evidence.** Optional stage after §8, off by default: a short early-reflection tap delay plus a longer FDN,
 or convolution with a supplied IR — the offline renderer can afford convolution even if the live path cannot. < 1 %
 for the FDN form. Every recording the tuner will read has a room in it, and giving the loss a room to put the room in

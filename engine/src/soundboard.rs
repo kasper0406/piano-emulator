@@ -17,6 +17,10 @@
 //! by construction, and the whole board path is normalised to unity broadband
 //! gain so that `board_mix` is a true crossfade and does not change loudness.
 //!
+//! With `soundboard.open_plate` a preset replaces both parts by one 42.7 ms response
+//! ([`OpenPlateRadiator`]). The body modes then carry what outlasts it: they ring on after
+//! the hammer's blow, beside that response ([`ring_bank`]).
+//!
 //! The master chain is output gain, a 10 Hz DC blocker, a gentle high shelf
 //! (the board radiates less efficiently as frequency rises), the host's
 //! master output level ([`OUTPUT_LEVEL_DB`], unity unless a host sets one) and
@@ -1134,6 +1138,41 @@ fn scatter_add(side: &mut [f32], mono: &[f32], gain: f32, delay: f32) {
     }
 }
 
+/// Level of the ring: what one newton-second of blow excites in a body mode of unit `gain`
+/// and `body_mix`, before the band and the fade-in below take their part. All four are set
+/// on the recordings (`DECISIONS.md` 660).
+const RING_PER_NS: f32 = 0.024;
+
+/// How much longer the body modes ring than their tabulated `q`, which was set by hand for
+/// the older board. T60 is then 1.6 s at 50 Hz and 0.6 s at 300 Hz.
+const RING_Q: f32 = 3.0;
+
+/// Middle of the ring's band: it falls 12 dB per octave below and 24 above (Hz).
+const RING_HZ: f32 = 180.0;
+
+/// Time constant (s) of the ring's fade-in under the open plate's own response, which
+/// already holds the body's first 42.7 ms.
+const RING_RISE_S: f32 = 0.02;
+
+/// The body modes as they ring on after the open plate, driven by the hammers' force.
+///
+/// The recorded ring is as loud under a treble note as under a middle one and follows the
+/// blow dB for dB, so the blow drives it and not the strings' partials. That also keeps
+/// the modes from colouring a held note. Each mode is there twice, the second time negative
+/// and shorter: together they start from nothing and leave the attack alone.
+fn ring_bank(voicing: &SoundboardVoicing) -> ModalBank {
+    let mut bank = ModalBank::with_capacity(2 * voicing.body_modes.len());
+    let level = RING_PER_NS / SAMPLE_RATE * voicing.body_mix;
+    for mode in &voicing.body_modes {
+        let band = (1.0 + (RING_HZ / mode.hz).powi(2)) * (1.0 + (mode.hz / RING_HZ).powi(4));
+        let gain = level * mode.gain / band;
+        let sigma = std::f32::consts::PI * mode.hz / (mode.q * RING_Q);
+        bank.push_mode_complex(mode.hz, sigma, gain, 0.0);
+        bank.push_mode_complex(mode.hz, sigma + 1.0 / RING_RISE_S, -gain, 0.0);
+    }
+    bank
+}
+
 enum BoardStage {
     Legacy {
         board_l: [f32; BLOCK],
@@ -1148,6 +1187,9 @@ enum BoardStage {
     OpenPlate {
         radiator: Box<OpenPlateRadiator>,
         board_mix: f32,
+        /// Force of every hammer in contact this block, N.
+        blow: [f32; BLOCK],
+        ring: ModalBank,
     },
 }
 
@@ -1288,6 +1330,8 @@ impl Soundboard {
             BoardStage::OpenPlate {
                 radiator: Box::new(OpenPlateRadiator::with_mics(open_plate, mics_voicing)),
                 board_mix: voicing.board_mix.clamp(0.0, 1.0),
+                blow: [0.0; BLOCK],
+                ring: ring_bank(voicing),
             }
         } else {
             let mut body = ModalBank::with_capacity(voicing.body_modes.len());
@@ -1372,6 +1416,15 @@ impl Soundboard {
     /// not sounding yet, such as one just built.
     pub fn set_output_level_db_now(&mut self, db: f32) {
         self.level.set(db, false);
+    }
+
+    /// Where a voice adds its hammer's force for the body to ring on after, or `None` on a
+    /// board that hears the blow through the strings alone.
+    pub fn blow_mut(&mut self) -> Option<&mut [f32]> {
+        match &mut self.stage {
+            BoardStage::Legacy { .. } => None,
+            BoardStage::OpenPlate { blow, .. } => Some(blow),
+        }
     }
 
     /// Clears the accumulators before the voices of a new block are added.
@@ -1506,6 +1559,8 @@ impl Soundboard {
             BoardStage::OpenPlate {
                 radiator: rad,
                 board_mix,
+                blow,
+                ring,
             } => {
                 let mut mid_in = [0.0f32; BLOCK];
                 let mut side_in = [0.0f32; BLOCK];
@@ -1532,11 +1587,14 @@ impl Soundboard {
                 rad.process(&mid_in, &side_in, &mut plate_l, &mut plate_r);
                 let mix = *board_mix;
                 let direct = 1.0 - mix;
+                let mut body = [0.0f32; BLOCK];
+                ring.process_add(blow, &mut body);
+                blow.fill(0.0);
                 for i in 0..BLOCK {
                     let dry_l = mid_in[i] + side_in[i];
                     let dry_r = mid_in[i] - side_in[i];
-                    out_l[i] = (direct * dry_l + mix * plate_l[i]) * OUTPUT_GAIN;
-                    out_r[i] = (direct * dry_r + mix * plate_r[i]) * OUTPUT_GAIN;
+                    out_l[i] = (direct * dry_l + mix * (plate_l[i] + body[i])) * OUTPUT_GAIN;
+                    out_r[i] = (direct * dry_r + mix * (plate_r[i] + body[i])) * OUTPUT_GAIN;
                 }
             }
         }
@@ -1602,7 +1660,16 @@ impl Soundboard {
                 fdn.clear();
                 early.clear();
             }
-            BoardStage::OpenPlate { radiator, .. } => radiator.clear(),
+            BoardStage::OpenPlate {
+                radiator,
+                blow,
+                ring,
+                ..
+            } => {
+                radiator.clear();
+                blow.fill(0.0);
+                ring.reset_state();
+            }
         }
         self.lf_state = [(0.0, 0.0); 2];
         self.shelf_state = [0.0; 2];
