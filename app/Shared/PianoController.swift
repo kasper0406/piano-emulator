@@ -24,7 +24,9 @@ import SwiftUI
 public protocol PianoNoteSink: AnyObject {
     func noteOn(key: UInt8, velocity: UInt8)
     func noteOff(key: UInt8, velocity: UInt8)
-    func allNotesOff()
+    /// The panic button. True if it has lifted the pedals too; false leaves them
+    /// to their parameters.
+    func allNotesOff() -> Bool
     /// Moves a pedal (CC 64, 66 or 67) as MIDI. False leaves it to the pedal's
     /// parameter, which is what a host can automate.
     func movePedal(_ controller: UInt8, to position: Float) -> Bool
@@ -159,7 +161,10 @@ public final class PianoController: ObservableObject {
     }
 
     public func panic() {
-        noteSink?.allNotesOff()
+        if noteSink?.allNotesOff() == true {
+            readParameters()
+            return
+        }
         sustain = 0
         sostenuto = false
         unaCorda = false

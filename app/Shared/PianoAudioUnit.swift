@@ -527,8 +527,9 @@ public final class PianoAudioUnit: AUAudioUnit {
             // The text is what plays, and a state's need not be the preset it
             // is numbered as: earlier versions could save the built-in piano
             // under the number of a preset they had refused, and a preset can
-            // have been voiced anew since.
-            if let number = selected.preset?.number, number >= 0, !built.isFactoryPreset {
+            // have been voiced anew since. Nor can a number this version has no
+            // preset for be checked.
+            if selected.factoryNumber != nil, !built.isFactoryPreset {
                 (selected.preset, selected.factoryNumber) = (nil, nil)
             }
             playable = selected
