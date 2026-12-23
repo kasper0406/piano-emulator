@@ -1303,7 +1303,8 @@ impl Soundboard {
     ///
     /// **Mono fold-down contract:** across the linear operating range
     /// (`|L|, |R| <= LIMIT_THRESHOLD`, -1 dBFS), the mono sum `0.5 * (L + R)` is
-    /// strictly invariant to `[voicing.mics]`. Above `LIMIT_THRESHOLD`, the
+    /// strictly invariant to `[voicing.mics]`, except for `position_coloration`,
+    /// which asks for the opposite. Above `LIMIT_THRESHOLD`, the
     /// per-channel safety soft-clipper intentionally limits each output
     /// channel independently against digital overload, so the mono sum is no
     /// longer side-independent under overload.
@@ -2295,13 +2296,9 @@ mod tests {
             "the band does not reach the strike: {first:+.2} dB mid over side over the first \
              10 ms, against the bare pair's {first_bare:+.2} and the first form's +9.9"
         );
-        // Without the plate, which has a side of its own from the first sample.
-        let (dry, dry_bare) = (strike(&with, 0.0), strike(&mic_voicing(), 0.0));
-        assert!(
-            dry_bare - dry > 20.0,
-            "the section moved the strike window by {:.2} dB, from {dry_bare:+.2} to {dry:+.2}",
-            dry_bare - dry
-        );
+        // Nor is that the plate's own side, which is there from the first sample too.
+        let dry = strike(&with, 0.0);
+        assert!(dry < 9.0, "the direct path's strike reads {dry:+.2} dB mid over side");
     }
 
     /// The lower edge is **eighth-order**, and the order is the measurement

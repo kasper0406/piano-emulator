@@ -99,9 +99,8 @@ the preset factory, in the order the stages run:
         stage 2, the microphone pair: [voicing.mics]. --stage geometry
         inverts spacing_m and span_m from the recording's own interchannel
         delays; --stage profile prints the recording's sixth-octave
-        interchannel curve; --stage coherence closes width and
-        diffuse_coherence and --stage modal the board's mode-controlled
-        band, both on the engine's render against the same recordings.
+        interchannel curve; --stage coherence closes width
+        and --stage modal the board's mode-controlled band, both on the engine's render against the same recordings.
         All but profile run when --stage is not given. --no-holdout skips
         the held-out velocity check.
 

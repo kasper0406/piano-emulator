@@ -14,7 +14,7 @@ const UNREAD_EARLY_REFLECTIONS: [&str; 4] = ["dispersion", "mix", "hf_hz", "lid_
 #[derive(Debug)]
 pub enum ReadError {
     Parse(toml::de::Error),
-    /// It asks for something that no longer exists. One line, for a person.
+    /// It has or lacks something the old soundboard took with it. One line, for a person.
     Retired(String),
 }
 
@@ -66,10 +66,12 @@ fn drop_retired(file: &mut Table) -> Result<bool, ReadError> {
             for name in UNREAD_EARLY_REFLECTIONS {
                 dropped |= early.remove(name).is_some();
             }
-            // Anything left in it was never a field.
-            if early.is_empty() {
-                board.remove("early_reflections");
+            if let Some(name) = early.keys().next() {
+                return Err(ReadError::Retired(format!(
+                    "unknown field `{name}` in [soundboard.early_reflections]"
+                )));
             }
+            board.remove("early_reflections");
         }
         dropped |= drop_constant(board, "soundboard", "board_mix", 1.0)?;
     }
@@ -217,7 +219,8 @@ plate_mix = 0.88
                     continue;
                 }
                 let said = refusal(&edited);
-                assert!(said.contains("unknown field"), "{typo}: {said}");
+                let name = typo.lines().last().unwrap().split(" = ").next().unwrap();
+                assert!(said.contains(&format!("unknown field `{name}`")), "{typo}: {said}");
             }
         }
     }

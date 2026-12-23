@@ -1077,7 +1077,7 @@ fn what_only_the_removed_soundboard_could_play_is_refused() {
         (before.replace("board_mix = 1.0", "board_mix = 0.35"), "soundboard.board_mix"),
         (before.replace("share_tilt = 0.0", "share_tilt = 0.1"), "strike_direction.share_tilt"),
         (before.replace("fdn_hf_hz", "fdn_hz_hf"), "fdn_hz_hf"),
-        (before.replace("lid_scale", "lid_scael"), "early_reflections"),
+        (before.replace("lid_scale", "lid_scael"), "lid_scael"),
     ] {
         assert_ne!(text, before);
         let refusal = Preset::from_toml(&text).expect_err(says).to_string();
