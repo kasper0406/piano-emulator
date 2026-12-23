@@ -17,6 +17,8 @@ const N: usize = 65_536;
 /// Longest lag looked for, frames (1 ms).
 const REACH: usize = 48;
 const FIRST_KEY: u8 = 28;
+/// Sixth-octave bands from 300 Hz, where the phase between the ears is read.
+const PHASE_BANDS: usize = 13;
 
 struct Note {
     lag_us: f64,
@@ -26,6 +28,8 @@ struct Note {
     fine_side: f64,
     treble_side: f64,
     treble_ild_db: f64,
+    /// Left times conjugate right, summed over each of `PHASE_BANDS`.
+    cross: [Complex64; PHASE_BANDS],
 }
 
 fn fft(x: &mut [Complex64], inverse: bool) {
@@ -77,6 +81,18 @@ fn side_over_mid(l: &[Complex64], r: &[Complex64]) -> f64 {
     sum(-1.0) / sum(1.0)
 }
 
+fn cross(l: &[Complex64], r: &[Complex64]) -> [Complex64; PHASE_BANDS] {
+    let mut bands = [Complex64::default(); PHASE_BANDS];
+    for (k, (l, r)) in l.iter().zip(r).enumerate().skip(1) {
+        let hz = k as f64 * f64::from(SAMPLE_RATE) / N as f64;
+        let at = (6.0 * (hz / 300.0).log2()).floor();
+        if at >= 0.0 && at < PHASE_BANDS as f64 {
+            bands[at as usize] += l * r.conj();
+        }
+    }
+    bands
+}
+
 fn read(l: &[f32], r: &[f32]) -> Note {
     let ears = [l, r].map(|x| x.iter().map(|&v| f64::from(v)));
     let [fine_l, fine_r] = ears.clone().map(|x| band(x, 300.0, 1_400.0));
@@ -100,6 +116,7 @@ fn read(l: &[f32], r: &[f32]) -> Note {
         fine_side: side_over_mid(&fine_l, &fine_r),
         treble_side,
         treble_ild_db,
+        cross: cross(&fine_l, &fine_r),
     }
 }
 
@@ -177,11 +194,12 @@ fn neither_ear_leads_over_the_compass_on_any_shipped_preset() {
 }
 
 /// A melody stays in one place: a minor third moves the balance of the ears by no more than
-/// 2 dB rms and 6 dB, G3 to C6, over the three presets it was agreed on (`DECISIONS.md` 485,
-/// 620).
+/// 2 dB rms and 6 dB, G3 to C6. The three presets it was agreed on are read together; each
+/// one's own figure is printed (`DECISIONS.md` 485, 620).
 #[test]
 fn a_tune_does_not_move_between_the_ears() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../presets");
+    let rms = |x: &[f64]| (x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64).sqrt();
     let steps: Vec<f64> = ["default", "salamander-c5", "concert-grand-d"]
         .iter()
         .flat_map(|name| {
@@ -195,10 +213,12 @@ fn a_tune_does_not_move_between_the_ears() {
                     10.0 * (l / r).log10()
                 })
                 .collect();
-            level.windows(4).map(|w| w[3] - w[0]).collect::<Vec<_>>()
+            let steps: Vec<f64> = level.windows(4).map(|w| w[3] - w[0]).collect();
+            println!("{name:18} {:.2} dB rms", rms(&steps));
+            steps
         })
         .collect();
-    let rms = (steps.iter().map(|v| v * v).sum::<f64>() / steps.len() as f64).sqrt();
+    let rms = rms(&steps);
     let worst = steps.iter().fold(0.0f64, |m, v| m.max(v.abs()));
     println!("a minor third moves the balance by {rms:.2} dB rms, {worst:.1} at most");
     assert!(rms <= 2.0, "{rms:.2} dB rms");
@@ -242,6 +262,12 @@ fn faults(path: &std::path::Path) -> Vec<String> {
     let fine_side = added(0..=from(88), |n| n.fine_side);
     let treble_side = added(from(72)..=from(108), |n| n.treble_side);
     let worst = lags.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    // Phase of the left ear against the right in each band, all keys together, degrees.
+    let phases: Vec<f64> = (0..PHASE_BANDS)
+        .map(|b| notes.iter().map(|n| n.cross[b]).sum::<Complex64>())
+        .map(|c| c.arg().to_degrees())
+        .collect();
+    let most = |sign: f64| phases.iter().map(|p| sign * p).fold(f64::MIN, f64::max);
 
     let name = path.file_stem().unwrap().to_string_lossy();
     let mut faults = Vec::new();
@@ -290,5 +316,15 @@ fn faults(path: &std::path::Path) -> Vec<String> {
         (0.5 - treble_side).max(0.0),
         0.0,
     );
+    // A side of one sign can be shaped to pass all of the above on a narrow preset. The
+    // pair's own scatter is worth 5 degrees there; the shipped presets reach 21 each way.
+    for (what, sign) in [("leads", 1.0), ("lags", -1.0)] {
+        check(
+            &format!("best band where the left ear {what}, short of 10 deg"),
+            (10.0 - most(sign)).max(0.0),
+            0.0,
+        );
+    }
+    println!("{name:18} phase by band, deg {phases:.0?}");
     faults
 }
