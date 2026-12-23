@@ -33,8 +33,9 @@
 //  with their host-frame offsets into `pe_render_state.event_scratch` and hands
 //  them to `pe_render_events` before any resampler chunk is pulled: at 48 kHz
 //  this honours the exact 128-frame engine block grid (`DECISIONS.md` 55), and
-//  at 44.1 / 96 kHz events map onto the 48 kHz source timeline without
-//  collapsing onto cached resampler chunks.
+//  at 44.1 / 96 kHz every event sounds a constant time after its timestamp,
+//  which `latency` reports. The trim is not an event: it acts at the engine's
+//  next block, that much ahead of a note with the same timestamp.
 //
 //  SPDX-License-Identifier: MIT
 
@@ -223,15 +224,13 @@ public final class PianoAudioUnit: AUAudioUnit {
     public override var tailTime: TimeInterval { 30 }
 
     /// Zero at 48 kHz, where the engine writes the host's buffer directly; at
-    /// other rates, the boundary resampler's delay.
+    /// other rates, the constant delay of a timed event behind the boundary
+    /// resampler (`DECISIONS.md` 606). Zero until there is an engine to ask.
     public override var latency: TimeInterval {
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
         guard let liveEngine else { return 0 }
-        // C ABI 4 cannot say what the delay is. ABI 5 can:
-        // let frames = pe_latency_frames(liveEngine)
-        let frames = 0
-        return Double(frames) / pe_host_sample_rate(liveEngine)
+        return Double(pe_latency_frames(liveEngine)) / pe_host_sample_rate(liveEngine)
     }
 
     /// Parse UMP from day one (`DISTRIBUTION.md` §MIDI 2.0). Core MIDI does the

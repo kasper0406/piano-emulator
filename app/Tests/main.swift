@@ -37,7 +37,7 @@ final class Player {
     let unit: PianoAudioUnit
     let frames: Int
     private let block: AUInternalRenderBlock
-    private let buffer: AVAudioPCMBuffer
+    let buffer: AVAudioPCMBuffer
     private let events = UnsafeMutablePointer<AURenderEvent>.allocate(capacity: 8)
     private var pending: [AURenderEvent] = []
     private var time = 0.0
@@ -723,6 +723,38 @@ func cc121_lifts_the_pedals() throws {
     check(player.render(seconds: 0.2) > 0.001, "and leaves the held key sounding")
 }
 
+/// A note 80 ms in, a whole number of buffers and of engine blocks at each rate:
+/// off 48 kHz it starts the reported latency later than at 48, to the 128-frame
+/// engine block (2.7 ms) that contains that moment.
+func the_latency_is_what_a_note_waits() throws {
+    func onset(_ rate: Double, frames: Int) throws -> (seconds: Double, latency: Double) {
+        let unit = try makeUnit()
+        check(unit.latency == 0, "\(Int(rate)) Hz: no latency before there is an engine")
+        let player = try Player(unit, rate: rate, frames: frames)
+        for _ in 0..<Int(0.08 * rate) / frames { player.render() }
+        player.midi(0x90, 60, 100)
+        for block in 0..<20 where player.render() > 0.001 {
+            let samples = UnsafeBufferPointer(
+                start: player.buffer.floatChannelData![0], count: frames)
+            guard let first = samples.firstIndex(where: { abs($0) > 0.001 }) else { continue }
+            return (Double(block * frames + first) / rate, unit.latency)
+        }
+        return (.infinity, unit.latency)
+    }
+    let direct = try onset(48000, frames: 384)
+    check(direct.latency == 0, "48000 Hz: no latency")
+    for (rate, frames, latency) in [(44100.0, 441, 250.0), (96000.0, 512, 510.0)] {
+        let (seconds, reported) = try onset(rate, frames: frames)
+        let early = direct.seconds + reported - seconds
+        check(reported == latency / rate, "\(Int(rate)) Hz: \(reported * 1000) ms reported")
+        check(
+            early > -0.0002 && early < 128 / 48000 + 0.0002,
+            String(
+                format: "%.0f Hz: the note starts %.2f ms after its 48 kHz self",
+                rate, (seconds - direct.seconds) * 1000))
+    }
+}
+
 func the_tail_outlasts_the_strings() throws {
     for preset in PresetLibrary.presets.indices {
         let unit = try makeUnit()
@@ -1235,6 +1267,7 @@ let tests: [(String, () throws -> Void)] = [
         a_deallocation_waits_for_the_allocation
     ),
     ("cc121_lifts_the_pedals", cc121_lifts_the_pedals),
+    ("the_latency_is_what_a_note_waits", the_latency_is_what_a_note_waits),
     ("the_tail_outlasts_the_strings", the_tail_outlasts_the_strings),
     ("the_factory_presets_are_all_there", the_factory_presets_are_all_there),
     ("a_source_that_leaves_lets_go", a_source_that_leaves_lets_go),
