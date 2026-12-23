@@ -1,12 +1,15 @@
 //! Shared preset wire schema types, defaults, and scalar validation bounds.
 //!
-//! Engine-independent: depends only on `serde` so `piano-tuner` (with
+//! Engine-independent: depends only on `serde` and `toml` so `piano-tuner` (with
 //! `default-features = false`) and `piano-emulator` share one authoritative
 //! definition of migrated preset wire sections without pulling DSP or audio
 //! dependencies into the tuner library.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+
+mod retired;
+pub use retired::{read_preset, ReadError};
 
 /// Validated parameter rails for `[soundboard.open_plate]`.
 pub const OPEN_PLATE_MIX: (f32, f32) = (0.0, 1.5);
@@ -136,9 +139,8 @@ fn within(field: &'static str, value: f32, bounds: (f32, f32)) -> Result<(), Sch
 
 /// Clean-room 42.7 ms open spruce soundboard + open-lid stereo radiator (`open_plate_v1`).
 ///
-/// When present on `SoundboardVoicing`, replaces the legacy FDN + body-mode + sparse
-/// early-reflection chain with a zero-latency uniform-partitioned stereo FIR radiator. The
-/// body modes ring on beside it after each blow.
+/// A zero-latency uniform-partitioned stereo FIR radiator. The body modes ring on beside
+/// it after each blow.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenPlateVoicing {
