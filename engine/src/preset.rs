@@ -6,9 +6,8 @@
 //! the per-note views [`StringParams`] and [`HammerParams`] derived from it) at
 //! construction and never look at anything else.
 //!
-//! [`Preset::default`] is the instrument as it was hand-tuned for v1, and
-//! `presets/default.toml` is that same preset written out; loading it must
-//! reproduce the built-in one exactly, which `preset::tests` pins.
+//! [`Preset::default`] is the hand-tuned instrument in `presets/default.toml`,
+//! embedded at compile time and parsed; the file is the only copy.
 //!
 //! # Per-note tables, not curves
 //!
@@ -16,9 +15,8 @@
 //! anchor curve it was originally written as. Automated estimation produces one
 //! number per note — sometimes only for the notes it could measure, with the
 //! rest interpolated — so a curve is the wrong shape for the file even though
-//! it is the right shape for a human editing it. The curves survive as the code
-//! that builds the default preset, which is also the natural place to write a
-//! new preset by hand: edit the anchors, dump the preset, tune the numbers.
+//! it is the right shape for a human editing it. The curves the default preset's
+//! tables were evaluated from are recorded in `DECISIONS.md` 600.
 //!
 //! # Numbers in the file
 //!
@@ -84,8 +82,7 @@ use crate::string::{
     MIN_PARTIAL_SIGMA_SCALE, MIN_SIGMA_SCALE,
 };
 use crate::types::{
-    amp_to_db, db_to_amp, index_to_note, interp_anchors, key_index, key_position, note_to_freq,
-    HIGHEST_KEY, LOWEST_KEY, MAX_UNISON, NUM_KEYS,
+    amp_to_db, db_to_amp, index_to_note, key_index, HIGHEST_KEY, LOWEST_KEY, MAX_UNISON, NUM_KEYS,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -3236,346 +3233,28 @@ impl std::error::Error for PresetError {}
 
 // ------------------------------------------------------------ the default
 
-/// Reference strike used to derive per-note felt stiffness.
-const K_REF_VELOCITY: f32 = 3.0;
-
-/// Coefficient of the `(f/1000)^2` term in the per-partial decay rate. Air and
-/// internal friction losses grow with frequency, so high partials die first.
-const SIGMA_FREQ_COEFF: f32 = 0.5;
+/// `presets/default.toml`, compiled in.
+const DEFAULT_TOML: &str = include_str!("../../presets/default.toml");
 
 impl Default for Preset {
-    /// The instrument as hand-tuned for v1: the anchor curves the per-note
-    /// tables were originally written as, evaluated for all 88 keys.
+    /// The hand-tuned instrument: `presets/default.toml`, parsed. The file is
+    /// the only copy of its numbers. They used to be evaluated here through the
+    /// platform's `exp`/`powf`, which gave a different instrument, an ulp away
+    /// in two entries, on every libm (`DECISIONS.md` 600).
+    ///
+    /// Parses and validates on every call, so it belongs at construction and
+    /// not on the render thread.
     fn default() -> Preset {
-        let keys: Vec<u8> = (0..NUM_KEYS).map(index_to_note).collect();
-        let table = |f: &dyn Fn(u8) -> f32| -> Vec<f32> { keys.iter().map(|&k| f(k)).collect() };
-
-        let f0_hz = table(&note_to_freq);
-        let strike_position = table(&|key| {
-            interp_anchors(
-                key_position(key),
-                &[(0.0, 0.12), (0.55, 0.115), (1.0, 0.14)],
-            )
-        });
-        let hammer_mass =
-            table(&|key| interp_anchors(key_position(key), &[(0.0, 0.011), (1.0, 0.004)]));
-        let hammer_exponent =
-            table(&|key| interp_anchors(key_position(key), &[(0.0, 2.3), (1.0, 3.0)]));
-        let hammer_stiffness = keys
-            .iter()
-            .enumerate()
-            .map(|(i, &key)| {
-                // K has units N/m^p and p varies across the compass, so a raw
-                // table of it would be meaningless to write by hand. It is
-                // derived instead from a target felt compression at a reference
-                // strike, through the energy balance
-                // `(1/2) m v^2 = K c^(p+1) / (p+1)`. The compressions are
-                // chosen to land the contact durations on measured values:
-                // ~4 ms in the bass, ~1.5 ms at C4, ~0.4 ms at the top.
-                let c_ref = interp_anchors(
-                    key_position(key),
-                    &[
-                        (0.0, 1.5e-3f32.ln()),
-                        (0.28, 1.15e-3f32.ln()),
-                        (0.59, 0.68e-3f32.ln()),
-                        (1.0, 0.32e-3f32.ln()),
-                    ],
-                )
-                .exp();
-                let p = hammer_exponent[i];
-                (p + 1.0) * hammer_mass[i] * K_REF_VELOCITY * K_REF_VELOCITY
-                    / (2.0 * c_ref.powf(p + 1.0))
-            })
-            .collect();
-
-        // Fundamental T60 anchors: 25 s at A0, 12 s at C4, 3 s at C6, 0.6 s at
-        // C8, interpolated in log-T60 so the curve is smooth. These are
-        // whole-note figures — see `Voicing::vertical_decay_factor`.
-        let sigma1: Vec<f32> = vec![SIGMA_FREQ_COEFF; NUM_KEYS];
-        let sigma0 = keys
-            .iter()
-            .enumerate()
-            .map(|(i, &key)| {
-                let t60 = interp_anchors(
-                    key_position(key),
-                    &[
-                        (key_position(21), 25.0f32.ln()),
-                        (key_position(60), 12.0f32.ln()),
-                        (key_position(84), 3.0f32.ln()),
-                        (key_position(108), 0.6f32.ln()),
-                    ],
-                )
-                .exp();
-                let sigma_fundamental = 6.91 / t60;
-                (sigma_fundamental - sigma1[i] * (f0_hz[i] / 1000.0).powi(2)).max(0.01)
-            })
-            .collect();
-
-        Preset {
-            name: "default".to_string(),
-            description: "piano-emulator v1, hand-tuned. Equal temperament; \
-                          per-note tables evaluated from the design curves in preset.rs."
-                .to_string(),
-            voicing: Voicing {
-                excitation_scale: 0.40,
-                horizontal_gain_db: -12.0,
-                horizontal_decay_ratio: 0.29,
-                // The two inert fields of `DECISIONS.md` 225, at the value that
-                // is both neutral and silent. They used to carry 0.35 / 0.52 /
-                // 0.27 Hz and 0.02 — the free-running unison's metronome and
-                // its one-block-late cross-feed — and the coupled construction
-                // reads neither. Carrying them would put two numbers nothing
-                // computes into every preset written from this one.
-                horizontal_offset_hz: no_horizontal_offset(),
-                unison_coupling: 0.0,
-                resonance_coupling: 0.012,
-                // The hand-tuned instrument is the point-force, one-`B`,
-                // one-damping-law, one-pan-position piano v1 was: every field
-                // added since Phase E sits at its neutral value here, and none
-                // of them is written to the file.
-                polarization_pan_spread: 0.0,
-                mics: Some(MicVoicing {
-                    spacing_m: 0.36,
-                    height_m: 0.24,
-                    span_m: 1.45,
-                    width: 0.28,
-                    diffuse_coherence: 2.0,
-                    source_extent_m: 0.20,
-                    position_coloration: 0.0,
-                    modal: None,
-                    unison_field: None,
-                }),
-                longitudinal_gain: 0.15,
-                // ... and the bus it couples through is still the flat one.
-                bridge: None,
-                unison_sigma_scale: unity_sigma_scale(),
-                unison_layout: vec![
-                    UnisonLayout {
-                        detune: vec![0.0],
-                        share: vec![1.0],
-                    },
-                    UnisonLayout {
-                        detune: vec![-0.47, 0.53],
-                        share: vec![1.06, 0.94],
-                    },
-                    UnisonLayout {
-                        detune: vec![-0.5, 0.11, 0.5],
-                        share: vec![1.09, 1.0, 0.91],
-                    },
-                ],
-                damper_weight: [(500.0, 1.0), (2000.0, 0.85), (6000.0, 0.35), (12000.0, 0.2)]
-                    .into_iter()
-                    .map(|(hz, weight)| DamperAnchor { hz, weight })
-                    .collect(),
-                strike_direction: Some(StrikeDirection {
-                    vh_db_at_pp: 3.0,
-                    vh_db_at_ff: -1.5,
-                    share_tilt: 0.0,
-                }),
-            },
-            hammer: HammerVoicing {
-                velocity_curve: default_velocity_curve(),
-                felt_hysteresis: 0.18,
-                una_corda_stiffness: 0.7,
-                reflection_gain: 0.85,
-            },
-            soundboard: SoundboardVoicing {
-                board_mix: 1.0,
-                body_mix: 0.50,
-                board_level: 1.44,
-                lf_radiation_hz: 82.0,
-                shelf_hz: 4_500.0,
-                shelf_gain_db: -1.5,
-                fdn_t60_lf: 0.45,
-                fdn_t60_hf: 0.12,
-                fdn_hf_hz: 8_000.0,
-                early_reflections: EarlyReflectionsVoicing::default(),
-                open_plate: Some(OpenPlateVoicing {
-                    air_shelf_db: -3.5,
-                    ..OpenPlateVoicing::default()
-                }),
-                body_modes: DEFAULT_BODY_MODES
-                    .iter()
-                    .map(|&(hz, q, gain)| BodyMode { hz, q, gain })
-                    .collect(),
-                radiation: None,
-            },
-            notes: NoteTables {
-                f0_hz,
-                inharmonicity_b: table(&default_inharmonicity),
-                inharmonicity_b4: zero_table(),
-                strike_position,
-                contact_width: zero_table(),
-                comb_floor: zero_table(),
-                partial_gains: Vec::new(),
-                partial_sigma_scale: Vec::new(),
-                sigma0,
-                sigma1,
-                unison: keys.iter().map(|&k| default_unison_count(k)).collect(),
-                // 0.28 Hz at C2 through 0.45 at C4 to 2.4 Hz at C8 — a beat
-                // period of 3-6 s where a pianist would hear it.
-                detune_cents: table(&|key| {
-                    interp_anchors(key_position(key), &[(0.0, 3.5), (1.0, 2.0)])
-                }),
-                impedance: table(&default_impedance),
-                // Release T60 ~1.1 s in the bass falling to ~0.35 s in the treble
-                // (~6.3 /s at A0, ~9.5 /s at C4, ~14 /s at C6, ~19.7 /s at C8),
-                // matching real acoustic damper drops (-8..-16 dB @ 100 ms, -24..-35 dB @ 400 ms).
-                damper_sigma: table(&|key| {
-                    6.91 / interp_anchors(
-                        key_position(key),
-                        &[
-                            (key_position(21), 0.82),
-                            (key_position(60), 0.56),
-                            (key_position(84), 0.36),
-                            (key_position(108), 0.26),
-                        ],
-                    )
-                }),
-                bridge_gain: table(&default_bridge_gain),
-                hammer_mass,
-                hammer_stiffness,
-                hammer_exponent,
-                // No duplex segments: the instrument as it was before they
-                // existed. A preset that has them writes every one of them.
-                duplex: Vec::new(),
-                // No within-string splits: a false beat is a defect of one
-                // wire, and a synthetic instrument has none until one is
-                // measured on it.
-                false_beat: Vec::new(),
-                // Every row of the default preset is a law or a measurement,
-                // and none of it is drawn.
-                synthesized_texture: Vec::new(),
-                synthesized_decay: Vec::new(),
-                // No per-key override: `voicing.polarization_pan_spread`
-                // applies to the whole compass, as it always did.
-                pan_spread: Vec::new(),
-            },
-            // The action as `docs/history/TUNING_REPORT.md` §5 measured it. Unlike the other
-            // fields a preset may leave out, this one's default is not silence:
-            // the report's point is that the engine made *no* sound at a
-            // release or a pedal move, and that was the model error.
-            noise: NoiseTables::default(),
-        }
+        Preset::from_toml(DEFAULT_TOML).expect("the embedded presets/default.toml is valid")
     }
 }
 
-/// Per-register concave Weber-Fechner hammer velocity curve (m/s).
-///
-/// Widens the bass speed ratio and narrows the treble speed ratio so the
-/// acoustic output spans a uniform ~28-31 dB across C2/C4/C6 with natural
-/// concave saturation in forte/fortissimo.
+/// The default instrument's hammer velocity curve: per register, concave and in
+/// m/s, wider in the bass and narrower in the treble so that C2, C4 and C6 all
+/// span about 28-31 dB.
 pub fn default_velocity_curve() -> VelocityCurve {
-    VelocityCurve {
-        velocities: vec![1.0, 32.0, 64.0, 96.0, 127.0],
-        registers: vec![
-            RegisterVelocityCurve {
-                key: 36, // C2 (bass)
-                speeds: vec![0.13, 0.58, 1.62, 3.65, 7.30],
-            },
-            RegisterVelocityCurve {
-                key: 60, // C4 (midrange)
-                speeds: vec![0.13, 0.62, 1.66, 3.65, 6.80],
-            },
-            RegisterVelocityCurve {
-                key: 84, // C6 (treble)
-                speeds: vec![0.16, 0.68, 1.68, 3.40, 5.85],
-            },
-        ],
-    }
+    Preset::default().hammer.velocity_curve
 }
-
-/// Inharmonicity B: ~1e-4 for the wound bass strings, dipping around C3, then
-/// rising steeply through the short thick treble strings to ~1e-2 at C8.
-fn default_inharmonicity(key: u8) -> f32 {
-    interp_anchors(
-        key_position(key),
-        &[
-            (key_position(21), 1.0e-4f32.ln()),
-            (key_position(48), 3.0e-4f32.ln()),
-            (key_position(60), 4.0e-4f32.ln()),
-            (key_position(84), 1.2e-3f32.ln()),
-            (key_position(108), 1.0e-2f32.ln()),
-        ],
-    )
-    .exp()
-}
-
-/// Unison group size: single strings up to B1, pairs to E3, triples above.
-fn default_unison_count(key: u8) -> u8 {
-    match key {
-        0..=35 => 1,           // .. B1
-        36..=52 => 2,          // C2 .. E3
-        _ => MAX_UNISON as u8, // F3 ..
-    }
-}
-
-/// `Z = mu c = T / c`: the tension is roughly constant across the compass while
-/// the wave speed rises, so the impedance falls steeply out of the bass and
-/// then flattens out.
-fn default_impedance(key: u8) -> f32 {
-    interp_anchors(
-        key_position(key),
-        &[
-            (key_position(21), 6.5f32.ln()),
-            (key_position(36), 4.5f32.ln()),
-            (key_position(60), 2.2f32.ln()),
-            (key_position(84), 1.8f32.ln()),
-            (key_position(108), 1.7f32.ln()),
-        ],
-    )
-    .exp()
-}
-
-/// Fraction of a string's bridge force that becomes signal, in dB relative to
-/// C4. A real soundboard is not an equally good radiator at every frequency:
-/// its admittance peaks in the low-mid and falls away at both ends of the
-/// compass, and the bass bridge is loaded by the long bass strings. Without
-/// this the model's compass is tilted ~12 dB against the bass. Calibrated by
-/// rendering mezzo-forte single notes and flattening their peak level.
-fn default_bridge_gain(key: u8) -> f32 {
-    db_to_amp(interp_anchors(
-        key_position(key),
-        &[
-            (key_position(21), 1.5),
-            (key_position(40), 1.2),
-            (key_position(52), 1.2),
-            (key_position(60), 1.8),
-            (key_position(72), 2.0),
-            (key_position(84), 2.4),
-            (key_position(96), 2.8),
-            (key_position(108), 3.2),
-        ],
-    ))
-}
-
-/// Body modes: (frequency Hz, Q, peak gain relative to the drive).
-const DEFAULT_BODY_MODES: [(f32, f32, f32); 24] = [
-    (42.0, 12.0, 0.55),
-    (53.0, 13.0, 0.70),
-    (63.0, 14.0, 0.85),
-    (75.0, 15.0, 1.00),
-    (85.0, 16.0, 0.90),
-    (97.0, 17.0, 0.80),
-    (114.0, 18.0, 0.95),
-    (129.0, 19.0, 0.75),
-    (142.0, 20.0, 0.85),
-    (159.0, 21.0, 0.65),
-    (168.0, 22.0, 0.80),
-    (182.0, 22.0, 0.60),
-    (200.0, 23.0, 0.70),
-    (213.0, 24.0, 0.55),
-    (230.0, 24.0, 0.65),
-    (240.0, 25.0, 0.50),
-    (258.0, 25.0, 0.60),
-    (274.0, 26.0, 0.45),
-    (295.0, 26.0, 0.50),
-    (312.0, 27.0, 0.40),
-    (327.0, 27.0, 0.45),
-    (345.0, 28.0, 0.35),
-    (370.0, 28.0, 0.40),
-    (388.0, 28.0, 0.30),
-];
 
 // --------------------------------------------------------- float formatting
 
@@ -3624,7 +3303,9 @@ mod short {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{HIGHEST_KEY, LOWEST_KEY, MAX_PARTIAL_RATIO, SAMPLE_RATE};
+    use crate::types::{
+        key_position, note_to_freq, HIGHEST_KEY, LOWEST_KEY, MAX_PARTIAL_RATIO, SAMPLE_RATE,
+    };
 
     /// The file in `presets/` next to the workspace root.
     pub(crate) fn default_preset_path() -> std::path::PathBuf {
@@ -3745,8 +3426,9 @@ mod tests {
         let preset = Preset::default();
         assert!((preset.f0(69) - 440.0).abs() < 1e-4);
         assert!((preset.f0(60) - 261.6256).abs() < 1e-3);
+        // The file against this platform's `powf`: equal to a couple of ulps.
         for key in LOWEST_KEY..=HIGHEST_KEY {
-            assert_eq!(preset.f0(key), note_to_freq(key));
+            assert!((preset.f0(key) / note_to_freq(key) - 1.0).abs() <= 2.0 * f32::EPSILON);
         }
     }
 

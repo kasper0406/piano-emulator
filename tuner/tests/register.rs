@@ -164,10 +164,13 @@ fn open_plate_fdn_perturbed() -> Option<&'static Board> {
 
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+#[cfg_attr(
+    all(not(salamander), not(debug_assertions)),
+    ignore = "needs data/salamander"
+)]
 fn level_by_register_and_the_strikes_upper_share_are_inside_their_bars() {
     let Some(board) = shipped() else {
-        eprintln!("no data/salamander in this tree; skipping the register gate");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let report = board.report();
     println!("{report}");
@@ -221,10 +224,13 @@ fn level_by_register_and_the_strikes_upper_share_are_inside_their_bars() {
 
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+#[cfg_attr(
+    all(not(salamander), not(debug_assertions)),
+    ignore = "needs data/salamander"
+)]
 fn the_register_gate_fails_on_pr7s_hammer_law() {
     let Some(before) = old_hammer_law() else {
-        eprintln!("no data/salamander in this tree; skipping the register falsification");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let report = before.report();
     println!("{report}");
@@ -276,6 +282,10 @@ const BODY_AT_THE_FIT: [(Register, f64); 2] = [(Register::Tenor, 2.89), (Registe
 ///    radiator's 200-500 ms diagnostic.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+#[cfg_attr(
+    all(not(salamander), not(debug_assertions)),
+    ignore = "needs data/salamander"
+)]
 fn the_fitted_board_decay_holds_the_body_band_closer_than_the_old_one() {
     let preset = shipped_preset();
     assert!(
@@ -288,8 +298,7 @@ fn the_fitted_board_decay_holds_the_body_band_closer_than_the_old_one() {
         legacy_fitted_board(),
         old_board_decay(),
     ) else {
-        eprintln!("no data/salamander in this tree; skipping the body-band guard");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     for (register, at_the_fit) in BODY_AT_THE_FIT {
         let a = legacy_now
@@ -340,8 +349,7 @@ fn the_fitted_board_decay_holds_the_body_band_closer_than_the_old_one() {
 #[ignore = "DECISIONS.md 538/541 known gap: the share of the band under the note at 200-500 ms reads about -5.5 dB in the treble against a bar of 1.4 and -2.5 in the tenor against 1.4 on the shipped preset, per channel (DECISIONS.md 571; -5.9 and -3.9 on the fold-down it was first read on). fdn_t60_lf 0.8 s reads this column closed, but only by averaging a 31-125 Hz still short with a 125-250 Hz 9 dB over; the residual is the shape of the board's low band. Run with --ignored --release to read the current distance"]
 fn the_body_band_under_the_note_is_inside_its_bar() {
     let Some(board) = shipped() else {
-        eprintln!("no data/salamander in this tree; skipping the body-band gap");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let report = board.report();
     for v in board.known_gaps() {
@@ -423,10 +431,13 @@ fn verdict_line(v: &piano_tuner::register::UpperVerdict) -> String {
 
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+#[cfg_attr(
+    all(not(salamander), not(debug_assertions)),
+    ignore = "needs data/salamander"
+)]
 fn the_upper_bands_of_every_key_are_inside_their_bars() {
     let Some(board) = shipped_upper() else {
-        eprintln!("no data/salamander in this tree; skipping the upper-band gate");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let report = board.report();
     println!("{report}");
@@ -485,10 +496,13 @@ fn the_upper_bands_of_every_key_are_inside_their_bars() {
 
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+#[cfg_attr(
+    all(not(salamander), not(debug_assertions)),
+    ignore = "needs data/salamander"
+)]
 fn the_upper_band_gate_fails_on_rows_that_carry_no_colour() {
     let Some(before) = colourless_upper() else {
-        eprintln!("no data/salamander in this tree; skipping the upper-band falsification");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let report = before.report();
     println!("{report}");
@@ -526,8 +540,7 @@ fn the_tenors_2_to_4_khz_is_inside_its_bar() {
 
 fn known_gap(register: Register) {
     let Some(board) = shipped_upper() else {
-        eprintln!("no data/salamander in this tree; skipping the known gap");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let report = board.report();
     let gaps: Vec<_> = board
@@ -597,10 +610,13 @@ fn presence_line(v: &PresenceVerdict) -> String {
 
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+#[cfg_attr(
+    all(not(salamander), not(debug_assertions)),
+    ignore = "needs data/salamander"
+)]
 fn every_recorded_keys_strike_presence_is_inside_its_bar() {
     let Some(board) = shipped_presence() else {
-        eprintln!("no data/salamander in this tree; skipping the presence gate");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let report = board.report();
     println!("{report}");
@@ -628,10 +644,13 @@ fn every_recorded_keys_strike_presence_is_inside_its_bar() {
 
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+#[cfg_attr(
+    all(not(salamander), not(debug_assertions)),
+    ignore = "needs data/salamander"
+)]
 fn the_presence_gate_fails_on_the_engines_own_colour() {
     let Some(board) = bare_presence() else {
-        eprintln!("no data/salamander in this tree; skipping the presence falsification");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let report = board.report();
     println!("{report}");
@@ -659,8 +678,7 @@ fn the_presence_gate_fails_on_the_engines_own_colour() {
 #[ignore = "DECISIONS.md 564 known gap: the 2-5 kHz share of the sustain (200-1000 ms) reads a mean |engine - recording| of 5.88 dB in the tenor and 4.41 in the treble against bars of 2.25 and 1.76 (signed -4.89 and -0.26): one gain and one rate per partial cannot follow the recordings' decay shape, and one row cannot follow the engine's velocity law of colour (darker than the recording at soft velocities, brighter at loud). Run with --ignored --release to read the current distance"]
 fn every_recorded_keys_sustain_presence_is_inside_its_bar() {
     let Some(board) = shipped_presence() else {
-        eprintln!("no data/salamander in this tree; skipping the known gap");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let report = board.report();
     let sustain_2_5k = piano_tuner::register::PRESENCE_PER_WINDOW + 1;
@@ -701,10 +719,13 @@ fn law_cells(preset: &Preset, board: &Board) -> Vec<LawCell> {
 /// nothing.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+#[cfg_attr(
+    all(not(salamander), not(debug_assertions)),
+    ignore = "needs data/salamander"
+)]
 fn the_strikes_velocity_law_is_the_recordings() {
     let Some(board) = shipped() else {
-        eprintln!("no data/salamander in this tree; skipping the strike-law gate");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let preset = shipped_preset();
     let cells = law_cells(&preset, board);
@@ -726,10 +747,13 @@ fn the_strikes_velocity_law_is_the_recordings() {
 /// `velocity_db` it carried before the fit, which the same fit must refuse.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+#[cfg_attr(
+    all(not(salamander), not(debug_assertions)),
+    ignore = "needs data/salamander"
+)]
 fn the_strike_law_gate_fails_on_the_law_that_was_never_fitted() {
     if sfz().is_none() {
-        eprintln!("no data/salamander in this tree; skipping the strike-law falsification");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     }
     let mut before = shipped_preset();
     before.noise.strike.velocity_db = VELOCITY_DB_BEFORE_THE_LAW;

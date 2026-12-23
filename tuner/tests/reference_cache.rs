@@ -37,10 +37,10 @@ fn sfz() -> Option<PathBuf> {
 /// float, not a close one — a cache that quietly rounds would move every number
 /// in `REALISM.md` by an amount nobody could account for.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn a_cached_reference_render_is_the_render_it_replaced() {
     let Some(sfz) = sfz() else {
-        eprintln!("no data/salamander in this tree; skipping the render half");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let phrase = realism::phrase_set()
         .into_iter()
@@ -107,10 +107,10 @@ fn a_cached_reference_render_is_the_render_it_replaced() {
 /// two runs of `bench` wrote reference audio an ulp apart. Nothing in
 /// `REALISM.md` moved, which is exactly why it went unnoticed.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn the_pedal_releases_a_chord_in_the_same_order_every_time() {
     let Some(sfz) = sfz() else {
-        eprintln!("no data/salamander in this tree; skipping");
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     };
     let phrase = realism::phrase_set()
         .into_iter()

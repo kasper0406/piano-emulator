@@ -214,13 +214,13 @@ const SALAMANDER_MECHANISM_HASH: u64 = 0xf250_ba06_a3d1_3131;
 /// The gate costs the genuine library nothing: same readings, same tables, and
 /// they are the tables already in the shipped preset.
 #[test]
+#[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn salamanders_own_mechanism_is_written_bit_identically() {
     let sfz = repo()
         .join("data/salamander")
         .join("SalamanderGrandPiano-V3+20200602.sfz");
     if !sfz.exists() {
-        eprintln!("skipping: {} is not here (707 MiB, gitignored)", sfz.display());
-        return;
+        panic!("data/salamander is missing: run data/fetch_salamander.sh");
     }
     let library = SampleLibrary::from_sfz(&sfz).expect("the shipped SFZ reads");
     let config = NoiseConfig::default();
