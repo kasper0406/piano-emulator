@@ -190,20 +190,19 @@ pub fn contact_pulse(felt: &FeltParams, velocity: f64, contact: &ContactConfig) 
     let mut read = 0usize;
 
     let (mut x, mut y, mut v) = (0.0f64, 0.0f64, velocity);
-    let mut compression_rate = v;
     let mut touched = false;
     for _ in 0..steps {
         let c = x - y;
-        let f = if c > 0.0 {
-            let hysteresis = (1.0 + contact.hysteresis * compression_rate).clamp(0.0, 2.0);
-            k * c.powf(p) * hysteresis
-        } else {
-            0.0
-        };
+        let string_reaction = delayed * history[read] + string_stiffness * y;
+
+        // The force and the compression rate it sets, solved together.
+        let felt = if c > 0.0 { k * c.powf(p) } else { 0.0 };
+        let resistance = two_z + felt * contact.hysteresis;
+        let compression_rate = (two_z * v + string_reaction - felt) / resistance;
+        let f = felt * (1.0 + contact.hysteresis * compression_rate).clamp(0.0, 2.0);
         touched |= f > 0.0;
         force.push(f);
 
-        let string_reaction = delayed * history[read] + string_stiffness * y;
         history[read] = f;
         read = (read + 1) % history_len;
 
@@ -211,9 +210,8 @@ pub fn contact_pulse(felt: &FeltParams, velocity: f64, contact: &ContactConfig) 
         // `dF/dc = p F / c` passes 1e6 N/m at a hard treble strike, and solving
         // the step for the contact velocity is what keeps the integration
         // bounded without paying for ten times the substeps.
-        let felt_stiffness = if c > 0.0 { p * f / c } else { 0.0 };
+        let felt_stiffness = if c > 0.0 { p * f * two_z / (c * resistance) } else { 0.0 };
         let contact_velocity = (f - string_reaction) / (two_z + felt_stiffness * dt);
-        compression_rate = v - contact_velocity;
         v -= f / m * dt;
         x += v * dt;
         y += contact_velocity * dt;

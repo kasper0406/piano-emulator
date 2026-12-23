@@ -410,3 +410,51 @@ fn a_preset_is_written_from_notes_measured_off_their_own_audio() {
     let text = preset.to_toml();
     assert_eq!(Preset::from_toml(&text).unwrap(), preset);
 }
+
+/// `contact_pulse` is a copy of the engine's contact integration and has to
+/// stay one, and both have to be the solution of the contact equations rather
+/// than of their step: 32 times the substeps may not change the answer.
+#[test]
+fn the_engine_the_estimator_and_a_finer_step_agree_on_the_blow() {
+    let preset = piano_emulator::preset::Preset::default();
+    for key in (21..=108u8).step_by(3) {
+        for vel in [20u16, 64, 98, 112, 127] {
+            let mut hammer = piano_emulator::hammer::Hammer::new(preset.hammer_params(key));
+            hammer.strike_midi(vel);
+            let engine = hammer.pulse();
+            let p = *hammer.params();
+            let felt = FeltParams {
+                mass: f64::from(p.mass),
+                stiffness: f64::from(p.stiffness),
+                exponent: f64::from(p.exponent),
+            };
+            let furthest = |oversample: usize| {
+                let contact = ContactConfig {
+                    impedance: f64::from(p.impedance),
+                    strings: f64::from(p.strings),
+                    reflection_seconds: f64::from(p.reflection_seconds),
+                    reflection_gain: f64::from(p.reflection_gain),
+                    hysteresis: f64::from(p.hysteresis),
+                    oversample,
+                    ..ContactConfig::default()
+                };
+                let speed = f64::from(p.hammer_velocity(vel));
+                let pulse: Vec<f64> = contact_pulse(&felt, speed, &contact)
+                    .force
+                    .chunks(oversample)
+                    .map(|c| c.iter().sum::<f64>() / (oversample as f64 * contact.strings))
+                    .collect();
+                let peak = pulse.iter().copied().fold(0.0, f64::max);
+                (0..engine.len().max(pulse.len()))
+                    .map(|n| {
+                        let e = engine.get(n).map_or(0.0, |&f| f64::from(f));
+                        (e - pulse.get(n).copied().unwrap_or(0.0)).abs() / peak
+                    })
+                    .fold(0.0, f64::max)
+            };
+            let (copy, converged) = (furthest(8), furthest(256));
+            assert!(copy < 1e-3, "key {key} vel {vel}: the copy is {copy} of the peak off");
+            assert!(converged < 0.03, "key {key} vel {vel}: {converged} off the finer step");
+        }
+    }
+}
