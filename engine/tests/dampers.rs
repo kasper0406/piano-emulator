@@ -578,6 +578,30 @@ fn a_release_under_a_rising_pedal_does_not_hurry_or_hold_the_damper() {
     assert_eq!((lift(1), lift(127)), (nominal.clone(), nominal));
 }
 
+/// The pedal coming up on a key's slow release takes the damper with it from
+/// wherever the key has let it get to, and does not ask whether it had landed on
+/// the half pedal yet. It did, and a 128th of pedal was 10 dB for 20 ms.
+#[test]
+fn the_pedal_coming_up_meets_a_slow_release_without_a_step() {
+    let preset = salamander();
+    for (release_vel, cc, wait) in [(1, 79, 7), (1, 45, 12), (20, 82, 3)] {
+        let level = |cc: u8| {
+            let mut s = Strings::new(&preset, 78..=78);
+            s.sustain(f32::from(cc) / 127.0);
+            s.on(78, 90);
+            s.render(78, 100);
+            s.off(78, release_vel);
+            s.render(78, wait);
+            s.sustain(0.0);
+            let y = s.render(78, 20).0;
+            [576, 1152].map(|from| db(rms(&y[from..from + 1008])))
+        };
+        for (a, b) in level(cc).into_iter().zip(level(cc + 1)) {
+            assert!((a - b).abs() < 1.5, "release {release_vel}, CC 64 = {cc}: {a:.2}, then {b:.2} dB");
+        }
+    }
+}
+
 /// The six-second rumble of a pedal going down is the undamped strings', and
 /// goes when their dampers come back; and a pedal resting where the tray goes
 /// over does not rattle it.

@@ -298,9 +298,17 @@ pub struct Voice {
     longitudinal_out: [f32; BLOCK],
     hammer: Hammer,
     held: bool,
+    /// The two things that hold the damper up, each at its own pace: the key,
+    /// and the sustain pedal or the sostenuto rail. The damper rides whichever
+    /// is higher, `damper_current` (0 clear of the string, 1 seated on it).
+    key_lever: Lever,
+    pedal_lever: Lever,
     damper_current: f32,
-    damper_target: f32,
-    damper_step: f32,
+    /// How fast the key lets its lever down, per block.
+    key_step: f32,
+    /// How fast whatever let the damper down last did, which is how fast the
+    /// felt's limit retires after it.
+    felt_step: f32,
     /// The string's own swing by a slow peak follower, held at what it was when
     /// the damper started to arrive for as long as the damper is arriving. The
     /// felt's limiting threshold is a fraction of this, which is what makes the
@@ -433,9 +441,11 @@ impl Voice {
             longitudinal_out: [0.0; BLOCK],
             hammer,
             held: false,
-            damper_current: 0.0,
-            damper_target: 0.0,
-            damper_step: damper_step(DEFAULT_RELEASE_VELOCITY),
+            key_lever: Lever::at(1.0),
+            pedal_lever: Lever::at(1.0),
+            damper_current: 1.0,
+            key_step: NOMINAL_STEP,
+            felt_step: NOMINAL_STEP,
             felt_reference: 0.0,
             felt_engage: 0.0,
             felt_phase: FeltPhase::Resting,
@@ -480,9 +490,7 @@ impl Voice {
         };
         voice.string_side = voice.string.has_side();
         // Idle keys below G6 rest with their dampers down, already settled.
-        voice.damper_current = if crate::pedal::has_damper(key) { 1.0 } else { 0.0 };
-        voice.damper_target = voice.damper_current;
-        voice.string.snap_damper(voice.damper_current);
+        voice.snap_dampers(&PedalState::new());
         voice
     }
 
@@ -613,7 +621,7 @@ impl Voice {
         // Read before the target moves: the felt only makes a noise if it was
         // on the string to begin with. A key pressed again while it is still
         // held, or pressed with the pedal already down, lifts nothing.
-        let lifting = self.damper_target > 0.0 && crate::pedal::has_damper(self.key);
+        let lifting = self.damper_target() > 0.0 && crate::pedal::has_damper(self.key);
         self.press(pedals);
         if lifting {
             self.noise.trigger(
@@ -626,18 +634,21 @@ impl Voice {
 
     fn press(&mut self, pedals: &PedalState) {
         self.held = true;
-        self.update_dampers(pedals);
         // The ramp a release velocity set belongs to that release. A key going
         // down takes its damper off the string at the nominal rate: the jack is
-        // driving it, not the key's own weight.
-        self.damper_step = damper_step(DEFAULT_RELEASE_VELOCITY);
+        // driving it, not the key's own weight. It takes it from where it is,
+        // which with the pedal part-way down is not on the string.
+        self.key_step = NOMINAL_STEP;
+        self.key_lever.at = self.damper_current;
+        self.update_dampers(pedals);
     }
 
     /// A key release at release velocity `vel`, which sets both how fast the
     /// damper falls and how loud the key-off thump is.
     pub fn note_off(&mut self, vel: u16, pedals: &PedalState, frame: u64) {
         self.held = false;
-        self.drop_damper(vel, pedals);
+        self.key_step = damper_step(vel);
+        self.update_dampers(pedals);
         // On every key, including the ones above the damper break: `rel76` is
         // C7, five semitones past it, and it is one of the loudest of the
         // measured releases. What stops at G6 is the damper, not the key.
@@ -655,43 +666,36 @@ impl Voice {
             return;
         }
         self.held = false;
-        self.drop_damper(DEFAULT_RELEASE_VELOCITY, pedals);
-    }
-
-    /// Lets the damper fall as fast as a key released at `vel` lets it — if the
-    /// key was what held it up. One a pedal holds, or is still lifting, keeps
-    /// the pedal's time.
-    fn drop_damper(&mut self, vel: u16, pedals: &PedalState) {
+        self.key_step = NOMINAL_STEP;
         self.update_dampers(pedals);
-        if self.damper_target > self.damper_current {
-            self.damper_step = damper_step(vel);
-            self.felt_phase = FeltPhase::Arriving;
-        }
     }
 
-    /// Recomputes the damper target from the current pedal state. Cheap; call
-    /// it on every pedal or key change.
-    ///
-    /// A damper the pedal moves travels at the nominal rate, whatever release
-    /// velocity its key last had — except one still falling from that release,
-    /// which goes on falling as the key let it.
+    /// Sends the two levers where the key and the pedals now hold them. Cheap;
+    /// call it on every pedal or key change.
     pub fn update_dampers(&mut self, pedals: &PedalState) {
-        let target = pedals.damper_amount(self.index, self.held);
-        if target == self.damper_target {
-            return;
-        }
-        if self.damper_current >= self.damper_target.min(target) {
-            self.damper_step = damper_step(DEFAULT_RELEASE_VELOCITY);
-        }
-        self.damper_target = target;
+        self.key_lever.to = if self.held { 0.0 } else { 1.0 };
+        self.pedal_lever.to = pedals.damper_amount(self.index, false);
+    }
+
+    /// Where the damper comes to rest if nothing else moves.
+    fn damper_target(&self) -> f32 {
+        self.key_lever.to.min(self.pedal_lever.to)
+    }
+
+    /// Moves both levers one block on, and the damper with them.
+    fn advance_damper(&mut self) {
+        self.key_lever.advance(self.key_step);
+        self.pedal_lever.advance(NOMINAL_STEP);
+        self.damper_current = self.key_lever.at.min(self.pedal_lever.at);
     }
 
     /// Snaps the damper immediately to the current pedal state without felt
     /// engagement transient (used when silently restoring held pedals onto a
     /// freshly reset or replaced engine).
     pub fn snap_dampers(&mut self, pedals: &PedalState) {
-        self.damper_target = pedals.damper_amount(self.index, self.held);
-        self.damper_current = self.damper_target;
+        self.key_lever = Lever::at(if self.held { 0.0 } else { 1.0 });
+        self.pedal_lever = Lever::at(pedals.damper_amount(self.index, false));
+        self.damper_current = self.damper_target();
         self.felt_reference = 0.0;
         self.felt_engage = 0.0;
         self.felt_phase = FeltPhase::Resting;
@@ -731,7 +735,7 @@ impl Voice {
             // strings with next is not to depend on it.
             self.string.set_strike(false, u16::from(NOMINAL_STRIKE_VELOCITY));
         }
-        let strings_live = !strings_idle || (bus.is_active() && self.damper_target < 1.0);
+        let strings_live = !strings_idle || (bus.is_active() && self.damper_target() < 1.0);
         let damper = if strings_live {
             Some(self.transition_damper())
         } else {
@@ -1120,7 +1124,7 @@ impl Voice {
     ///   *velocity* at all (−80.8 / −81.0 / −81.6 dB at MIDI 1 / 64 / 127, where
     ///   the acceptance test wants 2 dB between the first two). What ends is the
     ///   *interaction*, and it ends over the damper's own ramp: engagement walks
-    ///   back to zero at `damper_step` per block, so the note is free again
+    ///   back to zero at `felt_step` per block, so the note is free again
     ///   after the damper has been down for as long as it took to land, and
     ///   every sample in between is on a continuous curve. A note that has
     ///   already decayed under the limit leaves it earlier and for free, through
@@ -1155,13 +1159,20 @@ impl Voice {
     ///   under the same release with no pedal at all. The depth goes to
     ///   [`FELT_REST`]'s instead, at the seated damper's own rate, and the same
     ///   holds for a damper that follows a slowly moving pedal.
-    fn advance_felt(&mut self, old_pos: f32, new_pos: f32, strike_edge: bool) -> FeltTravel {
+    fn advance_felt(
+        &mut self,
+        old_pos: f32,
+        new_pos: f32,
+        key_led: bool,
+        strike_edge: bool,
+    ) -> FeltTravel {
+        let target = self.damper_target();
         if strike_edge {
             // Sounding strike fast-clear: the real action lifts the damper
             // before the hammer arrives, so a freshly struck attack block is
             // never limited against a stale pre-strike `felt_reference`. A
             // damper that is on the string all the same arrives after it.
-            self.felt_phase = if self.damper_target > 0.0 {
+            self.felt_phase = if target > 0.0 {
                 FeltPhase::Arriving
             } else {
                 FeltPhase::Resting
@@ -1176,8 +1187,11 @@ impl Voice {
         let rest = FELT_REST * new_pos * (1.0 - new_pos);
         if retreat > 0.0 {
             self.felt_phase = FeltPhase::Resting;
-        } else if new_pos != self.damper_target {
+        } else if new_pos != target || (key_led && retreat < 0.0) {
+            // Still falling, or let down by its key; a damper that keeps up with
+            // a slow pedal is not arriving anywhere.
             self.felt_phase = FeltPhase::Arriving;
+            self.felt_step = if key_led { self.key_step } else { NOMINAL_STEP };
         }
         let held = self.felt_phase != FeltPhase::Resting;
         self.felt_engage = if retreat > 0.0 {
@@ -1189,7 +1203,7 @@ impl Voice {
         } else if self.felt_phase == FeltPhase::Arriving {
             // The felt chases the damper at `FELT_DEEPEN_STEP` per block, up to
             // and including the block it lands in.
-            if new_pos == self.damper_target {
+            if new_pos == target {
                 self.felt_phase = FeltPhase::Settling;
             }
             new_pos.min(from + FELT_DEEPEN_STEP)
@@ -1198,11 +1212,12 @@ impl Voice {
             // the felt keeps there, down at the damper's own ramp rate so
             // release velocity controls the tail.
             let left = rest - from;
-            if (-self.damper_step..=FELT_DEEPEN_STEP).contains(&left) {
+            if (-self.felt_step..=FELT_DEEPEN_STEP).contains(&left) {
                 self.felt_phase = FeltPhase::Resting;
+                self.felt_step = NOMINAL_STEP;
                 rest
             } else {
-                from + left.clamp(-self.damper_step, FELT_DEEPEN_STEP)
+                from + left.clamp(-self.felt_step, FELT_DEEPEN_STEP)
             }
         };
         FeltTravel { from, to: self.felt_engage, held }
@@ -1213,10 +1228,7 @@ impl Voice {
     /// held down during silence has already lifted the damper before the first
     /// strike or sympathetic excitation arrives.
     fn advance_idle_damper(&mut self) {
-        if self.damper_current != self.damper_target {
-            let delta = self.damper_target - self.damper_current;
-            self.damper_current += delta.clamp(-self.damper_step, self.damper_step);
-        }
+        self.advance_damper();
         // Nothing is ringing, so there is nothing to limit nor to remember.
         self.felt_engage = 0.0;
         self.felt_reference = 0.0;
@@ -1233,8 +1245,7 @@ impl Voice {
     /// - If the damper travelled while the strings were idle, snaps the silent
     ///   resonators' poles straight to `old_pos` so the wake-up block begins
     ///   at the true physical damper position.
-    /// - Steps `damper_current` toward `damper_target` and updates string
-    ///   damping when it moves.
+    /// - Steps the two levers and updates string damping when the damper moves.
     /// - Uses `strike_edge` (`strike_pending`) as the explicit fast-clear
     ///   event for a sounding hammer strike, and gives ordinary CC64 retreat
     ///   (`new_pos < old_pos`) a continuous felt release instead of snapping
@@ -1244,17 +1255,14 @@ impl Voice {
         if self.string.damper() != old_pos {
             self.string.snap_damper(old_pos);
         }
-        let new_pos = if old_pos != self.damper_target {
-            let delta = self.damper_target - old_pos;
-            let next = old_pos + delta.clamp(-self.damper_step, self.damper_step);
-            self.damper_current = next;
-            self.string.set_damper(next);
-            next
-        } else {
-            old_pos
-        };
+        let key_led = self.key_lever.at < self.pedal_lever.at;
+        self.advance_damper();
+        let new_pos = self.damper_current;
+        if new_pos != old_pos {
+            self.string.set_damper(new_pos);
+        }
         let strike_edge = std::mem::take(&mut self.strike_pending);
-        let felt = self.advance_felt(old_pos, new_pos, strike_edge);
+        let felt = self.advance_felt(old_pos, new_pos, key_led, strike_edge);
         DamperTransition {
             old_pos,
             new_pos,
@@ -1321,14 +1329,10 @@ impl Voice {
         self.rad_side_v.reset();
         self.rad_side_h.reset();
         self.rad_buf.fill(0.0);
-        self.felt_reference = 0.0;
-        self.felt_engage = 0.0;
-        self.felt_phase = FeltPhase::Resting;
         self.strike_pending = false;
-        self.damper_step = damper_step(DEFAULT_RELEASE_VELOCITY);
-        self.damper_current = pedals.damper_amount(self.index, false);
-        self.damper_target = self.damper_current;
-        self.string.snap_damper(self.damper_current);
+        self.key_step = NOMINAL_STEP;
+        self.felt_step = NOMINAL_STEP;
+        self.snap_dampers(pedals);
     }
 
     /// Immediate silence with all dampers restored to rest, used by `AllOff`.
@@ -1369,6 +1373,28 @@ enum FeltPhase {
     /// At that depth, following a pedal, or off the string.
     Resting,
 }
+
+/// One of the things that hold a damper up: where it holds it, and where it is
+/// taking it, on the damper's own scale.
+#[derive(Clone, Copy)]
+struct Lever {
+    at: f32,
+    to: f32,
+}
+
+impl Lever {
+    fn at(position: f32) -> Lever {
+        Lever { at: position, to: position }
+    }
+
+    fn advance(&mut self, step: f32) {
+        self.at += (self.to - self.at).clamp(-step, step);
+    }
+}
+
+/// The ramp of a nominal release, of a key going down and of the pedal, as a
+/// fraction of the whole way per block.
+const NOMINAL_STEP: f32 = BLOCK as f32 / (DAMPER_RAMP_SECONDS * SAMPLE_RATE);
 
 /// Damper ramp rate, as a fraction of the way to the target per block, for a
 /// release at MIDI velocity `vel`. Geometric around [`DAMPER_RAMP_SECONDS`] at
@@ -2230,6 +2256,8 @@ mod tests {
             let mut ctrl_pedals = PedalState::new();
             ctrl_pedals.set_sustain(f32::from(cc64) / 127.0);
             control.update_dampers(&ctrl_pedals);
+            control.key_lever = target.key_lever;
+            control.pedal_lever = target.pedal_lever;
             control.damper_current = target.damper_current;
             control.string.snap_damper(control.damper_current);
             let quiet = ResonanceBus::new(0.0);
