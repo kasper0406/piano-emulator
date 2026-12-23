@@ -182,3 +182,44 @@ fn a_level_at_the_first_frame_is_there_before_the_first_note() {
         }
     }
 }
+
+/// More events than the timeline holds do not push a waiting note out ahead of
+/// its latency, when they are controllers repeating the value they have.
+#[test]
+fn a_flood_of_unchanged_controllers_does_not_bring_a_note_forward() {
+    let still = [
+        event(pe_event_kind::PE_EVENT_SUSTAIN, 0, 0, 0.0),
+        event(pe_event_kind::PE_EVENT_SOSTENUTO, 0, 0, 0.0),
+        event(pe_event_kind::PE_EVENT_UNA_CORDA, 0, 0, 0.0),
+        event(pe_event_kind::PE_EVENT_OUTPUT_LEVEL, 0, 0, 0.0),
+    ];
+    for rate in [44_100.0, 96_000.0] {
+        let engine = pe_create(rate, 512);
+        let fresh = |events: &[pe_event_t], direct: bool, buffer: usize| unsafe {
+            pe_reset(engine);
+            let mut timed = Vec::new();
+            for &event in events {
+                if direct {
+                    pe_event(engine, event);
+                } else {
+                    timed.push((0, event));
+                }
+            }
+            play(engine, &timed, 2000, &[buffer])
+        };
+        let alone = fresh(&[note(60)], false, 512);
+        // One controller over and over, and all of them by turns.
+        for controllers in [&still[..1], &still[..]] {
+            let flood = controllers.iter().cycle().take(4 * 8193).copied();
+            let events: Vec<pe_event_t> = std::iter::once(note(60)).chain(flood).collect();
+            for (direct, buffer) in [(false, 512), (false, 64), (true, 512)] {
+                assert!(
+                    fresh(&events, direct, buffer) == alone,
+                    "{rate} Hz, {} controllers, pe_event: {direct}, {buffer} frames",
+                    controllers.len()
+                );
+            }
+        }
+        unsafe { pe_destroy(engine) };
+    }
+}
