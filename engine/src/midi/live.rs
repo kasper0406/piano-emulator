@@ -119,6 +119,7 @@ pub struct LiveInput {
     _client: Client,
     _slew: Arc<PedalSlew>,
     connected: Vec<String>,
+    refused: Vec<(String, i32)>,
     protocol: &'static str,
     virtual_destination_name: Option<String>,
 }
@@ -134,6 +135,12 @@ impl LiveInput {
     /// Names of the sources this input is connected to.
     pub fn connected(&self) -> &[String] {
         &self.connected
+    }
+
+    /// Sources that were there but would not connect, with Core MIDI's status.
+    /// The rest play without them.
+    pub fn refused(&self) -> &[(String, i32)] {
+        &self.refused
     }
 
     /// `"MIDI 2.0"` when the port was created with a protocol, `"MIDI 1.0"`
@@ -164,7 +171,8 @@ pub enum LiveError {
     },
     /// There are no MIDI sources at all.
     NoSources,
-    /// A source was found but would not connect.
+    /// Sources were found, none would connect, and there is nothing else to
+    /// play through. This is the first of them.
     Connect { name: String, status: i32 },
 }
 
@@ -341,6 +349,7 @@ fn open_with_fallible_sink(
                     _virtual_destination: virtual_destination,
                     _slew: slew,
                     connected: Vec::new(),
+                    refused: Vec::new(),
                     protocol,
                     virtual_destination_name,
                 })
@@ -348,22 +357,19 @@ fn open_with_fallible_sink(
         });
     }
 
-    let mut connected = Vec::new();
     let mut port = port;
-    for (name, source) in wanted {
-        let status = match &mut port {
-            Port::Ump(p) => p.connect_source(source, ()),
-            Port::Bytes(p) => p.connect_source(source),
-        };
-        match status {
-            Ok(()) => connected.push(name.clone()),
-            Err(status) => {
-                return Err(LiveError::Connect {
-                    name: name.clone(),
-                    status,
-                })
-            }
-        }
+    let (connected, refused) = connect_each(wanted, |source| match &mut port {
+        Port::Ump(p) => p.connect_source(source, ()),
+        Port::Bytes(p) => p.connect_source(source),
+    });
+    // As above: the virtual destination is enough to go on with, except in
+    // place of a source that was asked for by name.
+    let needed = selector.is_some() || virtual_destination.is_none();
+    if let (true, true, Some((name, status))) = (connected.is_empty(), needed, refused.first()) {
+        return Err(LiveError::Connect {
+            name: name.clone(),
+            status: *status,
+        });
     }
 
     Ok(LiveInput {
@@ -372,7 +378,42 @@ fn open_with_fallible_sink(
         _virtual_destination: virtual_destination,
         _slew: slew,
         connected,
+        refused,
         protocol,
         virtual_destination_name,
     })
+}
+
+/// Connects every source it can: one that refuses — a device in exclusive use,
+/// or unplugged since it was listed — does not silence the others.
+fn connect_each<'a, S: 'a>(
+    sources: impl IntoIterator<Item = &'a (String, S)>,
+    mut connect: impl FnMut(&S) -> Result<(), i32>,
+) -> (Vec<String>, Vec<(String, i32)>) {
+    let (mut connected, mut refused) = (Vec::new(), Vec::new());
+    for (name, source) in sources {
+        match connect(source) {
+            Ok(()) => connected.push(name.clone()),
+            Err(status) => refused.push((name.clone(), status)),
+        }
+    }
+    (connected, refused)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Core MIDI cannot be made to refuse a source on demand, so the refusal is
+    /// played by a closure.
+    #[test]
+    fn a_source_that_will_not_connect_leaves_the_others_playing() {
+        let sources = [("a", 0), ("b", -10830), ("c", 0)].map(|(n, s)| (n.to_string(), s));
+        let (connected, refused) = connect_each(&sources, |&status| match status {
+            0 => Ok(()),
+            status => Err(status),
+        });
+        assert_eq!(connected, ["a", "c"]);
+        assert_eq!(refused, [("b".to_string(), -10830)]);
+    }
 }
