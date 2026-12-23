@@ -298,21 +298,56 @@ func the_new_piano_starts_with_an_empty_queue() throws {
 
 /// Stops a render in the middle: the time stamp it is given is in a page that
 /// cannot be read until `during` has run. The render block reads the time after
-/// it has its engine and before it plays what was posted.
-var renderStopped = DispatchSemaphore(value: 0)
-var renderMayGoOn = DispatchSemaphore(value: 0)
+/// it has its engine and before it plays what was posted. A signal handler may
+/// call little else than `read` and `write`, hence the pipes; a fault anywhere
+/// but in that page is a real one and ends the process.
+var stampPage: UInt = 0
+var stampPageEnd: UInt = 0
+var renderStopped: (read: Int32, write: Int32) = (-1, -1)
+var renderMayGoOn: (read: Int32, write: Int32) = (-1, -1)
+func makePipe() -> (read: Int32, write: Int32) {
+    var ends: [Int32] = [-1, -1]
+    precondition(pipe(&ends) == 0)
+    return (ends[0], ends[1])
+}
 func interrupt(_ player: Player, during: () -> Void) -> Float {
     let size = Int(getpagesize())
     let page = mmap(nil, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)!
     defer { munmap(page, size) }
     let stamp = page.bindMemory(to: AudioTimeStamp.self, capacity: 1)
     stamp.pointee = player.stamp
-    let handler: @convention(c) (Int32) -> Void = { _ in
-        renderStopped.signal()
-        renderMayGoOn.wait()
+    (stampPage, stampPageEnd) = (UInt(bitPattern: page), UInt(bitPattern: page) + UInt(size))
+    (renderStopped, renderMayGoOn) = (makePipe(), makePipe())
+    defer {
+        for end in [renderStopped, renderMayGoOn] {
+            close(end.read)
+            close(end.write)
+        }
     }
-    let previous = [SIGBUS, SIGSEGV].map { ($0, signal($0, handler)) }
-    defer { for (number, action) in previous { signal(number, action) } }
+    var action = sigaction()
+    action.sa_flags = SA_SIGINFO
+    action.__sigaction_u.__sa_sigaction = { number, info, _ in
+        let address = UInt(bitPattern: info!.pointee.si_addr)
+        guard address >= stampPage, address < stampPageEnd else {
+            // It faults again on return.
+            signal(number, SIG_DFL)
+            return
+        }
+        var byte: UInt8 = 0
+        write(renderStopped.write, &byte, 1)
+        read(renderMayGoOn.read, &byte, 1)
+    }
+    let previous = [SIGBUS, SIGSEGV].map { number in
+        var old = sigaction()
+        sigaction(number, &action, &old)
+        return (number, old)
+    }
+    defer {
+        for (number, old) in previous {
+            var old = old
+            sigaction(number, &old, nil)
+        }
+    }
     mprotect(page, size, PROT_NONE)
     var peak: Float = 0
     let done = DispatchSemaphore(value: 0)
@@ -320,10 +355,11 @@ func interrupt(_ player: Player, during: () -> Void) -> Float {
         peak = player.render(at: stamp)
         done.signal()
     }.start()
-    renderStopped.wait()
+    var byte: UInt8 = 0
+    read(renderStopped.read, &byte, 1)
     during()
     mprotect(page, size, PROT_READ)
-    renderMayGoOn.signal()
+    write(renderMayGoOn.write, &byte, 1)
     done.wait()
     return peak
 }
@@ -1340,13 +1376,21 @@ if let name = CommandLine.arguments.dropFirst().first {
     do { try test.1() } catch { check(false, "threw \(error)") }
     exit(failures == 0 ? 0 : 1)
 }
+/// The slowest test takes 50 s here, on a busy machine.
+let deadline: TimeInterval = 600
 var failed: [String] = []
 for (name, _) in tests {
     print("  \(name)")
     let child = Process()
     child.executableURL = Bundle.main.executableURL
     child.arguments = [name]
+    let ended = DispatchSemaphore(value: 0)
+    child.terminationHandler = { _ in ended.signal() }
     try child.run()
+    if ended.wait(timeout: .now() + deadline) == .timedOut {
+        print("    FAIL  not finished after \(Int(deadline)) s")
+        kill(child.processIdentifier, SIGKILL)
+    }
     child.waitUntilExit()
     if child.terminationStatus != 0 || child.terminationReason != .exit {
         if child.terminationReason != .exit {
