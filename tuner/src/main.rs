@@ -26,7 +26,7 @@ use std::time::Instant;
 use rayon::prelude::*;
 
 use piano_tuner::estimate::decay::{DecayConfig, DecayCurve};
-use piano_tuner::estimate::directivity::{balance_drift, pan_spread_for_drift, DirectivityConfig};
+use piano_tuner::estimate::directivity::{balance_drift, DirectivityConfig};
 use piano_tuner::estimate::hammer::HammerConfig;
 use piano_tuner::estimate::noise::{
     fit_noise_screened, NoiseConfig, NoiseScreening, MAX_MECHANISM_LEVEL_DB,
@@ -526,7 +526,7 @@ fn survey(args: &[String]) -> Result<()> {
 
     let spread_config = SpreadConfig::default();
     report_spread(&survey, &base, &spread_config);
-    let pan_spread = report_directivity(&library, &options.config);
+    report_directivity(&library, &options.config);
     let noise = report_mechanism(&library, &base);
 
     let hammers = report_hammer(&survey, &base, options.config.worker_count())?;
@@ -588,9 +588,6 @@ fn survey(args: &[String]) -> Result<()> {
     // engine warned about it on every load (item 324). The measurement is worth
     // printing: it is the recordings' own drift, and it is what
     // `tuner/tests/calibration.rs` still closes the construction against.
-    if let Some(pan_spread) = pan_spread.filter(|s| *s > 0.0) {
-        builder = builder.pan_spread(pan_spread as f32);
-    }
     if let Some((noise, _)) = noise {
         builder = builder.noise(noise);
     }
@@ -817,8 +814,8 @@ pub fn print_mechanism(
     );
 }
 
-/// How far each note's stereo balance travels while it decays, and the
-/// `voicing.polarization_pan_spread` that reproduces it.
+/// How far each note's stereo balance travels while it decays. Printed and not
+/// written: `voicing.polarization_pan_spread` is retired (`DECISIONS.md` 487).
 ///
 /// The loudest layer of every sampled key, in stereo — which is the one thing
 /// in the survey that cannot come from the trajectory cache, because the cache
@@ -826,7 +823,7 @@ pub fn print_mechanism(
 /// of how the instrument radiates, and `docs/history/TUNING_REPORT.md` §5 measured it on the
 /// loudest layer for the same reason (a soft note's high partials are in the
 /// floor by 2 s and the floor has a balance of its own).
-fn report_directivity(library: &piano_tuner::SampleLibrary, config: &SurveyConfig) -> Option<f64> {
+fn report_directivity(library: &piano_tuner::SampleLibrary, config: &SurveyConfig) {
     let directivity = DirectivityConfig::default();
     println!("\n key   partials   drift 0.3->2s");
     let mut drifts: Vec<f64> = Vec::new();
@@ -862,21 +859,11 @@ fn report_directivity(library: &piano_tuner::SampleLibrary, config: &SurveyConfi
         }
     }
     if drifts.is_empty() {
-        return None;
+        return;
     }
     drifts.sort_by(f64::total_cmp);
     let median = drifts[drifts.len() / 2];
-    let spread = pan_spread_for_drift(median);
-    println!(
-        "\nstereo drift: {median:.2} dB median over {} keys -> polarization_pan_spread {spread:.3}{}",
-        drifts.len(),
-        if spread >= piano_tuner::estimate::directivity::MAX_PAN_SPREAD {
-            " (the engine's ceiling; the instrument drifts further than it can reach)"
-        } else {
-            ""
-        }
-    );
-    Some(spread)
+    println!("\nstereo drift: {median:.2} dB median over {} keys", drifts.len());
 }
 
 /// The felt fit, note by note, each number with its standard error, which knows

@@ -47,7 +47,6 @@ the one-line summaries below are only an index.
 | `key_probe` | One key struck alone with one fitted table removed at a time — what in the preset is responsible for a key the compass flags. |
 | `top_octave` | Where the top octave's notes end and what ends them (`DECISIONS.md` 275-276). |
 | `analysis_render` | The 65-WAV audio-quality corpus behind `DECISIONS.md` 46's independent audit — T60 holds, velocity ladders, a compass sweep, pedal and halo phrases, headroom chords. |
-| `drift_line` | The line `estimate::directivity` inverts `voicing.polarization_pan_spread` through, measured on the engine as it stands. |
 | `tail_seam` | Where a note's 0.5-2.0 s brightness comes from, partial by partial, engine against the recording of the same key — the instrument behind `DECISIONS.md` 334-336. |
 | `line_noise` | Which of the engine's two mechanism events the melody render's noise is, both measured whole by silencing them one at a time, and the sampler's own lead-in at the recorded keys — `DECISIONS.md` 338-339. |
 | `stereo_channels` | What the three listening complaints about `renders/stereo/` had in common: the pair geometry exonerated, the side lift convicted, per channel and per note — `DECISIONS.md` 392. |

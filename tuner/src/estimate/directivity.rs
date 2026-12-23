@@ -27,48 +27,15 @@
 //! and compresses every balance towards the middle), and on how far apart the
 //! two polarizations' decay rates are — three things the engine already knows
 //! and this crate would have to mirror to predict. So the relation is
-//! *measured* instead, on the engine, over the same eight keys and the same two
-//! times: it is a straight line in `s` to within a tenth of a dB, and
-//! [`DRIFT_PER_SPREAD_DB`] and [`DRIFT_AT_ZERO_DB`] are its slope and
-//! intercept. `tuner/tests/calibration.rs` is where that claim is checked
-//! against the engine rather than asserted.
+//! *measured* instead, on the engine, at the same two times and key by key
+//! ([`KeyDriftLine`]). One line for the whole compass, whose constants were
+//! measured on the soundboard that `DECISIONS.md` 675 removed, went with it.
+//! The field itself is retired (487) and nothing writes a spread today.
 
 use crate::error::Result;
 use crate::pipeline::{track_refined, NoteConfig};
 use crate::residual::{frame_spectrum, partial_levels};
 use crate::trajectory::InharmonicModel;
-
-/// Median drift, in dB, that the engine's own renders show per unit of
-/// `voicing.polarization_pan_spread`. Measured over keys 21, 33, 45, 57, 60,
-/// 72, 84 and 96 at velocity 90 by `forensics/src/bin/drift_line.rs`, at five
-/// spreads from 0 to the ceiling: **0.739, 1.356, 2.441, 2.913, 3.963 dB**,
-/// a straight line to within 0.170 dB.
-///
-/// **On `presets/default.toml`, and it cannot be measured on
-/// `presets/salamander-c5.toml`** as this line used to claim: that preset
-/// carries a per-key `notes.pan_spread` table, which overrides the global
-/// parameter, so the sweep is exactly flat — slope 0.000 at every spread. The
-/// old value 8.3 is close to right for the wrong reason
-/// (`DECISIONS.md` 279).
-///
-/// **And it is the finished chain that has this slope.** With the soundboard's
-/// diffuse path removed the same sweep runs **15.84** dB per unit, because the
-/// board is not panned at all and compresses every balance toward the middle —
-/// the header above says so and the number is now measured. A gate that renders
-/// at `board_mix = 0` is checking this constant on a different instrument.
-pub const DRIFT_PER_SPREAD_DB: f64 = 8.0;
-
-/// Median drift the same measurement returns at a spread of zero: not zero,
-/// because a note's partials do not all decay at the same rate and the diffuse
-/// field is not a constant either. Subtracted before the inversion, so a
-/// recording that drifts no more than the engine already does asks for no
-/// spread at all.
-///
-/// 0.68 dB, the intercept of the same eight-key fit. It read 0.32 while the
-/// slope read 8.3, and the pair was taken with the board out of the chain,
-/// where the intercept really is near zero (-0.23) — put the board back and an
-/// unspread instrument drifts two thirds of a decibel on its own.
-pub const DRIFT_AT_ZERO_DB: f64 = 0.68;
 
 /// The engine's ceiling on the parameter (`soundboard::MAX_PAN_SPREAD`).
 pub const MAX_PAN_SPREAD: f64 = 0.4;
@@ -194,25 +161,10 @@ pub fn balance_drift(
     })
 }
 
-/// The `voicing.polarization_pan_spread` whose renders drift as far as a
-/// recording that drifted `measured_db`.
-///
-/// Clamped to the engine's own range at both ends: a recording that moves no
-/// more than the engine's own partials already do asks for nothing, and one
-/// that moves further than the ceiling can reach gets the ceiling — which is
-/// what Salamander does, and is reported rather than hidden.
-pub fn pan_spread_for_drift(measured_db: f64) -> f64 {
-    if !measured_db.is_finite() {
-        return 0.0;
-    }
-    ((measured_db - DRIFT_AT_ZERO_DB) / DRIFT_PER_SPREAD_DB).clamp(0.0, MAX_PAN_SPREAD)
-}
-
 /// The line one key's drift follows against the spread, measured on the engine
-/// at two spreads rather than assumed from the compass-wide constants.
+/// at two spreads.
 ///
-/// [`DRIFT_PER_SPREAD_DB`] is one number for the whole instrument, and the
-/// instrument does not have one: at the ceiling the engine's own renders drift
+/// The instrument has no one line for all its keys: at the ceiling the engine's own renders drift
 /// 0.24 dB at A0, 1.26 at A2, 3.33 at C4, 8.67 at C5 and 5.59 at C7
 /// (`docs/history/TUNING_REPORT.md` §5, Milestone A update) against the recordings' 1.24,
 /// 4.73, 3.96, 5.33 and 5.85. A spread fitted to the compass median therefore
@@ -256,7 +208,7 @@ impl KeyDriftLine {
 }
 
 /// Slope, in dB of drift per unit of spread, below which a key's line carries
-/// no information. A tenth of the compass-wide [`DRIFT_PER_SPREAD_DB`]: below
+/// no information. A tenth of the compass's median slope when it was set: below
 /// that, a 1 dB error in the measured drift moves the answer by more than the
 /// whole range of the parameter.
 pub const MIN_USABLE_SLOPE: f64 = 0.83;
@@ -298,25 +250,9 @@ pub fn pan_spread_table(measured: &[(u8, f64)], lines: &[KeyDriftLine]) -> Resul
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_recording_that_drifts_no_more_than_the_engine_asks_for_no_spread() {
-        assert_eq!(pan_spread_for_drift(0.0), 0.0);
-        assert_eq!(pan_spread_for_drift(DRIFT_AT_ZERO_DB), 0.0);
-        assert_eq!(pan_spread_for_drift(f64::NAN), 0.0);
-    }
-
-    #[test]
-    fn the_inversion_is_the_measured_line_and_stops_at_the_engines_ceiling() {
-        // The middle of the line, to the resolution the constants carry.
-        let spread =
-            pan_spread_for_drift(DRIFT_AT_ZERO_DB + 0.5 * MAX_PAN_SPREAD * DRIFT_PER_SPREAD_DB);
-        assert!((spread - 0.5 * MAX_PAN_SPREAD).abs() < 1e-12, "{spread}");
-        assert_eq!(pan_spread_for_drift(100.0), MAX_PAN_SPREAD);
-    }
-
-    /// The per-key inversion is the per-key line, and the compass-wide
-    /// constant is not: at C5 the engine moves twice as far per unit of spread
-    /// as the median key, so the same recorded drift asks for half the spread.
+    /// The per-key inversion is the per-key line: at C5 the engine moves twice as
+    /// far per unit of spread as the median key, so the same recorded drift asks
+    /// for half the spread.
     #[test]
     fn a_key_is_inverted_on_its_own_line_and_not_on_the_compass_median() {
         // The Milestone A columns of `docs/history/TUNING_REPORT.md` §5, as lines.
@@ -330,9 +266,7 @@ mod tests {
             at_zero_db: 0.32,
             at_ceiling_db: 1.26,
         };
-        // C5's recording drifts 5.33 dB. The compass line says 0.40 — the
-        // ceiling — and C5's own line says 0.24.
-        assert!((pan_spread_for_drift(5.33) - MAX_PAN_SPREAD).abs() < 1.0e-12);
+        // C5's recording drifts 5.33 dB, and C5's own line says 0.24.
         let own = c5.spread_for(5.33);
         assert!((own - 0.240).abs() < 0.005, "{own}");
         // A2's recording drifts 4.73 dB, which its own line cannot reach at

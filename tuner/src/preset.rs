@@ -2330,7 +2330,6 @@ pub struct PresetBuilder {
     notes: Vec<NoteEstimate>,
     polarization: Option<PolarizationSplit>,
     velocity_map: Option<VelocityMap>,
-    pan_spread: Option<f32>,
     noise: Option<NoiseTables>,
     partial_gains: Option<Vec<Vec<f32>>>,
     partial_sigma_scale: Option<Vec<Vec<f32>>>,
@@ -2347,7 +2346,6 @@ impl PresetBuilder {
             notes: Vec::new(),
             polarization: None,
             velocity_map: None,
-            pan_spread: None,
             noise: None,
             partial_gains: None,
             partial_sigma_scale: None,
@@ -2381,16 +2379,6 @@ impl PresetBuilder {
 
     pub fn velocity_map(mut self, map: VelocityMap) -> Self {
         self.velocity_map = Some(map);
-        self
-    }
-
-    /// How far apart the two polarizations are panned. Not estimated by stage
-    /// 1: what a recording shows is the *drift* of one note's balance
-    /// ([`residual::stereo_balance`](crate::residual::stereo_balance)), and
-    /// turning that into a pan displacement needs the microphone geometry the
-    /// recording does not carry.
-    pub fn pan_spread(mut self, spread: f32) -> Self {
-        self.pan_spread = Some(spread);
         self
     }
 
@@ -2584,9 +2572,6 @@ impl PresetBuilder {
         if let Some(map) = self.velocity_map {
             preset.hammer.velocity_curve =
                 VelocityCurve::uniform(map.velocity_min as f32, map.velocity_max as f32);
-        }
-        if let Some(spread) = self.pan_spread {
-            preset.voicing.polarization_pan_spread = spread;
         }
         if let Some(noise) = &self.noise {
             preset.noise = noise.clone();
@@ -3904,7 +3889,6 @@ mod tests {
                 contact_width: Some(0.012),
                 ..NoteEstimate::new(72)
             })
-            .pan_spread(0.22)
             .noise(NoiseTables {
                 key_off: EventNoise {
                     centroid_hz: 205.0,
@@ -3926,7 +3910,8 @@ mod tests {
         let between = preset.notes.contact_width[key_index(54).unwrap()];
         assert!(between > 0.012 && between < 0.018, "{between}");
         assert_eq!(preset.notes.contact_width[key_index(21).unwrap()], 0.018);
-        assert_eq!(preset.voicing.polarization_pan_spread, 0.22);
+        // Retired (`DECISIONS.md` 487): a survey leaves it alone.
+        assert_eq!(preset.voicing.polarization_pan_spread, 0.0);
         assert_eq!(preset.noise.key_off.centroid_hz, 205.0);
         // ... and a preset the engine will play.
         assert!(piano_emulator::Preset::from_toml(&preset.to_toml()).is_ok());

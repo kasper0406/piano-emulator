@@ -564,8 +564,7 @@ const BIWEIGHT_CUT: f64 = 4.685;
 /// item 462 put under `Knob::ModalHi` to keep a fit away from that wall is
 /// removed by this constant being honest rather than by widening a tolerance.
 ///
-/// This is `estimate::directivity::DRIFT_PER_SPREAD_DB`'s pattern exactly: what
-/// a parameter does to the engine's output is *measured* on the engine rather
+/// What a parameter does to the engine's output is *measured* on the engine rather
 /// than predicted from a model of it, encoded as one constant, and re-checked
 /// against the engine by a test that fails when the constant stops being true.
 /// The stronger version item 465 leaves for a successor is to replace the
