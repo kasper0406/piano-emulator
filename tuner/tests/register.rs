@@ -270,7 +270,7 @@ const BODY_AT_THE_FIT: [(Register, f64); 2] = [(Register::Tenor, 2.89), (Registe
 /// FDN-invariance of the shipped `open_plate_v1` radiator.
 ///
 /// The `open_plate_v1` soundboard is a finite 42.7 ms pure-acoustic radiator
-/// with no legacy 0.65 s FDN ring-out tail, so `fdn_t60_lf` is inactive on
+/// with no legacy 0.65 s FDN ring-out tail (what follows it is `body_modes`), so `fdn_t60_lf` is inactive on
 /// the shipped preset. Accordingly:
 /// 1. On the matched legacy FDN fixture (`open_plate = None`, `board_mix = 0.35`,
 ///    `shelf_gain_db = -4.0`), the fitted `fdn_t60_lf = 0.65` still holds the
@@ -346,7 +346,7 @@ fn the_fitted_board_decay_holds_the_body_band_closer_than_the_old_one() {
 }
 
 #[test]
-#[ignore = "DECISIONS.md 538/541 known gap: the share of the band under the note at 200-500 ms reads about -5.5 dB in the treble against a bar of 1.4 and -2.5 in the tenor against 1.4 on the shipped preset, per channel (DECISIONS.md 571; -5.9 and -3.9 on the fold-down it was first read on). fdn_t60_lf 0.8 s reads this column closed, but only by averaging a 31-125 Hz still short with a 125-250 Hz 9 dB over; the residual is the shape of the board's low band. Run with --ignored --release to read the current distance"]
+#[ignore = "DECISIONS.md 538/541 known gap: on the shipped preset the share of the band under the note at 200-500 ms reads -4.8 dB in the tenor and -5.5 in the treble against bars of 1.4 (DECISIONS.md 660; -51 and -93 before the body modes rang on beside the open plate). The recording's share includes its room and floor. Run with --ignored --release to read the current distance"]
 fn the_body_band_under_the_note_is_inside_its_bar() {
     let Some(board) = shipped() else {
         panic!("data/salamander is missing: run data/fetch_salamander.sh");

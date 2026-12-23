@@ -98,7 +98,14 @@ impl MechanismCalibration {
         // Build one board and reset it between probes rather than rebuilding
         // ~89 identical soundboards (which dominates preset-load latency on
         // partitioned-FIR boards).
-        let mut board = Soundboard::new(&preset.soundboard);
+        //
+        // The body's ring after the blow is left out: the action is quoted against the
+        // strike, not against how long the case rings.
+        let mut voicing = preset.soundboard.clone();
+        if voicing.open_plate.is_some() {
+            voicing.body_mix = 0.0;
+        }
+        let mut board = Soundboard::new(&voicing);
         let mut strike_peak = [0.0f32; ANCHOR_KEYS.len()];
         for (slot, &key) in strike_peak.iter_mut().zip(&ANCHOR_KEYS) {
             *slot = strike_output_peak(preset, shapes, key, &mut board, true);

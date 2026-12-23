@@ -799,6 +799,10 @@ impl Voice {
             // *direction* changing, and `PianoString::set_una_corda` swaps
             // the gain table the note-on selected.
             self.hammer.add_pulse(self.string.excitation_mut(), 0, 1.0);
+            // The pulse is one string's share; the body takes the whole blow.
+            if let Some(blow) = board.blow_mut() {
+                self.hammer.add_pulse(blow, 0, self.hammer.params().strings);
+            }
             self.hammer.advance(BLOCK);
         }
 
