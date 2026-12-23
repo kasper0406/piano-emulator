@@ -103,7 +103,8 @@
 
 use crate::modal::ModalBank;
 use crate::preset::{
-    FalseBeat, StrikeDirection, UnisonField, Voicing, MAX_SHARE_TILT, NOMINAL_STRIKE_VELOCITY,
+    max_false_beat_hz, FalseBeat, StrikeDirection, UnisonField, Voicing, MAX_SHARE_TILT,
+    NOMINAL_STRIKE_VELOCITY,
 };
 use crate::resonance::BridgeFilter;
 use crate::types::{
@@ -971,8 +972,15 @@ fn partial_modes(
         let mut plane_omegas = omegas;
         if horizontal {
             if let Some(fb) = split {
+                // This plane decays slower, so the companion ends up carrying
+                // the partial. What is bounded is therefore where it sounds:
+                // the string's own detuning, the bridge's pull and the split.
+                let tau = f64::from(std::f32::consts::TAU);
+                let hz = params.partial_freq(k);
+                let unsplit = plane_omegas[SPLIT_STRING] - c.im;
+                let highest = tau * f64::from(hz + max_false_beat_hz(hz));
                 plane_omegas[SPLIT_STRING] +=
-                    f64::from(std::f32::consts::TAU) * f64::from(fb.hz);
+                    (tau * f64::from(fb.hz)).min((highest - unsplit).max(0.0));
             }
         }
         let found = block_solve(&plane_omegas[..n], sigma_int, c, &mut block);

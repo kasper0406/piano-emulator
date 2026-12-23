@@ -899,8 +899,24 @@ pub struct FalseBeat {
 pub const MAX_FALSE_BEATS_PER_KEY: usize = 8;
 pub const MIN_FALSE_BEAT_HZ: f32 = 0.2;
 pub const MAX_FALSE_BEAT_HZ: f32 = 3.0;
+/// Furthest over its partial a companion sounds, in cents. 3.0 Hz is 162 cents
+/// of B0, which is a second pitch; 90 % of the companions in the Knight's and
+/// the Yamaha's recordings are within 10 cents (`DECISIONS.md` 625).
+///
+/// A row over it is **played at the bound, not refused**: presets written before
+/// the bound carry such rows and still have to load.
+///
+/// It bounds the split string, not every mode the split drives: with a group far
+/// more lossy and more detuned than any shipped one, a sibling can still end the
+/// partial sharp, 40 dB down.
+pub const MAX_FALSE_BEAT_CENTS: f32 = 10.0;
 pub const MIN_FALSE_BEAT_DB: f32 = -40.0;
 pub const MAX_FALSE_BEAT_DB: f32 = 0.0;
+
+/// Furthest over a partial at `partial_hz` its companion sounds, in hertz.
+pub fn max_false_beat_hz(partial_hz: f32) -> f32 {
+    partial_hz * ((MAX_FALSE_BEAT_CENTS / 1200.0).exp2() - 1.0)
+}
 
 /// One point of the damper's frequency response.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
