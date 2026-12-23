@@ -1049,9 +1049,9 @@ pub struct NoteTexture {
     /// A-weighted, because that is what makes a level comparable *across* keys
     /// at all: 261.6 Hz and 392.0 Hz are 2.3 dB apart on that curve before
     /// anything about the piano is considered, so an unweighted column would
-    /// read the tune's own melodic shape as a defect. Mono, because
-    /// `DECISIONS.md` 417 and 451 forbid solving a level in the pair — the
-    /// fold-down is where a per-key gain has to be right.
+    /// read the tune's own melodic shape as a defect. Per channel, where the
+    /// level stage solves a per-key gain (`DECISIONS.md` 571, 671): the fold-down
+    /// of a spaced pair loses partials that both channels carry.
     ///
     /// Its verdict is on the **seam** and not on the median: see
     /// [`METRIC_IS_SEAM`].

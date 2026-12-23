@@ -367,9 +367,10 @@ fn una_corda_is_softer_without_a_step_at_the_string_breaks() {
                 println!("{name} key {key} vel {vel}: a string more {full:+.2} dB, una corda {una:+.2}");
                 // Each break against its own normal strike. The hammer goes from
                 // one string met to two where the normal one goes from two to
-                // three, which is the larger step, and that is what the margin is.
+                // three, which is the larger step, and that is what the margin is:
+                // 6.0 - 3.5 dB for strings in phase, 3.0 - 1.8 for strings that are not.
                 assert!(
-                    una > -1.0 && una < full.max(0.0) + 2.0,
+                    una > -1.0 && una < full.max(0.0) + 2.5,
                     "{name}, vel {vel}: at key {key} the unison gains a string: {full:+.1} dB, \
                      and {una:+.1} under una corda"
                 );
