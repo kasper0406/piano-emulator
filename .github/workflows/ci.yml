@@ -51,21 +51,12 @@ jobs:
       - name: Tuner, level and calibration
         if: matrix.part == 'tuner-levels'
         run: cargo test --release --locked --no-fail-fast -p piano-tuner --test level --test calibration
-      # Asks cargo for the test files, so a new one is run without being named here.
+      # Takes those two away and lets cargo find the rest, so nothing new is missed.
       - name: Tuner, everything else
         if: matrix.part == 'tuner-rest'
-        shell: bash
         run: |
-          names=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '
-            .packages[] | select(.name == "piano-tuner") | .targets[]
-            | select(.kind == ["test"]) | .name
-            | select(. != "level" and . != "calibration")')
-          tests=()
-          for name in $names; do tests+=(--test "$name"); done
-          status=0
-          cargo test --release --locked --no-fail-fast -p piano-tuner --lib --bins "${tests[@]}" || status=$?
-          cargo test --release --locked --no-fail-fast -p piano-tuner --doc || status=$?
-          exit "$status"
+          rm tuner/tests/level.rs tuner/tests/calibration.rs
+          cargo test --release --locked --no-fail-fast -p piano-tuner
       - name: forensics still builds
         if: matrix.part == 'engine'
         run: cargo check --release --locked -p forensics --all-targets
