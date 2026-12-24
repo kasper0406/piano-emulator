@@ -356,7 +356,9 @@ measures. On a measured preset run `retune` afterwards: these move how loud a ke
 
 What the recordings cannot say is inherited from the base preset and stays through a refit: strike position,
 hammer, string impedance, the rest of the board. It is the instrument's physics, not its voicing: change it and
-everything fitted on it has to be fitted again.
+everything fitted on it has to be fitted again. So the recipe above, which starts from `default`, is a fresh fit of the
+same piano and not the shipped file again: that one carries other inherited values (its `plate_mix`, `lf_radiation_hz` and
+`felt_hysteresis`, among others).
 
 Everything else is measured or fitted, and a value put in by hand is lost at the next fit: tuning, decay and
 unisons by `survey`; the duplex, the halo and the pan by `sympathetic`; the partials' gains and beats by

@@ -71,8 +71,8 @@ pub fn set(
 }
 
 /// Each of the two is read with the other in place, the ring a little and the
-/// width a lot, so they are set in turn until the ring stays where it is. The
-/// gates judge a pair that never does.
+/// width a lot, so they are set in turn until the ring stays where it is. A pair
+/// that never does is named, and left to the gates.
 fn settle(
     preset: &mut Preset,
     mix: impl Fn(&Preset) -> Result<f32, String>,
@@ -83,10 +83,11 @@ fn settle(
         preset.soundboard.open_plate.stereo_width = width(preset)?;
         let again = mix(preset)?;
         if again == preset.soundboard.body_mix {
-            break;
+            return Ok(());
         }
         preset.soundboard.body_mix = again;
     }
+    println!("the ring and the width have not settled after {ROUNDS} rounds: the last pair is kept");
     Ok(())
 }
 
@@ -192,19 +193,28 @@ fn stereo_width(
                 steps.extend(image::tune_steps_db(&so_wide));
             }
             let chord = image::chord(&so_wide).side_db;
-            let holds = [
-                image::sides_are_even(&sides),
-                partners.is_empty() || image::tune_faults(&steps).is_empty(),
-                own <= piano,
-                chord < widest_chord,
-                melody.is_none_or(|sfz| melody::place_faults(name, &so_wide, sfz).is_empty()),
-            ];
-            let row = format!(
-                "  {width:.2}: sides even {}, tune still {}, median {own:+.1} dB {}, chord \
-                 {chord:+.1} dB {}, melody in place {}",
-                holds[0], holds[1], holds[2], holds[3], holds[4]
-            );
-            (row, holds == [true; 5])
+            let mut faults = image::side_step_faults(&sides);
+            if !partners.is_empty() {
+                faults.extend(image::tune_faults(&steps));
+            }
+            if !(own <= piano) {
+                faults.push(format!("the median side is over the recordings' {piano:+.1} dB"));
+            }
+            if !(chord < widest_chord) {
+                faults.push(format!("the chord is not under {widest_chord:+.1} dB"));
+            }
+            if let Some(sfz) = melody {
+                // The column's name and its amounts; the note table under them stays out.
+                faults.extend(melody::place_faults(name, &so_wide, sfz).iter().map(|fault| {
+                    let head: Vec<&str> = fault.lines().take(2).flat_map(str::split_whitespace).collect();
+                    head.join(" ")
+                }));
+            }
+            let what = if faults.is_empty() { "holds".into() } else { faults.join("; ") };
+            (
+                format!("  {width:.2}: median {own:+.1} dB, chord {chord:+.1} dB: {what}"),
+                faults.is_empty(),
+            )
         })
         .collect();
     let widest = first_with_margin(&rows.iter().map(|row| row.1).collect::<Vec<_>>());

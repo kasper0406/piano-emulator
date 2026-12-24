@@ -229,7 +229,7 @@ fn salamanders_own_mechanism_is_written_bit_identically() {
     let (fitted, screening) = fit_noise_screened(&measurements, &base.noise, &config);
 
     // Every reading passes, and none of them is close to the gate: the
-    // hottest of the 88 key-off recordings is -24.64 dB.
+    // hottest of the 88 key-off recordings is -26.33 dB.
     assert!(screening.refused().is_empty(), "{screening:?}");
     assert_eq!(screening.key_off.kept, screening.key_off.read);
     assert_eq!(screening.key_off.read, 88);

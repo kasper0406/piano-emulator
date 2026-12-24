@@ -224,9 +224,14 @@ pub fn sides_db(preset: &Preset) -> Vec<f64> {
     line(preset, SIDE_KEYS, 80).iter().map(|[l, r]| side_db(l, r)).collect()
 }
 
-/// Whether side over mid steps by no more than the bar over a minor third and over a semitone.
-pub fn sides_are_even(sides_db: &[f64]) -> bool {
-    step(sides_db, 3) <= SIDE_STEP_DB && step(sides_db, 1) <= SIDE_STEP_DB
+/// Side over mid steps by no more than the bar over a minor third and over a semitone.
+pub fn side_step_faults(sides_db: &[f64]) -> Vec<String> {
+    [(3, "a minor third"), (1, "a semitone")]
+        .into_iter()
+        .map(|(semitones, what)| (step(sides_db, semitones), what))
+        .filter(|(db, _)| !(*db <= SIDE_STEP_DB))
+        .map(|(db, what)| format!("side over mid steps {db:.1} dB over {what}, bar {SIDE_STEP_DB}"))
+        .collect()
 }
 
 pub fn faults(name: &str, preset: &Preset) -> Vec<String> {

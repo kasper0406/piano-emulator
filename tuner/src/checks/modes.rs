@@ -60,7 +60,8 @@ pub fn cells_over_the_bar(name: &str, preset: &Preset) -> Vec<String> {
                 let (cents, t) = worst_pitch(&string, k);
                 if cents.abs() > BAR_CENTS {
                     over.push(format!(
-                        "{name} key {key} partial {k} velocity {vel}: {cents:+.0} cents at {t:.1} s"
+                        "{name} key {key} partial {k} velocity {vel}: {cents:+.1} cents at {t:.1} s, \
+                         over {BAR_CENTS:.0}"
                     ));
                 }
             }
