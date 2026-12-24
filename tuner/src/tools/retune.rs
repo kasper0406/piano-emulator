@@ -230,10 +230,12 @@ mod tests {
         save_if_sound(&path, &preset, &[]).expect("saves");
         assert_eq!(read(), preset.to_toml());
         // What is refused is kept if that was asked for, and the reason comes first.
-        let aside = dir.join("refused.toml");
+        let aside = beside(&dir.join("new.toml"), "refused");
         assert_eq!(kept("why".into(), &preset, None), "why");
         assert!(kept("why".into(), &preset, Some(&aside)).starts_with("why\n"));
-        assert_eq!(std::fs::read_to_string(&aside).expect("reads"), preset.to_toml());
+        let is = std::fs::read_to_string(dir.join("new.toml.refused")).expect("reads");
+        assert_eq!(is, preset.to_toml());
+        assert!(!dir.join("new.toml").exists());
         assert!(kept("why".into(), &preset, Some(&dir)).starts_with("why\n"));
         std::fs::remove_file(&aside).expect("removes");
         // A directory in the way: the rename fails and nothing is left behind.
@@ -274,7 +276,7 @@ mod tests {
         };
         // Nor is what an earlier run kept written over: it may be the input.
         let out = std::env::temp_dir().join(format!("kept-{}.toml", std::process::id()));
-        let kept = beside(&out, "refused");
+        let kept = std::env::temp_dir().join(format!("kept-{}.toml.refused", std::process::id()));
         std::fs::write(&kept, "old").expect("writes");
         let out = out.display().to_string();
         let args = ["any.sfz", "--preset", "any.toml", "--out", &out, "--keep-refused"];
