@@ -155,13 +155,35 @@ in 2002 at Headroom Recordings, Karlstad, Sweden, in a room of 120 m².
 **What is part of every number estimated from it:**
 
 1. **Struck notes only.** There is no key-off, release or pedal recording, so
-   the action's noise, the duplex segments and the halo are inherited.
+   the action's noise and the halo are inherited, and there are no duplex segments.
 2. **Resampled once, offline, 44 100 → 48 000 Hz**, like the upright, and
    16-bit: a pianissimo's partials above 4 kHz are under the format's floor.
 3. **The close pair only.** In the Decca recordings the loudest layer has been
    turned down: 0.7 dB over the fourth, against 4.0 on the close pair.
 4. **The layers are not normalised** and there is no sign of noise reduction,
    but the onsets are trimmed unevenly and the top octaves' tails are faded.
+
+## `presets/warm-grand.toml` — voiced from salamander-c5
+
+`presets/salamander-c5.toml` with its hammers, microphones, lid and shelf
+changed by hand (`tuner/src/tools/voice.rs`). The strings, tuning, decay and
+texture are still estimates from the **Salamander Grand Piano V3** by
+**Alexander Holm**, **CC BY 3.0** — <https://creativecommons.org/licenses/by/3.0/>
+— as stated above for that preset.
+
+## `presets/felt-upright.toml` — voiced from upright-parlour
+
+`presets/upright-parlour.toml` with its hammers, microphones, radiation and
+mechanism noise changed by hand (`tuner/src/tools/voice.rs`). The strings,
+tuning and decay are still estimates from VCSL's **"Upright Piano, Knight"** by
+**Versilian Studios LLC**, sampled by **Simon Dalzell**, **CC0 1.0**.
+
+## The fortepiano's sources
+
+`presets/fortepiano.toml` is computed from published dimensions and measures no
+recording: string lengths and gauges from M. Latcham's thesis (Edinburgh, 1998,
+<https://era.ed.ac.uk/items/cb79d241-3e72-4e5e-961f-44576d9bfe55>), hammer
+masses and the leather's force from B. Bokiau's (Louvain, 2016).
 
 ---
 

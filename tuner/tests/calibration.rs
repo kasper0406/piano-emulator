@@ -731,6 +731,21 @@ fn the_unison_detuning_comes_back() {
     }
 }
 
+/// The preset's output gain is in the notes, so it has to be in the chain they
+/// are divided by, or the felt fits read newtons that are off by it.
+#[test]
+fn the_output_gain_leaves_the_newtons_alone() {
+    let newtons = |gain_db: f32| {
+        let mut preset = gate_preset();
+        preset.soundboard.output_gain_db = gain_db;
+        let note = render_note(&preset, 60, 80, 0.5);
+        let energy: f64 = note.iter().map(|&x| f64::from(x).powi(2)).sum();
+        energy.sqrt() / MasterChain::measure(&preset).magnitude_at(1000.0)
+    };
+    let error_db = 20.0 * (newtons(-6.0) / newtons(0.0)).log10();
+    assert!(error_db.abs() < 0.01, "the newtons moved by {error_db:.2} dB");
+}
+
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
 fn the_felt_and_the_velocity_map_come_back_from_a_velocity_ladder() {

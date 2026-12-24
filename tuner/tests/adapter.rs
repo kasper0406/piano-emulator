@@ -581,7 +581,7 @@ fn a_provenance_that_is_not_stated_is_not_guessed() {
 /// partial its own key really has.
 #[test]
 fn no_measured_preset_asks_the_engine_to_beat_a_partial_it_does_not_have() {
-    for name in ["concert-grand-d.toml", "upright-parlour.toml"] {
+    for name in ["concert-grand-d.toml", "upright-parlour.toml", "small-grand.toml"] {
         let path = repo().join("presets").join(name);
         assert!(
             path.is_file(),

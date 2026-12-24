@@ -28,7 +28,8 @@ pub struct Piano {
 }
 
 /// The Yamaha C5: the bar for its own preset, and for every preset that is not
-/// a measurement of a piano whose recordings are here.
+/// a measurement of a piano whose recordings are here. `small-grand` too: one key
+/// of its piano, F#6, stands 8.8 dB out, and a bar set by it would hold nothing.
 pub const SALAMANDER: Piano = Piano {
     data: "data/salamander",
     departure_db: 4.55,

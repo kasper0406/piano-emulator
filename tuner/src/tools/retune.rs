@@ -19,7 +19,7 @@
 //! | board | the ring's level, then the plate's width | both against the note as presence leaves it, and in turn until the ring stays: each is read with the other in place |
 //! | ring | each partial's decay | what is left of a held note after 2 to 8 s, which presence does not read and would undo |
 //! | level again | each key's level | the board moves a soft top note by decibels, and a decay changes how much of a note there is |
-//! | segments | `notes.duplex` | the release recordings, then each segment against its note at its *level* |
+//! | segments, where there are release recordings | `notes.duplex` | the release recordings, then each segment against its note at its *level* |
 //! | level, last | each key's level | with the segments gone a note can have lost 2 dB |
 //! | velocity law, where planned | the strike noise's slope | the finished note; it turns about velocity 90, near where the level is read, so it moves no level |
 //!
@@ -109,10 +109,12 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         cells[partial - 1] = scale;
     }
     now = levelled(data, &sfz, Preset::from_toml(&row.to_toml())?)?;
-    let mut row = piano_tuner::preset::Preset::from_toml(&now.to_toml())?;
-    row.notes.duplex = sympathetic::fit_duplex(&library, &row)?;
-    fit::segments::cap_segments(&mut row, &library, &[])?;
-    now = levelled(data, &sfz, Preset::from_toml(&row.to_toml())?)?;
+    if plan.releases {
+        let mut row = piano_tuner::preset::Preset::from_toml(&now.to_toml())?;
+        row.notes.duplex = sympathetic::fit_duplex(&library, &row)?;
+        fit::segments::cap_segments(&mut row, &library, &[])?;
+        now = levelled(data, &sfz, Preset::from_toml(&row.to_toml())?)?;
+    }
     if plan.law {
         now = noise::fit_velocity_law(data, &sfz, &now)?.ok_or("the velocity law did not fit")?;
     }
@@ -132,7 +134,12 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         segments(&was),
         segments(&now),
     );
-    check_and_save(&out, &now, plan, &sfz)?;
+    if let Err(refusal) = check_and_save(&out, &now, plan, &sfz) {
+        // A quarter of an hour's work, for the stages that may still mend it.
+        let refused = out.with_extension("refused.toml");
+        now.save(&refused)?;
+        return Err(format!("{refusal}\nwhat was refused is in {}", refused.display()).into());
+    }
     println!("\nevery check passes: wrote {}", out.display());
     Ok(())
 }

@@ -24,14 +24,18 @@ pub mod segments;
 pub mod tail;
 
 /// Every preset in `presets/`.
-pub const SHIPPED: [&str; 7] = [
+pub const SHIPPED: [&str; 11] = [
     "bright-stage",
     "concert-grand-d",
     "default",
     "felt-intimate",
+    "felt-upright",
+    "fortepiano",
     "salamander-c5",
+    "small-grand",
     "upright-parlour",
     "vintage-honkytonk",
+    "warm-grand",
 ];
 
 fn repo() -> &'static Path {
@@ -53,6 +57,9 @@ pub struct Plan {
     /// Whether `fit --stage presence` closes it again. It continues its own
     /// closure, and on `salamander-c5` a second run puts C4 over a melody bar.
     pub presence: bool,
+    /// Whether the library has the release recordings `notes.duplex` is read off.
+    /// Without them there are no segments, and the stage is not run.
+    pub releases: bool,
     /// Whether the strike's velocity law is fitted on this library: its strike
     /// column reads the piano's room or editing on the other two
     /// (`DECISIONS.md` 528, 674).
@@ -67,12 +74,13 @@ pub struct Plan {
     pub is_salamander: bool,
 }
 
-pub const PLANS: [Plan; 3] = [
+pub const PLANS: [Plan; 4] = [
     Plan {
         name: "salamander-c5",
         library: "salamander/SalamanderGrandPiano-V3+20200602.sfz",
         piano: &level::SALAMANDER,
         presence: false,
+        releases: true,
         law: true,
         // Above A4 few of its recordings outlast the window, and those from C6 up
         // end before the stage can read them (`DECISIONS.md` 683).
@@ -94,6 +102,7 @@ pub const PLANS: [Plan; 3] = [
         library: "vcsl-knight-upright/vcsl-knight-upright.sfz",
         piano: &level::KNIGHT,
         presence: true,
+        releases: true,
         law: false,
         ring: ring::Ring {
             fitted_to: 95,
@@ -110,6 +119,24 @@ pub const PLANS: [Plan; 3] = [
         library: "bitklavier-piano-bar/bitklavier-piano-bar.sfz",
         piano: &level::SALAMANDER,
         presence: true,
+        releases: true,
+        law: false,
+        ring: ring::Ring {
+            fitted_to: 95,
+            recorded_to: 93,
+            fewest: 20,
+            even_to: 95,
+            under_db: 8.0,
+        },
+        decays: &[],
+        is_salamander: false,
+    },
+    Plan {
+        name: "small-grand",
+        library: "headroom-piano/headroom-piano.sfz",
+        piano: &level::SALAMANDER,
+        presence: true,
+        releases: false,
         law: false,
         ring: ring::Ring {
             fitted_to: 95,
@@ -142,7 +169,11 @@ impl Plan {
             .into_iter()
             .map(|line| format!("{name}: {line}"))
             .collect();
-        faults.extend(segments::faults(name, preset, &library));
+        if self.releases {
+            faults.extend(segments::faults(name, preset, &library));
+        } else if preset.notes.duplex.iter().any(|row| !row.is_empty()) {
+            faults.push(format!("{name}: segments, and no release recording to read them off"));
+        }
         faults.extend(image::faults(name, preset));
         faults.extend(among_the_others(name, preset));
         faults.extend(body::ring_faults(name, preset));

@@ -109,6 +109,12 @@ the preset factory, in the order the stages run:
         All but profile run when --stage is not given. --no-holdout skips
         the held-out velocity check.
 
+the presets that are voiced and not measured (tuner/src/tools/voice.rs):
+  voice <name>...|all [--dir presets] [--out presets]
+        writes them from their recipes, evens the compass, sets the loudness
+  voice --loudness [--dir presets] [--out presets]
+        brings every preset in the directory to that loudness by its output gain
+
 the listening material, per preset, against its OWN library:
   listen <data-dir> <preset.toml> [renders/<name>]
         the melody line and a pedalled chord phrase, engine and that
@@ -205,6 +211,7 @@ fn run(args: Vec<String>) -> Exit {
         Some("retune") => tools::retune::run(rest()),
         Some("listen") => tools::listen::run(rest()),
         Some("tail") => tools::tail::run(rest()),
+        Some("voice") => tools::voice::run(rest()),
         Some("bench") => tools::bench::run(rest()),
         Some("compass") => tools::compass::run(rest()),
         Some("melody") => tools::melody::run(rest()),

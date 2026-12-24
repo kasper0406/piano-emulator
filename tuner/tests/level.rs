@@ -22,7 +22,7 @@ type Row = (&'static str, &'static Piano, &'static [Reading]);
 
 /// The presets in the tree and what is known to be over the bar in each.
 /// Nothing is, since the refit of `DECISIONS.md` 671.
-const SHIPPED: [Row; 7] = [
+const SHIPPED: [Row; 11] = [
     ("salamander-c5", &SALAMANDER, &[]),
     ("concert-grand-d", &SALAMANDER, &[]),
     ("upright-parlour", &KNIGHT, &[]),
@@ -30,6 +30,10 @@ const SHIPPED: [Row; 7] = [
     ("bright-stage", &SALAMANDER, &[]),
     ("felt-intimate", &SALAMANDER, &[]),
     ("vintage-honkytonk", &SALAMANDER, &[]),
+    ("warm-grand", &SALAMANDER, &[]),
+    ("felt-upright", &SALAMANDER, &[]),
+    ("fortepiano", &SALAMANDER, &[]),
+    ("small-grand", &SALAMANDER, &[]),
 ];
 
 fn repo() -> PathBuf {

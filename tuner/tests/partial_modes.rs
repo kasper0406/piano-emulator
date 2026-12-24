@@ -10,7 +10,7 @@ use piano_emulator::types::{LOWEST_KEY, NUM_KEYS};
 use piano_tuner::checks::modes::cells_over_the_bar;
 use piano_tuner::checks::SHIPPED;
 
-fn shipped() -> [(&'static str, Preset); 7] {
+fn shipped() -> [(&'static str, Preset); SHIPPED.len()] {
     SHIPPED.map(|name| (name, piano_tuner::checks::shipped(name)))
 }
 
