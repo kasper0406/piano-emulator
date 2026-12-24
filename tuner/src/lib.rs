@@ -22,7 +22,7 @@
 //!
 //! let recording = audio::load_at("data/C4-v8.flac", 48_000)?;
 //! let analysis = analyze_note(
-//!     &recording.mono(),
+//!     &recording,
 //!     48_000.0,
 //!     InharmonicModel::new(261.6, 4e-4),
 //!     &NoteConfig::default(),
@@ -38,6 +38,8 @@
 pub mod adapter;
 pub mod audio;
 pub mod cache;
+#[cfg(feature = "engine-events")]
+pub mod checks;
 pub mod error;
 pub mod estimate;
 pub mod library;

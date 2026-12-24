@@ -197,7 +197,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     SamplerEvent::NoteOn { key, vel: VELOCITY },
                 )];
                 let a: Audio = s.render(&ev, f64::from(RENDER_S) + 0.2)?;
-                let m = a.mono();
+                let m = a.fold_down();
                 let p = m.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
                 // When the recording's own 20 ms RMS last stands 60 dB under
                 // its peak — the note's audible length in the reference.

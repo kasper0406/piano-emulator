@@ -8438,104 +8438,104 @@ synthesized_decay = [
 ]
 
 [noise.key_off]
-centroid_hz = 213.49332
-decay_s = 0.2425
+centroid_hz = 250.61325
+decay_s = 0.255
 velocity_db = 24.0
 
 [[noise.key_off.level_db]]
 key = 21
-db = -45.079247
+db = -42.16962
 
 [[noise.key_off.level_db]]
 key = 33
-db = -44.054363
+db = -43.117386
 
 [[noise.key_off.level_db]]
 key = 45
-db = -42.452656
+db = -41.25239
 
 [[noise.key_off.level_db]]
 key = 57
-db = -41.219246
+db = -40.12772
 
 [[noise.key_off.level_db]]
 key = 69
-db = -38.42472
+db = -39.703224
 
 [[noise.key_off.level_db]]
 key = 81
-db = -38.059673
+db = -39.98269
 
 [[noise.key_off.level_db]]
 key = 93
-db = -38.830402
+db = -38.214577
 
 [[noise.key_off.level_db]]
 key = 105
-db = -38.12931
+db = -36.263252
 
 [[noise.key_off.level_db]]
 key = 108
-db = -38.915344
+db = -36.3862
 
 [noise.damper_lift]
-centroid_hz = 341.58932
-decay_s = 0.08083333
+centroid_hz = 400.9812
+decay_s = 0.085
 velocity_db = 24.0
 
 [[noise.damper_lift.level_db]]
 key = 21
-db = -51.079247
+db = -48.16962
 
 [[noise.damper_lift.level_db]]
 key = 33
-db = -50.054363
+db = -49.117386
 
 [[noise.damper_lift.level_db]]
 key = 45
-db = -48.452656
+db = -47.25239
 
 [[noise.damper_lift.level_db]]
 key = 57
-db = -47.219246
+db = -46.12772
 
 [[noise.damper_lift.level_db]]
 key = 69
-db = -44.42472
+db = -45.703224
 
 [[noise.damper_lift.level_db]]
 key = 81
-db = -44.059673
+db = -45.98269
 
 [[noise.damper_lift.level_db]]
 key = 93
-db = -44.830402
+db = -44.214577
 
 [[noise.damper_lift.level_db]]
 key = 105
-db = -44.12931
+db = -42.263252
 
 [[noise.damper_lift.level_db]]
 key = 108
-db = -44.915344
+db = -42.3862
 
 [noise.pedal_down]
-centroid_hz = 72.813416
-decay_s = 5.985
+centroid_hz = 71.25805
+decay_s = 6.215
 velocity_db = 6.0
 
 [[noise.pedal_down.level_db]]
 key = 21
-db = -38.31421
+db = -38.528774
 
 [noise.pedal_up]
-centroid_hz = 166.47305
-decay_s = 0.3425
+centroid_hz = 170.37325
+decay_s = 0.335
 velocity_db = 6.0
 
 [[noise.pedal_up.level_db]]
 key = 21
-db = -45.6083
+db = -45.774975
 
 [noise.strike]
 centroid_hz = 3304.422

@@ -1,92 +1,95 @@
-//! **No ringing segment louder than the piano has it** (`DECISIONS.md` 672).
-//!
-//! `notes.duplex` is fitted off the release recordings, and a table that is
-//! right about what is left after a release can still put tones between the
-//! partials of a held note that its recording does not contain. This holds
-//! every segment of every measured preset against the struck recording of its
-//! own key. Before `fit --stage segments` nearly all of them were 20 to 55 dB
-//! over.
+//! **No ringing segment louder than the piano has it**, on every measured preset
+//! (`piano_tuner::checks::segments`, `DECISIONS.md` 672).
 
-use std::path::PathBuf;
+use piano_tuner::checks::{plan_for, segments, shipped};
+use piano_tuner::SampleLibrary;
 
-use piano_tuner::estimate::duplex::segment_excess_db;
-use piano_tuner::preset::{HIGHEST_KEY, LOWEST_KEY};
-use piano_tuner::{audio, SampleLibrary, SAMPLE_RATE};
-use rayon::prelude::*;
-
-/// What a later stage may move a note's own level by, dB, without this having
-/// to be run again.
-const BAR_DB: f64 = 3.0;
-
-/// Not the velocities the stage closes on, which are the ends of each library's
-/// own layers.
-const VELOCITIES: [u8; 8] = [20, 40, 60, 75, 90, 105, 120, 127];
-
-fn no_segment_is_over(name: &str, sfz: &str) {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
-    let library = SampleLibrary::from_sfz(root.join("data").join(sfz)).expect("the library loads");
-    let text = std::fs::read_to_string(root.join(format!("presets/{name}.toml"))).unwrap();
-    let preset = piano_emulator::preset::Preset::from_toml(&text).expect("a shipped preset loads");
-    let cells: Vec<(u8, u8)> = (LOWEST_KEY..=HIGHEST_KEY)
-        .filter(|&key| !preset.notes.duplex[usize::from(key - LOWEST_KEY)].is_empty())
-        .flat_map(|key| VELOCITIES.map(|v| (key, v)))
-        .collect();
-    assert!(!cells.is_empty(), "{name} has no segments to look at");
-    let over: Vec<String> = cells
-        .par_iter()
-        .flat_map_iter(|&(key, v)| {
-            let sample = library
-                .layers(key)
-                .iter()
-                .find(|s| (s.lovel..=s.hivel).contains(&v))
-                .unwrap_or_else(|| panic!("{name}: no recording of key {key} at {v}"));
-            let recording = audio::load_at(&sample.path, SAMPLE_RATE).unwrap().channels;
-            let row = &preset.notes.duplex[usize::from(key - LOWEST_KEY)];
-            let excess = segment_excess_db(&preset, key, v, &recording);
-            assert_eq!(excess.len(), row.len());
-            let mut over = Vec::new();
-            for (m, x) in row.iter().zip(excess) {
-                assert!(!x.is_nan(), "{name}: key {key} at {v} did not read");
-                if x > BAR_DB {
-                    over.push(format!(
-                        "key {key}, {:.0} Hz, velocity {v}: {x:+.1} dB",
-                        m.hz
-                    ));
-                }
-            }
-            over
-        })
-        .collect();
-    assert!(
-        over.is_empty(),
-        "{name}, over the recording:\n{}",
-        over.join("\n")
-    );
+fn no_segment_is_over(name: &str) {
+    let library = SampleLibrary::from_sfz(plan_for(name).expect("a measured preset").sfz())
+        .expect("the library loads");
+    let faults = segments::faults(name, &shipped(name), &library);
+    assert!(faults.is_empty(), "{}", faults.join("\n"));
 }
 
 #[test]
 #[cfg_attr(not(salamander), ignore = "needs data/salamander")]
 fn no_segment_of_salamander_is_louder_than_its_recording_has_it() {
-    no_segment_is_over(
-        "salamander-c5",
-        "salamander/SalamanderGrandPiano-V3+20200602.sfz",
-    );
+    no_segment_is_over("salamander-c5");
 }
 
 #[test]
 #[cfg_attr(not(vcsl), ignore = "needs data/vcsl-knight-upright")]
 fn no_segment_of_the_upright_is_louder_than_its_recording_has_it() {
-    no_segment_is_over(
-        "upright-parlour",
-        "vcsl-knight-upright/vcsl-knight-upright.sfz",
-    );
+    no_segment_is_over("upright-parlour");
 }
 
 #[test]
 #[cfg_attr(not(bitklavier), ignore = "needs data/bitklavier-piano-bar")]
 fn no_segment_of_the_grand_is_louder_than_its_recording_has_it() {
-    no_segment_is_over(
-        "concert-grand-d",
-        "bitklavier-piano-bar/bitklavier-piano-bar.sfz",
-    );
+    no_segment_is_over("concert-grand-d");
+}
+
+/// The stage itself, on a library of one key in two layers whose harder one has the
+/// segment 10 dB quieter: that is what it comes down by. A layer that is silent, short or
+/// not there is an error that says which, and nothing is written.
+#[test]
+#[cfg(feature = "tools")] // the command is there
+fn the_stage_caps_at_the_harder_layer_and_needs_every_layer() {
+    use piano_emulator::preset::{DuplexMode, Preset};
+    use piano_emulator::render::{render_to_buffer, RenderEvent};
+    use piano_emulator::types::Event;
+    use piano_tuner::{Audio, SAMPLE_RATE};
+    use std::process::Command;
+
+    const KEY: u8 = 79;
+    let with = |gain_db: f32| {
+        let mut preset = shipped("default");
+        preset.notes.duplex = vec![Vec::new(); 88];
+        preset.notes.duplex[usize::from(KEY - 21)] =
+            vec![DuplexMode { hz: 2_730.0, gain_db, t60_s: 2.0 }];
+        preset
+    };
+    let dir = std::env::temp_dir().join(format!("segments-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let path = |name: &str| dir.join(name).display().to_string();
+    for (name, gain_db, vel) in [("soft.wav", -20.0, 60), ("hard.wav", -30.0, 127)] {
+        let on = RenderEvent::new(0.05, Event::NoteOn { key: KEY, vel });
+        let (l, r) = render_to_buffer(&with(gain_db), &[on], 1.5);
+        let note = Audio::new(SAMPLE_RATE, vec![l, r]).expect("two channels");
+        note.write_wav(path(name)).expect("writes");
+    }
+    std::fs::write(
+        path("two.sfz"),
+        "<region> sample=soft.wav lokey=79 hikey=79 pitch_keycenter=79 lovel=1 hivel=60\n\
+         <region> sample=hard.wav lokey=79 hikey=79 pitch_keycenter=79 lovel=61 hivel=127\n",
+    )
+    .expect("writes");
+    with(-20.0).save(path("in.toml").as_ref()).expect("saves");
+    let stage = |out: &str| {
+        Command::new(env!("CARGO_BIN_EXE_piano-tuner"))
+            .args(["fit", &path("two.sfz"), "--stage", "segments"])
+            .args(["--preset", &path("in.toml"), "--out", &path(out)])
+            .output()
+            .expect("runs")
+    };
+
+    assert!(stage("capped.toml").status.success());
+    let capped = Preset::load(path("capped.toml").as_ref()).expect("loads");
+    let gain_db = capped.notes.duplex[usize::from(KEY - 21)][0].gain_db;
+    assert!((gain_db + 30.0).abs() < 1.0, "{gain_db} dB for -30");
+
+    let on = RenderEvent::new(0.05, Event::NoteOn { key: KEY, vel: 127 });
+    let (l, r) = render_to_buffer(&with(-30.0), &[on], 0.7);
+    for (channels, why) in [(vec![vec![0.0; 96_000]], "is silent"), (vec![l, r], "is too short")] {
+        let layer = Audio::new(SAMPLE_RATE, channels).expect("a recording");
+        layer.write_wav(path("hard.wav")).expect("writes");
+        let refused = stage("none.toml");
+        assert!(!refused.status.success());
+        let said = String::from_utf8_lossy(&refused.stderr);
+        assert!(said.contains(why), "{said}");
+    }
+    std::fs::remove_file(path("hard.wav")).expect("removes");
+    assert!(!stage("none.toml").status.success());
+    assert!(!dir.join("none.toml").exists());
+    std::fs::remove_dir_all(&dir).expect("removes the scratch directory");
 }

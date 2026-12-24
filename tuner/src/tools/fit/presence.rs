@@ -24,7 +24,7 @@
 //! on the finished preset: after `level` (whose reading it pins), before
 //! `segments` (which is read against the note this leaves), and in
 //! place of `colour` (whose rows it closes again on more windows and more
-//! velocities; running `colour` after it would put the 100 ms mono reading
+//! velocities; running `colour` after it would put the 100 ms reading
 //! back). It is not a no-op on its own output: it continues the closure.
 //!
 //! **Provenance.** An unsampled key whose gain row changes is named in

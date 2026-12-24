@@ -163,9 +163,9 @@ today's pair — the instrument this milestone replaced",
         // One gain for every engine take — they share a mono sum, so a
         // per-take normalisation would be measuring the side signal and
         // removing it.
-        let engine_rms = rms(&takes[2].audio.mono());
+        let engine_rms = rms(&takes[2].audio.fold_down());
         let reference = render_reference(&data, &sfz, phrase)?;
-        let reference_rms = rms(&reference.mono());
+        let reference_rms = rms(&reference.fold_down());
         if engine_rms <= 0.0 || reference_rms <= 0.0 {
             return Err(format!("{} rendered silence", phrase.name).into());
         }

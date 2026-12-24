@@ -580,7 +580,7 @@ fn report_attack_glide(
             let Ok(recording) = audio::load_at(&sample.path, SAMPLE_RATE) else {
                 continue;
             };
-            row("salamander", sample.midi_velocity(), &recording.mono());
+            row("salamander", sample.midi_velocity(), &recording.fold_down());
         }
         let (left, right) = render_note(&engine, key);
         let mono: Vec<f32> = left.iter().zip(&right).map(|(&l, &r)| 0.5 * (l + r)).collect();
@@ -681,7 +681,7 @@ fn census_pass(
                 "salamander",
                 key,
                 sample.midi_velocity(),
-                &recording.mono(),
+                &recording.fold_down(),
                 preset,
                 config,
                 residual,
@@ -892,7 +892,7 @@ fn phantom_pass(
             .filter_map(|sample| {
                 let recording = audio::load_at(&sample.path, SAMPLE_RATE).ok()?;
                 let trajectories = trajectories_for(sample, &note_config, config).ok()?;
-                phantom_points(&recording.mono(), &trajectories, &probes, window)
+                phantom_points(&recording.fold_down(), &trajectories, &probes, window)
             })
             .flatten()
             .collect();
@@ -1223,7 +1223,7 @@ fn mechanism_pass(
             .iter()
             .find(|s| (s.lovel..=s.hivel).contains(&CONTROL_VELOCITY))?;
         let recording = audio::load_at(&sample.path, SAMPLE_RATE).ok()?;
-        transient_metrics(&recording.mono(), f64::from(SAMPLE_RATE)).map(|m| m.peak)
+        transient_metrics(&recording.fold_down(), f64::from(SAMPLE_RATE)).map(|m| m.peak)
     };
     let reference_rms = |key: u8| -> Option<f64> {
         let sample = library
@@ -1231,7 +1231,7 @@ fn mechanism_pass(
             .iter()
             .find(|s| (s.lovel..=s.hivel).contains(&CONTROL_VELOCITY))?;
         let recording = audio::load_at(&sample.path, SAMPLE_RATE).ok()?;
-        let mono = recording.mono();
+        let mono = recording.fold_down();
         // Over the first second, which is the note's prompt sound, so that a
         // long tail does not make the noise look louder than it is.
         let n = (SAMPLE_RATE as usize).min(mono.len());
@@ -1247,7 +1247,7 @@ fn mechanism_pass(
         let Ok(recording) = audio::load_at(&path, SAMPLE_RATE) else {
             return;
         };
-        let Some(metrics) = transient_metrics(&recording.mono(), f64::from(SAMPLE_RATE)) else {
+        let Some(metrics) = transient_metrics(&recording.fold_down(), f64::from(SAMPLE_RATE)) else {
             return;
         };
         let against = key.unwrap_or(60);

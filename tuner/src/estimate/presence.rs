@@ -708,7 +708,8 @@ pub fn hold_error(rendered: &[f64], hold: &[f64], ring: &[f64]) -> Vec<f64> {
 ///
 /// A partial more than [`RING_SLACK_DB`] over in `ring` is shortened. One that
 /// is not, and is more than that under in `hold`, is lengthened, and never by
-/// enough to put it over in `ring`. A NaN moves nothing.
+/// enough to put it over in `ring`. A NaN in `ring` moves nothing, and one in
+/// `hold` lengthens nothing.
 pub fn ring_row(sigma: &[f32], hold: &[f64], ring: &[f64], drop: &[Vec<f64>; 2]) -> Vec<f32> {
     let mut row = sigma.to_vec();
     if row.len() < ring.len() {
@@ -718,7 +719,8 @@ pub fn ring_row(sigma: &[f32], hold: &[f64], ring: &[f64], drop: &[Vec<f64>; 2])
         let [to_hold, to_ring] = [0, 1].map(|w| drop[w][k].max(MIN_DROP_DB[1]));
         // The share of its own fall the partial has to gain, or may lose.
         let room = (ring[k] - RING_SLACK_DB) / to_ring;
-        let step = if room > 0.0 {
+        let step = if !(room <= 0.0) {
+            // Over, or not read: then nothing says that longer is not too long.
             room
         } else {
             ((hold[k] + RING_SLACK_DB) / to_hold).min(0.0).max(room)
@@ -1067,15 +1069,17 @@ mod tests {
     fn a_partial_that_rings_on_is_shortened_and_one_that_went_is_lengthened() {
         let drop = [vec![12.0; 5], vec![24.0; 5]];
         // Over; inside the slack on both sides; gone too soon; gone too soon with
-        // 3 dB of room left at the end; not read.
-        let hold = [-9.0, -2.9, -6.0, -9.0, f64::NAN];
-        let ring = [15.0, 2.9, -20.0, 0.0, -20.0];
+        // 3 dB of room left at the end; the one window not read, and the other.
+        let drop = drop.map(|d| [d, vec![12.0]].concat());
+        let hold = [-9.0, -2.9, -6.0, -9.0, f64::NAN, -9.0];
+        let ring = [15.0, 2.9, -20.0, 0.0, -20.0, f64::NAN];
         let row = ring_row(&[0.25; 4], &hold, &ring, &drop);
-        assert_eq!(row.len(), 5);
+        assert_eq!(row.len(), 6);
         let step = |k: usize, was: f64| (f64::from(row[k]) / was).ln();
         // 12 dB more over a fall of 24, 3 less over 12, and 3 less over 24.
         for (k, was, expected) in [
             (0, 0.25, 0.5), (1, 0.25, 0.0), (2, 0.25, -0.25), (3, 0.25, -0.125), (4, 1.0, 0.0),
+            (5, 1.0, 0.0),
         ] {
             assert!((step(k, was) - expected).abs() < 1e-6, "{k}: {row:?}");
         }

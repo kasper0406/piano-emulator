@@ -79,7 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
     } else {
         (
-            audio::load_at(&input, SAMPLE_RATE)?.mono(),
+            audio::load_at(&input, SAMPLE_RATE)?,
             NoteConfig {
                 tracker: TrackerConfig {
                     stft: StftConfig::padded(ESTIMATE_WINDOW, ESTIMATE_HOP, ESTIMATE_PAD)?,
@@ -115,7 +115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         stft.window,
         stft.hop,
         stft.fft_size / stft.window,
-        signal.len() as f64 / f64::from(SAMPLE_RATE),
+        signal.duration_s(),
         analysis.trajectories.onset_s,
         analysis.decays.partials.len()
     );

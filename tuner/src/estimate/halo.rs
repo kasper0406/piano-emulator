@@ -595,9 +595,9 @@ pub fn recorded_halo_level(
     let strike_audio = crate::audio::load_at(&strike.path, 48_000).ok()?;
     let halo_audio = crate::audio::load_at(&halo.path, 48_000).ok()?;
     resonance_level(
-        &halo_audio.mono(),
+        &halo_audio.fold_down(),
         halo.volume_db + law(halo.amp_veltrack.unwrap_or(0.0)) - halo.rt_decay * hold_s,
-        &strike_audio.mono(),
+        &strike_audio.fold_down(),
         strike.volume_db + law(attack_veltrack),
         48_000.0,
     )

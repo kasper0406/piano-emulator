@@ -201,14 +201,14 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             let ons = phrase.note_on_times();
             let offs = phrase.note_off_times();
             let measured =
-                realism::compare(&engine.mono(), &reference.mono(), sample_rate, &ons, &offs)
+                realism::compare(&engine.fold_down(), &reference.fold_down(), sample_rate, &ons, &offs)
                     .map_err(say)?;
             let floor =
-                realism::compare(&alt.mono(), &reference_b.mono(), sample_rate, &ons, &offs)
+                realism::compare(&alt.fold_down(), &reference_b.fold_down(), sample_rate, &ons, &offs)
                     .map_err(say)?;
             let transposition = realism::compare(
-                &rerouted_matched.mono(),
-                &reference_c.mono(),
+                &rerouted_matched.fold_down(),
+                &reference_c.fold_down(),
                 sample_rate,
                 &ons,
                 &offs,
@@ -242,8 +242,8 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             draw_page(
                 &out.join(format!("{}_mel.png", phrase.name)),
                 &phrase,
-                &engine.mono(),
-                &reference.mono(),
+                &engine.fold_down(),
+                &reference.fold_down(),
                 sample_rate,
             )
             .map_err(|e| e.to_string())?;
@@ -406,7 +406,7 @@ fn motion_cells(preset: &Preset, library: &SampleLibrary) -> Vec<MotionCell> {
                 .find(|s| (s.lovel..=s.hivel).contains(&velocity))
                 .and_then(|sample| {
                     let audio = audio::load_at(&sample.path, SAMPLE_RATE).ok()?;
-                    let mono = audio.mono();
+                    let mono = audio.fold_down();
                     let onset = detect_onset(&mono, sample_rate);
                     let start = (onset * sample_rate).round() as usize;
                     let frames = (MOTION_RENDER_S * sample_rate) as usize;

@@ -192,7 +192,7 @@ fn reference_key(key: u8, velocity: u8) -> Result<Audio, piano_tuner::Error> {
             SamplerEvent::NoteOn { key, vel: velocity },
         )];
         let rendered = sampler.render(&events, RENDER_S + 0.2)?;
-        let mono = rendered.mono();
+        let mono = rendered.fold_down();
         let onset = piano_tuner::detect_onset(&mono, f64::from(SAMPLE_RATE));
         let skip = (onset * f64::from(SAMPLE_RATE)).round() as usize;
         let frames = (RENDER_S * f64::from(SAMPLE_RATE)) as usize;

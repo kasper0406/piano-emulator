@@ -82,6 +82,7 @@ use rayon::prelude::*;
 use piano_emulator::preset::Preset;
 use piano_emulator::render::{render_to_buffer, RenderEvent};
 use piano_emulator::types::Event;
+use piano_tuner::audio::Signal;
 use piano_tuner::cache;
 use piano_tuner::estimate::tail::{
     engine_band_fall, extend_row, fit_tail_to, levels_at_instants, measurable_db,
@@ -159,8 +160,7 @@ fn render_engine(preset: &Preset, key: u8) -> Audio {
 fn render_reference(sampler: &mut Sampler, key: u8, vel: u8) -> Result<Audio, piano_tuner::Error> {
     let events = [TimedEvent::new(0.0, SamplerEvent::NoteOn { key, vel })];
     let rendered = sampler.render(&events, RENDER_S + 0.2)?;
-    let mono = rendered.mono();
-    let onset = piano_tuner::detect_onset(&mono, SR);
+    let onset = piano_tuner::detect_onset(&rendered, SR);
     let skip = (onset * SR).round() as usize;
     let frames = (RENDER_S * SR) as usize;
     let cut = |c: &Vec<f32>| -> Vec<f32> {
@@ -317,6 +317,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut compass_key = cache::Fingerprint::new();
     compass_key
         .str("compass-scan/reference")
+        .str("rms-onset")
         .u64(u64::from(SAMPLER_VERSION))
         .file(&sfz)?
         .u64(u64::from(SAMPLE_RATE))
@@ -325,10 +326,10 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
 
     let layers = VelocityLayers::from_library(&library)?;
     let alt_velocity = layers.alternate(VELOCITY);
-    // Byte-for-byte `brilliance.rs`'s own key, so the two tools share a cache.
     let mut alt_key = cache::Fingerprint::new();
     alt_key
         .str("brilliance/alt-layer")
+        .str("rms-onset")
         .u64(u64::from(SAMPLER_VERSION))
         .file(&sfz)?
         .u64(u64::from(SAMPLE_RATE))
@@ -348,21 +349,19 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let measure = |preset: &Preset, keys: &[u8]| -> Result<Vec<KeyRow>, piano_tuner::Error> {
         keys.par_iter()
         .map(|&key| -> Result<KeyRow, piano_tuner::Error> {
-            let engine = render_engine(preset, key).mono();
+            let engine = render_engine(preset, key);
             let mut k = compass_key;
             k.u64(u64::from(key));
             let path = reference_cache.join(format!("compass-key{key:03}-{}.wav", k.hex()));
             let reference =
-                cache::audio(&path, || with_sampler(&sfz, |s| render_reference(s, key, VELOCITY)))?
-                    .mono();
+                cache::audio(&path, || with_sampler(&sfz, |s| render_reference(s, key, VELOCITY)))?;
             let mut a = alt_key;
             a.u64(u64::from(key));
             let alt_path =
                 reference_cache.join(format!("brilliance-alt-key{key:03}-{}.wav", a.hex()));
             let alt = cache::audio(&alt_path, || {
                 with_sampler(&sfz, |s| render_reference(s, key, alt_velocity))
-            })?
-            .mono();
+            })?;
             let params = preset.string_params(key);
             let n = params.partial_count();
             let partial_hz: Vec<f64> = (1..=n).map(|i| f64::from(params.partial_freq(i))).collect();
@@ -433,14 +432,14 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 };
                 drop(&e) - drop(&r)
             };
-            let spectrum = |sig: &[f32], t: f64| -> Vec<f64> {
+            let spectrum = |sig: &Audio, t: f64| -> Vec<f64> {
                 let n = 4096usize;
                 let start = (t * SR) as usize;
-                if start + n > sig.len() {
+                if start + n > sig.frames() {
                     return Vec::new();
                 }
                 let stft = Stft::new(StftConfig::new(n, n, n).expect("geometry")).expect("plan");
-                stft.analyze(&sig[start..start + n], SR).frames[0]
+                stft.analyze(&sig.span(start, start + n), SR).frames[0]
                     .magnitude
                     .iter()
                     .map(|&m| f64::from(m) * f64::from(m))
@@ -451,7 +450,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             // note is over. A median and not one frame because a single late
             // frame of a recording can catch a room event, and half the frames
             // would have to be wrong before this moved.
-            let floor_spectrum = |sig: &[f32]| -> Vec<f64> {
+            let floor_spectrum = |sig: &Audio| -> Vec<f64> {
                 let frames: Vec<Vec<f64>> = (0..6)
                     .map(|i| spectrum(sig, FLOOR_FROM_S + 0.1 * f64::from(i)))
                     .filter(|f| !f.is_empty())

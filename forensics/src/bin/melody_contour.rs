@@ -51,8 +51,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "{:>7} {:>5} | {:>9} {:>9} | {:>9} {:>9}",
         "at s", "note", "eng in", "eng out", "ref in", "ref out"
     );
-    let engine = audio::load(dir.join("ode_soprano_engine.wav"))?.mono();
-    let reference = audio::load(dir.join("ode_soprano_reference.wav"))?.mono();
+    let engine = audio::load(dir.join("ode_soprano_engine.wav"))?.fold_down();
+    let reference = audio::load(dir.join("ode_soprano_reference.wav"))?.fold_down();
     let mut steps: Vec<(f64, f64, f64, f64)> = Vec::new();
     for (i, &(t, key)) in notes.iter().enumerate() {
         if key != C4 || i == 0 || i + 1 >= notes.len() {

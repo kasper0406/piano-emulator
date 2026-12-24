@@ -170,7 +170,7 @@ fn census_pass(
                             "salamander",
                             key,
                             sample.midi_velocity(),
-                            census_one(&recording.mono(), key, tuner_preset, config, residual),
+                            census_one(&recording.fold_down(), key, tuner_preset, config, residual),
                         );
                     }
                 }

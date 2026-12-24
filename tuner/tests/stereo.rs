@@ -257,7 +257,7 @@ fn render_reference(sfz: &Path, key: u8, velocity: u8) -> Audio {
             SamplerEvent::NoteOn { key, vel: velocity },
         )];
         let rendered = sampler.render(&events, RENDER_S + 0.2)?;
-        let mono = rendered.mono();
+        let mono = rendered.fold_down();
         let onset = piano_tuner::detect_onset(&mono, f64::from(SAMPLE_RATE));
         let skip = (onset * f64::from(SAMPLE_RATE)).round() as usize;
         let frames = (RENDER_S * f64::from(SAMPLE_RATE)) as usize;
@@ -279,7 +279,7 @@ fn render_reference(sfz: &Path, key: u8, velocity: u8) -> Audio {
 /// recording**, which is the engine's own construction applied to the piano's
 /// own sound. Its correlation is +1 in every band by construction.
 fn pan_potted(audio: &Audio) -> Audio {
-    let mono = audio.mono();
+    let mono = audio.fold_down();
     Audio::new(audio.sample_rate, vec![mono.clone(), mono]).expect("two channels")
 }
 

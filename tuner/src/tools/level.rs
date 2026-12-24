@@ -343,14 +343,31 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("the reference piano is not here: {}", sfz.display());
         std::process::exit(2);
     }
-    let mut levelled = Levelled::new(Preset::load(&preset_path)?);
-    let library = SampleLibrary::from_sfz(&sfz)?;
+    let (preset, _) = level(&data, &sfz, Preset::load(&preset_path)?, passes)?;
+    if let Some(path) = &out {
+        preset.save(path)?;
+        println!("wrote {}", path.display());
+    }
+    Ok(())
+}
+
+/// One run: `preset` levelled on the library at `sfz`, and whether a recorded
+/// key wanted more than one run may write ([`MAX_LEVEL_DB`]), which the next
+/// run then gives it.
+pub fn level(
+    data: &Path,
+    sfz: &Path,
+    preset: Preset,
+    passes: usize,
+) -> Result<(Preset, bool), Box<dyn std::error::Error>> {
+    let mut levelled = Levelled::new(preset);
+    let library = SampleLibrary::from_sfz(sfz)?;
     let mut sampled: Vec<u8> = library.samples().map(|s| s.key).collect();
     sampled.sort_unstable();
     sampled.dedup();
     let keys: Vec<u8> = (FIRST_KEY..=LAST_KEY).collect();
 
-    let reference_cache = cache::reference_dir(&data);
+    let reference_cache = cache::reference_dir(data);
     let layers = VelocityLayers::from_library(&library)?;
     let alt_velocity = layers.alternate(VELOCITY);
     let fingerprint = |what: &str, vel: u8| -> Result<cache::Fingerprint, piano_tuner::Error> {
@@ -360,7 +377,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         k.str(what)
             .str("rms-onset")
             .u64(u64::from(SAMPLER_VERSION))
-            .file(&sfz)?
+            .file(sfz)?
             .u64(u64::from(SAMPLE_RATE))
             .u64(u64::from(vel))
             .f64(RENDER_S);
@@ -372,7 +389,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "per-key level: engine on {}, reference {}\n\
          {} keys at velocity {VELOCITY}, A-weighted over the first {HEAD_S} s, per channel",
-        preset_path.display(),
+        levelled.preset.name,
         sfz.display(),
         keys.len(),
     );
@@ -380,7 +397,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let read_reference = |what: &str, mut k: cache::Fingerprint, key: u8, vel: u8| {
         k.u64(u64::from(key));
         let path = reference_cache.join(format!("{what}-key{key:03}-{}.wav", k.hex()));
-        cache::audio(&path, || with_sampler(&sfz, |s| render_reference(s, key, vel)))
+        cache::audio(&path, || with_sampler(sfz, |s| render_reference(s, key, vel)))
             .map(|a| head_db(&a))
     };
 
@@ -522,11 +539,6 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         current = levels_at(&levelled.preset, &keys, VELOCITY);
     }
 
-    if let Some(path) = &out {
-        levelled.preset.save(path)?;
-        println!("wrote {}", path.display());
-    }
-
     // ---- the table ---------------------------------------------------------
     println!(
         "\n{:>4} {:>5} {:>9} {:>9} {:>9} {:>8} {:>8} {:>8} {:>8}",
@@ -577,7 +589,8 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         "\nworst recorded key's departure from the register's median level: \
          {worst_before:.2} dB before, {worst_after:.2} dB after"
     );
-    Ok(())
+    let capped = sampled.iter().any(|&key| curve.at(key).abs() > MAX_LEVEL_DB - 0.01);
+    Ok((levelled.preset, capped))
 }
 
 #[cfg(test)]

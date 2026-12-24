@@ -937,7 +937,7 @@ fn layer_for(
 /// The recording, on the engine's clock, cut so that frame 0 is the strike.
 fn recording(sample: &Sample) -> Result<Stereo, Box<dyn std::error::Error>> {
     let clip = audio::load_at(&sample.path, SAMPLE_RATE)?;
-    let onset = detect_onset(&clip.mono(), SR);
+    let onset = detect_onset(&clip.fold_down(), SR);
     let start = (onset * SR).round() as usize;
     let frames = (RENDER_S * SR) as usize;
     let channel = |i: usize| -> Vec<f32> {

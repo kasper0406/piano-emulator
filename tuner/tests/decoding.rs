@@ -53,7 +53,7 @@ fn loading_at_the_engines_rate_resamples_and_keeps_both_tones() {
         ..TrackerConfig::default()
     })
     .unwrap();
-    let signal = decoded.mono();
+    let signal = decoded.fold_down();
     for (freq, amplitude) in [(1000.0f64, 0.25f64), (2500.0, 0.125)] {
         let trajectories = tracker.track(&signal, 48_000.0, InharmonicModel::harmonic(freq));
         let track = trajectories.track(1).expect("tone not tracked");

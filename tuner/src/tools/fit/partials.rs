@@ -61,10 +61,11 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use piano_emulator::render::{render_to_buffer, RenderEvent};
+use piano_emulator::render::RenderEvent;
 use piano_emulator::types::Event;
+use piano_tuner::audio::Signal;
 use piano_tuner::estimate::attack::{
-    density_bands, fit_strike, residual_metrics, AttackConfig, AttackResidual,
+    fit_strike, residual_density_db, residual_metrics, AttackConfig, AttackResidual,
 };
 use piano_tuner::estimate::damper::{band_release, tail_decay_s, DamperConfig, DamperLine};
 use piano_tuner::estimate::decay::DecayCurve;
@@ -76,14 +77,15 @@ use piano_tuner::estimate::shaping::{
 };
 use piano_tuner::library::MechanismKind;
 use piano_tuner::pipeline::{analyze_note, analyze_trajectories};
-use piano_tuner::residual::onset_residual;
 use piano_tuner::preset::{
     equal_temperament, key_index, NoteEstimate, Preset, PresetBuilder, MAX_PARTIAL_GAIN,
     MIN_PARTIAL_GAIN, NUM_KEYS,
 };
 use piano_tuner::survey::{load_signal, trajectories_for, SurveyConfig};
 use piano_tuner::trajectory::InharmonicModel;
-use piano_tuner::{audio, Error, Result, SampleLibrary, SAMPLE_RATE};
+use piano_tuner::{audio, Audio, Error, Result, SampleLibrary, SAMPLE_RATE};
+
+use crate::tools::render;
 
 /// Velocity every engine reference gesture is played at — `docs/history/TUNING_REPORT.md`
 /// §5's own convention, and `[noise.strike]`'s nominal drive.
@@ -416,10 +418,10 @@ fn strike_band(library: &SampleLibrary, base: &Preset, survey: &SurveyConfig) ->
             continue;
         };
         let gain = 10f64.powf(sample.volume_db / 20.0) as f32;
-        let Ok(raw) = load_signal(&sample.path, survey) else {
+        let Ok(recording) = load_signal(&sample.path, survey) else {
             continue;
         };
-        let signal: Vec<f32> = raw.iter().map(|&x| x * gain).collect();
+        let signal = recording.scaled(gain);
         let partial_hz: Vec<f64> = analysis
             .decays
             .partials
@@ -427,15 +429,13 @@ fn strike_band(library: &SampleLibrary, base: &Preset, survey: &SurveyConfig) ->
             .map(|fit| fit.frequency_hz)
             .filter(|f| f.is_finite() && *f > 0.0)
             .collect();
-        let Some(recorded) = onset_residual(
+        let Some(recorded) = residual_density_db(
             &signal,
             f64::from(SAMPLE_RATE),
             &partial_hz,
             onset_s,
             default.residual_s,
-        )
-        .and_then(|r| density_bands(&r, f64::from(SAMPLE_RATE), &default))
-        else {
+        ) else {
             continue;
         };
 
@@ -447,10 +447,9 @@ fn strike_band(library: &SampleLibrary, base: &Preset, survey: &SurveyConfig) ->
                 vel: u16::from(REFERENCE_VELOCITY),
             },
         )];
-        let (left, right) = render_to_buffer(&engine, &events, ATTACK_RENDER_S);
-        let mono: Vec<f32> = left.iter().zip(&right).map(|(&l, &r)| 0.5 * (l + r)).collect();
+        let take = render(&engine, &events, ATTACK_RENDER_S);
         let seed = InharmonicModel::harmonic(f64::from(base.notes.f0_hz[index]));
-        let Ok(rendered) = analyze_note(&mono, f64::from(SAMPLE_RATE), seed, &note_config) else {
+        let Ok(rendered) = analyze_note(&take, f64::from(SAMPLE_RATE), seed, &note_config) else {
             continue;
         };
         let engine_hz: Vec<f64> = rendered
@@ -460,20 +459,16 @@ fn strike_band(library: &SampleLibrary, base: &Preset, survey: &SurveyConfig) ->
             .map(|fit| fit.frequency_hz)
             .filter(|f| f.is_finite() && *f > 0.0)
             .collect();
-        let Some(made) = onset_residual(
-            &mono,
+        let Some(made) = residual_density_db(
+            &take,
             f64::from(SAMPLE_RATE),
             &engine_hz,
             rendered.trajectories.onset_s,
             default.residual_s,
-        )
-        .and_then(|r| density_bands(&r, f64::from(SAMPLE_RATE), &default))
-        else {
+        ) else {
             continue;
         };
 
-        let recorded = piano_tuner::estimate::attack::density_db(&recorded);
-        let made = piano_tuner::estimate::attack::density_db(&made);
         kept.push((key, recorded.clone()));
         if let Some(band) = piano_tuner::estimate::attack::deficit_band(&recorded, &made, &default) {
             println!(
@@ -591,10 +586,9 @@ fn rendered_residual_density(
             vel: u16::from(REFERENCE_VELOCITY),
         },
     )];
-    let (left, right) = render_to_buffer(&engine, &events, ATTACK_RENDER_S);
-    let mono: Vec<f32> = left.iter().zip(&right).map(|(&l, &r)| 0.5 * (l + r)).collect();
+    let take = render(&engine, &events, ATTACK_RENDER_S);
     let seed = InharmonicModel::harmonic(f64::from(preset.notes.f0_hz[index]));
-    let analysis = analyze_note(&mono, f64::from(SAMPLE_RATE), seed, &note_config).ok()?;
+    let analysis = analyze_note(&take, f64::from(SAMPLE_RATE), seed, &note_config).ok()?;
     let partial_hz: Vec<f64> = analysis
         .decays
         .partials
@@ -602,15 +596,13 @@ fn rendered_residual_density(
         .map(|fit| fit.frequency_hz)
         .filter(|f| f.is_finite() && *f > 0.0)
         .collect();
-    let bands = onset_residual(
-        &mono,
+    residual_density_db(
+        &take,
         f64::from(SAMPLE_RATE),
         &partial_hz,
         analysis.trajectories.onset_s,
         config.residual_s,
     )
-    .and_then(|r| density_bands(&r, f64::from(SAMPLE_RATE), &AttackConfig::default()))?;
-    Some(piano_tuner::estimate::attack::density_db(&bands))
 }
 
 /// Where a monotone-enough line of `(offset dB, measured dB)` crosses `target`,
@@ -691,7 +683,7 @@ fn analyse(
     Ok(done.into_iter().flatten().collect())
 }
 
-type LayerSignal = (u8, u8, u8, f64, Option<Vec<f32>>);
+type LayerSignal = (u8, u8, u8, f64, Option<Audio>);
 
 fn analyse_key(
     library: &SampleLibrary,
@@ -716,9 +708,7 @@ fn analyse_key(
         // The recording at the level the instrument plays it, which is what a
         // level relative to a strike of the same key has to be measured on.
         let gain = 10f64.powf(sample.volume_db / 20.0) as f32;
-        let signal: Option<Vec<f32>> = load_signal(&sample.path, survey)
-            .ok()
-            .map(|s| s.iter().map(|&x| x * gain).collect());
+        let signal = load_signal(&sample.path, survey).ok().map(|s| s.scaled(gain));
         signals.push((sample.midi_velocity(), sample.lovel, sample.hivel, onset_s, signal));
         analyses.push(analysis);
     }
@@ -776,7 +766,7 @@ fn analyse_key(
         .iter()
         .find(|(_, lovel, hivel, _, _)| (*lovel..=*hivel).contains(&REFERENCE_VELOCITY))
         .and_then(|(_, _, _, _, signal)| signal.as_ref())
-        .map(|s| s.iter().fold(0.0f64, |m, &x| m.max(f64::from(x).abs())))
+        .map(|s| s.magnitude().into_iter().fold(0.0, f64::max))
         .unwrap_or(0.0);
 
     let mut residuals = Vec::new();
@@ -816,25 +806,17 @@ fn analyse_key(
             // The spectrum is reported at the nominal velocity, which is the
             // layer every level in `[noise]` is quoted against.
             if (*lovel..=*hivel).contains(&REFERENCE_VELOCITY) {
-                if let Some(bands) = onset_residual(
+                if let Some(bands) = residual_density_db(
                     signal,
                     f64::from(SAMPLE_RATE),
                     &partial_hz,
                     *onset_s,
                     attack.residual_s,
-                )
-                // Reported over the schema's whole range whatever band the fit
-                // narrowed to, because this table is what the band was chosen
-                // *from* and a spectrum printed inside the answer is not one.
-                .and_then(|r| density_bands(&r, f64::from(SAMPLE_RATE), &AttackConfig::default()))
-                {
-                    let peak = bands.iter().fold(0.0f64, |m, &(_, p)| m.max(p));
-                    if peak > 0.0 {
-                        spectrum = bands
-                            .into_iter()
-                            .map(|(hz, p)| (hz, 10.0 * (p.max(1e-30) / peak).log10()))
-                            .collect();
-                    }
+                ) {
+                    // Over the schema's whole range whatever band the fit
+                    // narrowed to, because this table is what the band was
+                    // chosen *from*.
+                    spectrum = bands;
                 }
             }
         }
@@ -995,14 +977,9 @@ fn rendered_spectrum(probe: &Preset, survey: &SurveyConfig, key: u8) -> Option<V
             vel: u16::from(REFERENCE_VELOCITY),
         },
     )];
-    let (left, right) = render_to_buffer(&engine, &events, COMB_RENDER_S);
-    let mono: Vec<f32> = left
-        .iter()
-        .zip(&right)
-        .map(|(&l, &r)| 0.5 * (l + r))
-        .collect();
+    let take = render(&engine, &events, COMB_RENDER_S);
     let seed = InharmonicModel::harmonic(f64::from(probe.notes.f0_hz[index]));
-    let analysis = analyze_note(&mono, f64::from(SAMPLE_RATE), seed, &note_config).ok()?;
+    let analysis = analyze_note(&take, f64::from(SAMPLE_RATE), seed, &note_config).ok()?;
     Some(
         analysis
             .decays
@@ -1045,14 +1022,9 @@ fn comb_line(
                 vel: u16::from(REFERENCE_VELOCITY),
             },
         )];
-        let (left, right) = render_to_buffer(&engine, &events, COMB_RENDER_S);
-        let mono: Vec<f32> = left
-            .iter()
-            .zip(&right)
-            .map(|(&l, &r)| 0.5 * (l + r))
-            .collect();
+        let take = render(&engine, &events, COMB_RENDER_S);
         let seed = InharmonicModel::harmonic(f64::from(base.notes.f0_hz[index]));
-        let Ok(analysis) = analyze_note(&mono, f64::from(SAMPLE_RATE), seed, &note_config) else {
+        let Ok(analysis) = analyze_note(&take, f64::from(SAMPLE_RATE), seed, &note_config) else {
             continue;
         };
         let spectrum: Vec<(u32, f64)> = analysis
@@ -1262,12 +1234,11 @@ fn report_damper(library: &SampleLibrary, base: &Preset) -> Result<Option<(u8, f
         let Ok(recording) = audio::load_at(&sample.path, SAMPLE_RATE) else {
             continue;
         };
-        let mono = recording.mono();
-        let Some(t20) = tail_decay_s(&mono, f64::from(SAMPLE_RATE), &config) else {
+        let Some(t20) = tail_decay_s(&recording, f64::from(SAMPLE_RATE), &config) else {
             continue;
         };
         let bands = band_release(
-            &mono,
+            &recording,
             f64::from(SAMPLE_RATE),
             f64::from(base.notes.f0_hz[index]),
             &config,
@@ -1405,14 +1376,9 @@ fn rendered_release_t20(preset: &Preset, key: u8, config: &DamperConfig) -> Opti
         RenderEvent::new(0.05, Event::NoteOn { key, vel: u16::from(REFERENCE_VELOCITY) }),
         RenderEvent::new(0.05 + HOLD_S, Event::NoteOff { key, vel: 64 }),
     ];
-    let (left, right) = render_to_buffer(&engine, &events, RELEASE_RENDER_S);
-    let start = (((0.05 + HOLD_S) * SAMPLE_RATE as f32) as usize).min(left.len());
-    let tail: Vec<f32> = left[start..]
-        .iter()
-        .zip(&right[start..])
-        .map(|(&l, &r)| 0.5 * (l + r))
-        .collect();
-    tail_decay_s(&tail, f64::from(SAMPLE_RATE), config)
+    let take = render(&engine, &events, RELEASE_RENDER_S);
+    let start = ((0.05 + HOLD_S) * SAMPLE_RATE as f32) as usize;
+    tail_decay_s(&take.span(start, take.frames()), f64::from(SAMPLE_RATE), config)
 }
 
 /// The tuner's preset as the engine's, through the file both crates agree on.

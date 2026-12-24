@@ -125,7 +125,7 @@ fn recorded_note(library: &SampleLibrary, key: u8, velocity: u8) -> Option<(Vec<
     let audio = piano_tuner::audio::load_at(&sample.path, SAMPLE_RATE as u32).ok()?;
     let gain_db =
         sample.volume_db + ATTACK_VELTRACK / 100.0 * 40.0 * (f64::from(velocity) / 127.0).log10();
-    Some((audio.mono(), gain_db))
+    Some((audio.fold_down(), gain_db))
 }
 
 /// The *other* velocity layer of the same key: the take floor's partner, a
@@ -146,7 +146,7 @@ fn other_layer(library: &SampleLibrary, key: u8, velocity: u8) -> Option<(Vec<f3
     let audio = piano_tuner::audio::load_at(&sample.path, SAMPLE_RATE as u32).ok()?;
     let gain_db =
         sample.volume_db + ATTACK_VELTRACK / 100.0 * 40.0 * (f64::from(vel) / 127.0).log10();
-    Some((audio.mono(), gain_db, vel))
+    Some((audio.fold_down(), gain_db, vel))
 }
 
 // ------------------------------------------------------------------ the census
@@ -232,7 +232,7 @@ fn recorded_halo(
     let gain_db = sample.volume_db
         + veltrack / 100.0 * 40.0 * (f64::from(velocity) / 127.0).log10()
         - rt_decay * f64::from(HOLD_S);
-    Some((audio.mono(), gain_db, rt_decay))
+    Some((audio.fold_down(), gain_db, rt_decay))
 }
 
 /// The engine's halo, isolated by subtraction — `tools::sympathetic::halo_level`

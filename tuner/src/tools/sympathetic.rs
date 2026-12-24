@@ -239,8 +239,9 @@ fn write_out(options: &Options, preset: &Preset, text: &str) -> Result<()> {
 
 // ------------------------------------------------------------------ duplex
 
-/// One duplex row per key, from the release-resonance recordings.
-fn fit_duplex(library: &SampleLibrary, preset: &Preset) -> Result<Vec<Vec<DuplexMode>>> {
+/// One duplex row per key, from the release-resonance recordings, as loud as a
+/// release has them: for `segments` to bring down.
+pub fn fit_duplex(library: &SampleLibrary, preset: &Preset) -> Result<Vec<Vec<DuplexMode>>> {
     let config = DuplexConfig::default();
     let mut table = vec![Vec::new(); NUM_KEYS];
     // The loudest tier of each key: Salamander ships three (`harmL*` from
@@ -284,7 +285,7 @@ fn fit_duplex(library: &SampleLibrary, preset: &Preset) -> Result<Vec<Vec<Duplex
         };
         let strike_audio = audio::load_at(&strike.path, SAMPLE_RATE)?;
         let Some(loudest) = piano_tuner::estimate::duplex::strongest_peak(
-            &strike_audio.mono(),
+            &strike_audio,
             f64::from(SAMPLE_RATE),
             &config,
         ) else {
@@ -292,9 +293,8 @@ fn fit_duplex(library: &SampleLibrary, preset: &Preset) -> Result<Vec<Vec<Duplex
         };
         let reference = loudest * 10f64.powf(strike.volume_db / 20.0);
 
-        let recording = audio::load_at(path, SAMPLE_RATE)?;
         let gain = 10f32.powf((volume_db / 20.0) as f32);
-        let signal: Vec<f32> = recording.mono().iter().map(|&x| x * gain).collect();
+        let signal = audio::load_at(path, SAMPLE_RATE)?.scaled(gain);
         let partials = partial_frequencies(
             f64::from(preset.notes.f0_hz[index]),
             f64::from(preset.notes.inharmonicity_b[index]),

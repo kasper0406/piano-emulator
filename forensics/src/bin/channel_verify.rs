@@ -190,7 +190,7 @@ fn reference_key(key: u8, vel: u8) -> Result<Audio, Box<dyn std::error::Error>> 
         let mut sampler = Sampler::new(sfz)?;
         let events = [TimedEvent::new(0.0, SamplerEvent::NoteOn { key, vel })];
         let rendered = sampler.render(&events, RENDER_S + 0.2)?;
-        let mono = rendered.mono();
+        let mono = rendered.fold_down();
         let onset = piano_tuner::detect_onset(&mono, f64::from(SAMPLE_RATE));
         let skip = (onset * f64::from(SAMPLE_RATE)).round() as usize;
         let frames = (RENDER_S * f64::from(SAMPLE_RATE)) as usize;
@@ -417,7 +417,7 @@ fn noise(preset: &Preset) -> Result<(), Box<dyn std::error::Error>> {
             let reference = reference_key(key, vel)?;
             let (el, er) = render_key(preset, key, vel);
             let em: Vec<f32> = el.iter().zip(&er).map(|(a, b)| 0.5 * (a + b)).collect();
-            let rm = reference.mono();
+            let rm = reference.fold_down();
             let (rl, rr) = (&reference.channels[0], &reference.channels[1]);
             let vals = [
                 ntt(rl),
@@ -475,7 +475,7 @@ fn melody_section(preset: &Preset) -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("  {:>7}", "spread");
     for (name, audio) in &takes {
-        let detect = audio.mono();
+        let detect = audio.fold_down();
         // channel metric per note
         let mut ch: Vec<(u8, Vec<f64>)> = Vec::new();
         let mut lvl: Vec<(u8, Vec<f64>)> = Vec::new();

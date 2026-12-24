@@ -32,11 +32,13 @@
 //! true by construction, are the control: a residual the estimator returns on
 //! synthetic material is the estimator's, not the piano's.
 
+use crate::audio::Signal;
 use crate::error::{Error, Result};
 use crate::estimate::decay::DecayFit;
 use crate::estimate::strike::StrikeFit;
 use crate::pipeline::NoteAnalysis;
 use crate::stft::{Peak, Stft, StftConfig};
+use crate::tracker::rms_envelope;
 use crate::trajectory::{cents, PartialTrack};
 
 /// Settings for the residual measurements.
@@ -602,19 +604,24 @@ pub fn stereo_balance(left: &[Option<f64>], right: &[Option<f64>]) -> Option<Ste
 ///
 /// The transform conventions are [`stft`](crate::stft)'s: a sinusoid of
 /// amplitude `A` reads `A`.
-pub fn frame_spectrum(signal: &[f32], start: usize, window: usize, pad: usize) -> Result<Vec<f32>> {
+pub fn frame_spectrum(
+    signal: &(impl Signal + ?Sized),
+    start: usize,
+    window: usize,
+    pad: usize,
+) -> Result<Vec<f32>> {
     let end = start
         .checked_add(window)
         .ok_or_else(|| Error::Config("frame does not fit in the signal".into()))?;
-    if end > signal.len() {
+    if end > signal.frames() {
         return Err(Error::Config(format!(
             "a {window}-sample frame at {start} does not fit in {} samples",
-            signal.len()
+            signal.frames()
         )));
     }
     let stft = Stft::new(StftConfig::padded(window, window, pad)?)?;
     let mut out = Vec::new();
-    stft.for_each_frame(&signal[start..end], 1.0, |_, magnitude| {
+    stft.for_each_frame(&signal.span(start, end), 1.0, |_, magnitude| {
         out.clear();
         out.extend_from_slice(magnitude);
     });
@@ -640,18 +647,16 @@ pub struct TransientMetrics {
 }
 
 /// Level, decay and colour of a transient recording.
-pub fn transient_metrics(signal: &[f32], sample_rate: f64) -> Option<TransientMetrics> {
-    if signal.is_empty() || sample_rate <= 0.0 {
+pub fn transient_metrics(
+    signal: &(impl Signal + ?Sized),
+    sample_rate: f64,
+) -> Option<TransientMetrics> {
+    let frames = signal.frames();
+    if frames == 0 || sample_rate <= 0.0 {
         return None;
     }
     let block = ((0.005 * sample_rate) as usize).max(1);
-    let envelope: Vec<f64> = signal
-        .chunks(block)
-        .map(|chunk| {
-            let sum: f64 = chunk.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
-            (sum / chunk.len() as f64).sqrt()
-        })
-        .collect();
+    let envelope = rms_envelope(signal, block);
     let (peak_block, &peak) = envelope
         .iter()
         .enumerate()
@@ -665,10 +670,11 @@ pub fn transient_metrics(signal: &[f32], sample_rate: f64) -> Option<TransientMe
         .position(|&a| a <= target)
         .map_or(f64::INFINITY, |i| i as f64 * block as f64 / sample_rate);
 
-    let total: f64 = signal.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+    let magnitude = signal.magnitude();
+    let total: f64 = magnitude.iter().map(|x| x * x).sum();
     let window = (0.1 * sample_rate) as usize;
-    let window = window.min(signal.len()).next_power_of_two().min(1 << 14);
-    let centroid_hz = if signal.len() >= window && window >= 4 {
+    let window = window.min(frames).next_power_of_two().min(1 << 14);
+    let centroid_hz = if frames >= window && window >= 4 {
         let spectrum = frame_spectrum(signal, 0, window, 1).ok()?;
         let bin_hz = sample_rate / window as f64;
         let (num, den) = spectrum.iter().enumerate().fold((0.0, 0.0), |(n, d), (bin, &m)| {
@@ -685,11 +691,11 @@ pub fn transient_metrics(signal: &[f32], sample_rate: f64) -> Option<TransientMe
     };
 
     Some(TransientMetrics {
-        peak: signal.iter().fold(0.0f64, |m, &x| m.max(f64::from(x).abs())),
-        rms: (total / signal.len() as f64).sqrt(),
+        peak: magnitude.iter().copied().fold(0.0, f64::max),
+        rms: (total / frames as f64).sqrt(),
         decay_s,
         centroid_hz,
-        duration_s: signal.len() as f64 / sample_rate,
+        duration_s: frames as f64 / sample_rate,
     })
 }
 

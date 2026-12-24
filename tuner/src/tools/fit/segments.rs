@@ -32,6 +32,12 @@ type Layers = Vec<([u8; 2], Vec<Vec<f32>>)>;
 /// first, and picks up what the first moved in the note's own total.
 const PASSES: usize = 2;
 
+/// Where the last window read ends, samples.
+fn read_from_onset(channels: &[Vec<f32>]) -> usize {
+    let rate = f64::from(SAMPLE_RATE);
+    power_onset(channels, rate) + (CAP_WINDOWS_S[1].1 * rate) as usize
+}
+
 /// Runs the stage on `preset` in place. `only`, if not empty, restricts it to
 /// those keys.
 pub fn cap_segments(
@@ -55,9 +61,7 @@ pub fn cap_segments(
                     let audio = audio::load_at(&s.path, SAMPLE_RATE)
                         .map_err(|e| format!("key {key}: {}: {e}", s.path.display()))?;
                     // No more than is read, and a tenth of a second.
-                    let rate = f64::from(SAMPLE_RATE);
-                    let read = ((CAP_WINDOWS_S[1].1 + 0.1) * rate) as usize;
-                    let end = power_onset(&audio.channels, rate) + read;
+                    let end = read_from_onset(&audio.channels) + SAMPLE_RATE as usize / 10;
                     let mut channels = audio.channels;
                     for channel in &mut channels {
                         channel.truncate(end);
@@ -92,9 +96,12 @@ pub fn cap_segments(
                     for &v in velocities {
                         let excess = segment_excess_db(&engine, key, v, recording);
                         if excess.iter().any(|x| x.is_nan()) {
-                            return Err(format!(
-                                "key {key}, velocity {v}: the recording is too short"
-                            ));
+                            let why = if recording[0].len() < read_from_onset(recording) {
+                                "too short"
+                            } else {
+                                "silent where the segments are read"
+                            };
+                            return Err(format!("key {key}, velocity {v}: the recording is {why}"));
                         }
                         for (w, x) in worst.iter_mut().zip(excess) {
                             *w = w.max(x);
