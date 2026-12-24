@@ -19,6 +19,8 @@ cd "$root"
 cargo build --quiet --locked --profile dist -p piano-emulator-ffi
 mkdir -p "$out"
 cp "$root"/presets/*.toml "$root/ATTRIBUTION.md" "$out/"
+cp "$here/AUv3/Info.plist" "$out/AUv3-Info.plist"
+cp "$here/project.yml" "$out/"
 
 swift() {
     swiftc -swift-version 5 -target arm64-apple-macos14.0 -I "$here/Support/CPianoEmulator" "$@"
