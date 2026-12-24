@@ -474,7 +474,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     // `unison` is never part of the default run: it is a stage somebody asks for.
     let wants_unison = set.is_none() && stages.iter().any(|s| s == "unison");
 
-    let sfz = data.join("SalamanderGrandPiano-V3+20200602.sfz");
+    let sfz = piano_tuner::adapter::instrument_path(&data)?;
     if !sfz.exists() {
         eprintln!(
             "the reference piano is not here: {}\nrun data/fetch_salamander.sh first (707 MiB).",

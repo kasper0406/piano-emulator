@@ -292,6 +292,7 @@ body_mix = 0.5
 lf_radiation_hz = 40.0
 shelf_hz = 4000.0
 shelf_gain_db = 0.0
+output_gain_db = 1.58
 
 [soundboard.open_plate]
 plate_mix = 0.74

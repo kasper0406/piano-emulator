@@ -7,9 +7,10 @@
 //! strings alone.
 //!
 //! The master chain is output gain, a 10 Hz DC blocker, a gentle high shelf
-//! (the board radiates less efficiently as frequency rises), the host's
-//! master output level ([`OUTPUT_LEVEL_DB`], unity unless a host sets one) and
-//! a soft-knee safety limiter that is bit-transparent below -1 dBFS.
+//! (the board radiates less efficiently as frequency rises), the preset's own
+//! output gain, the host's master output level ([`OUTPUT_LEVEL_DB`], unity
+//! unless a host sets one) and a soft-knee safety limiter that is
+//! bit-transparent below -1 dBFS.
 //!
 //! # The virtual microphone pair (`PHYSICS.md` §8)
 //!
@@ -1067,6 +1068,9 @@ pub struct Soundboard {
     lf_state: [(f32, f32); 2],
     shelf_b: f32,
     shelf_state: [f32; 2],
+    /// The preset's own output gain, `output_gain_db`. Constant for the life of
+    /// the board, so it needs no ramp.
+    output_gain: f32,
     /// The host's master output level, the last linear stage before the
     /// limiter.
     level: OutputLevel,
@@ -1076,9 +1080,10 @@ pub struct Soundboard {
 /// signal, after every filter of the master chain and immediately before
 /// [`soft_clip`], so that it scales what reaches the limiter and nothing else.
 ///
-/// Not a preset field. Everything the preset describes — the instrument, and
-/// every level quoted against `OUTPUT_GAIN` (the mechanism noise, the culling
-/// floors, the limiter's own budget) — is upstream of it and cannot see it.
+/// Not a preset field: the preset has its own gain, `output_gain_db`, which this
+/// multiplies and which a host never sees. The instrument, and every level
+/// quoted against `OUTPUT_GAIN` (the mechanism noise, the culling floors), is
+/// upstream of both.
 ///
 /// At unity, which is where it starts and where a host that never sets it
 /// leaves it, the gain is exactly `1.0` and `soft_clip(1.0 * y)` is
@@ -1097,6 +1102,16 @@ struct OutputLevel {
     left: usize,
     /// This block's gain, sample by sample, shared by both channels.
     gains: [f32; BLOCK],
+}
+
+/// [`db_to_amp`], but 0 dB is exactly unity and not whatever `powf` rounds
+/// 10^0 to.
+fn db_to_gain(db: f32) -> f32 {
+    if db == 0.0 {
+        1.0
+    } else {
+        db_to_amp(db)
+    }
 }
 
 impl OutputLevel {
@@ -1118,8 +1133,7 @@ impl OutputLevel {
             return;
         }
         let db = db.clamp(OUTPUT_LEVEL_DB.0, OUTPUT_LEVEL_DB.1);
-        // 0 dB is exactly unity, not whatever `powf` rounds 10^0 to.
-        let target = if db == 0.0 { 1.0 } else { db_to_amp(db) };
+        let target = db_to_gain(db);
         self.db = db;
         // Asking again for where a ramp is already heading leaves it running:
         // a host that restates its level every block must not keep pushing
@@ -1195,6 +1209,7 @@ impl Soundboard {
             lf_state: [(0.0, 0.0); 2],
             shelf_b: 1.0 - (-std::f32::consts::TAU * voicing.shelf_hz / SAMPLE_RATE).exp(),
             shelf_state: [0.0; 2],
+            output_gain: db_to_gain(voicing.output_gain_db),
             level: OutputLevel::unity(),
         }
     }
@@ -1358,6 +1373,7 @@ impl Soundboard {
             out_r[i] = (direct * dry_r + mix * (plate_r[i] + body[i])) * OUTPUT_GAIN;
         }
         let shelf_g = self.shelf_gain;
+        let output_gain = self.output_gain;
         let lf_b0 = self.lf_b0;
         let lf_a1 = self.lf_a1;
         self.level.advance();
@@ -1374,10 +1390,11 @@ impl Soundboard {
                 // High shelf as a one-pole crossover: low band passes at unity,
                 // the remainder (the high band) is scaled by the shelf gain.
                 shelf += self.shelf_b * (hp - shelf);
-                // The host's level is the last linear stage: it moves what
-                // reaches the limiter and touches no filter state, so the
-                // flushes below see exactly what they always saw.
-                *x = soft_clip(level * (shelf_g * hp + (1.0 - shelf_g) * shelf));
+                // The preset's gain and then the host's level are the last
+                // linear stages: they move what reaches the limiter and touch
+                // no filter state, so the flushes below see exactly what they
+                // always saw.
+                *x = soft_clip(level * (output_gain * (shelf_g * hp + (1.0 - shelf_g) * shelf)));
             }
             // Flush inaudible recursive tails to exact zero so hosts without
             // hardware FTZ never burn CPU in subnormal arithmetic during silence.

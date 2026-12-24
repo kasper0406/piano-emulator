@@ -84,6 +84,12 @@ pub const MAX_FALSE_BEAT_DB: f32 = 0.0;
 /// over it loads and is played at the bound (`DECISIONS.md` 625).
 pub const MAX_FALSE_BEAT_CENTS: f32 = 10.0;
 
+/// The largest split a fit still takes for a false beat, as a share of its
+/// partial's frequency. A twentieth is 84 cents: past it the two are two pitches
+/// and not one that beats, no flaw of one wire puts them that far apart, and in
+/// the lowest octave a rate read that fast is not the string's.
+pub const MAX_FALSE_BEAT_SHARE: f64 = 0.05;
+
 /// The fastest split a fit may step to on a partial at `partial_hz`, in hertz.
 pub fn max_false_beat_hz(partial_hz: f64) -> f64 {
     let ratio = (f64::from(MAX_FALSE_BEAT_CENTS) / 1200.0).exp2();
@@ -636,6 +642,14 @@ pub struct SoundboardVoicing {
     pub shelf_hz: f32,
     #[serde(serialize_with = "short::scalar")]
     pub shelf_gain_db: f32,
+    /// The preset's own output gain, dB; see
+    /// `engine::preset::SoundboardVoicing::output_gain_db`.
+    #[serde(
+        default,
+        skip_serializing_if = "is_zero",
+        serialize_with = "short::scalar"
+    )]
+    pub output_gain_db: f32,
     pub open_plate: OpenPlateVoicing,
     pub body_modes: Vec<BodyMode>,
     /// The strings' radiated response between their partials; absent is the
@@ -1504,6 +1518,8 @@ impl Preset {
         positive("soundboard.shelf_hz", s.shelf_hz)?;
         finite("soundboard.shelf_gain_db", s.shelf_gain_db)?;
         finite("soundboard.body_mix", s.body_mix)?;
+        piano_emulator_schema::validate_output_gain_db(s.output_gain_db)
+            .map_err(|e| Error::Preset(e.to_string()))?;
         if s.body_modes.is_empty() {
             return Err(Error::Preset("soundboard.body_modes is empty".into()));
         }
@@ -2780,6 +2796,10 @@ mod tests {
             "felt-intimate.toml",
             "vintage-honkytonk.toml",
             "bright-stage.toml",
+            "warm-grand.toml",
+            "felt-upright.toml",
+            "fortepiano.toml",
+            "small-grand.toml",
         ] {
             let path = presets_dir.join(name);
             let text = std::fs::read_to_string(&path).expect("read");
@@ -3249,7 +3269,7 @@ mod tests {
 
     #[test]
     fn both_crates_refuse_the_same_broken_voicing() {
-        let breakages: [fn(&mut Preset); 161] = [
+        let breakages: [fn(&mut Preset); 164] = [
             // The two motion mechanisms, on the same bounds the engine states.
             |p| p.notes.false_beat = vec![Vec::new(); NUM_KEYS - 1],
             // The provenance list: real keys, in order, once each.
@@ -3623,6 +3643,9 @@ mod tests {
             |p| p.voicing.damper_weight[0].weight = -0.1,
             |p| p.voicing.damper_weight[0].weight = MAX_DAMPER_WEIGHT + 1.0,
             |p| p.voicing.damper_weight[0].hz = 0.5,
+            |p| p.soundboard.output_gain_db = 24.5,
+            |p| p.soundboard.output_gain_db = -24.5,
+            |p| p.soundboard.output_gain_db = f32::NAN,
             |p| p.voicing.longitudinal_gain = -0.01,
             |p| p.voicing.longitudinal_gain = 1.01,
             |p| p.hammer.velocity_curve.velocities[0] = 1.00005,

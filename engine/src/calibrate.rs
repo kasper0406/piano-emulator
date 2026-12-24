@@ -101,8 +101,11 @@ impl MechanismCalibration {
         //
         // The body's ring after the blow is left out: the action is quoted against the
         // strike, not against how long the case rings.
+        // So is the preset's output gain, which is not to reach the mechanism's levels, not even
+        // through the limiter.
         let mut voicing = preset.soundboard.clone();
         voicing.body_mix = 0.0;
+        voicing.output_gain_db = 0.0;
         let mut board = Soundboard::new(&voicing);
         let mut strike_peak = [0.0f32; ANCHOR_KEYS.len()];
         for (slot, &key) in strike_peak.iter_mut().zip(&ANCHOR_KEYS) {

@@ -992,6 +992,17 @@ pub struct SoundboardVoicing {
     pub shelf_hz: f32,
     #[serde(serialize_with = "short::scalar")]
     pub shelf_gain_db: f32,
+    /// The preset's own output gain, dB: where the instrument sits against the
+    /// other presets. It multiplies the finished signal just ahead of the
+    /// host's level and the limiter, so nothing inside the instrument — the
+    /// sympathetic loop, the culling floors, the mechanism noise — can see it
+    /// (`DECISIONS.md` 654). Absent is 0 dB, bit for bit no gain at all.
+    #[serde(
+        default,
+        skip_serializing_if = "is_zero",
+        serialize_with = "short::scalar"
+    )]
+    pub output_gain_db: f32,
     /// The 42.7 ms open spruce soundboard and lid radiator.
     pub open_plate: OpenPlateVoicing,
     /// Body modes. Their frequencies are kept off the equal-tempered grid so
@@ -2054,6 +2065,8 @@ impl Preset {
         finite("soundboard.shelf_gain_db", s.shelf_gain_db)?;
         finite("soundboard.board_mix", s.board_mix)?;
         finite("soundboard.body_mix", s.body_mix)?;
+        piano_emulator_schema::validate_output_gain_db(s.output_gain_db)
+            .map_err(|e| PresetError::Invalid(e.to_string()))?;
         if s.body_modes.is_empty() {
             return Err(PresetError::invalid("soundboard.body_modes is empty"));
         }
@@ -3493,7 +3506,7 @@ mod tests {
 
         // Every one of these would reach the DSP as a divide by zero, a NaN,
         // or a resonator pole outside the unit circle.
-        let breakages: [fn(&mut Preset); 176] = [
+        let breakages: [fn(&mut Preset); 179] = [
             |p: &mut Preset| p.notes.f0_hz[3] = 0.0,
             |p: &mut Preset| p.notes.sigma0[3] = -1.0,
             |p: &mut Preset| p.notes.inharmonicity_b[3] = -1e-4,
@@ -3507,6 +3520,9 @@ mod tests {
             |p: &mut Preset| p.soundboard.lf_radiation_hz = 5.0,
             |p: &mut Preset| p.voicing.longitudinal_gain = -0.1,
             |p: &mut Preset| p.hammer.reflection_gain = 0.0,
+            |p: &mut Preset| p.soundboard.output_gain_db = 24.5,
+            |p: &mut Preset| p.soundboard.output_gain_db = -24.5,
+            |p: &mut Preset| p.soundboard.output_gain_db = f32::NAN,
             |p: &mut Preset| p.soundboard.body_modes[0].q = 0.0,
             |p: &mut Preset| {
                 p.voicing.unison_layout[2].share.pop();
@@ -4120,6 +4136,7 @@ mod tests {
         neutral.voicing.strike_direction = None;
         neutral.voicing.mics = None;
         neutral.voicing.longitudinal_gain = 0.0;
+        neutral.soundboard.output_gain_db = 0.0;
         let text = neutral.to_toml();
         for field in [
             "inharmonicity_b4",
@@ -4129,6 +4146,7 @@ mod tests {
             "voicing.bridge",
             "voicing.mics",
             "longitudinal_gain",
+            "output_gain_db",
             "duplex",
             "pan_spread",
             "comb_floor",

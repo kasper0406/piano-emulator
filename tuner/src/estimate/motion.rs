@@ -77,7 +77,8 @@ use crate::motion::Motion;
 use crate::numeric::median;
 use crate::preset::{
     max_false_beat_hz, FalseBeat, StrikeDirection, MAX_FALSE_BEATS_PER_KEY, MAX_FALSE_BEAT_DB,
-    MAX_FALSE_BEAT_HZ, MAX_STRIKE_DIRECTION_DB, MIN_FALSE_BEAT_DB, MIN_FALSE_BEAT_HZ,
+    MAX_FALSE_BEAT_HZ, MAX_FALSE_BEAT_SHARE, MAX_STRIKE_DIRECTION_DB, MIN_FALSE_BEAT_DB,
+    MIN_FALSE_BEAT_HZ,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -131,6 +132,8 @@ pub struct Companion {
     pub k: u32,
     /// Where the second component sits, in hertz from the first.
     pub hz: f64,
+    /// Where the partial itself is, Hz.
+    pub partial_hz: f64,
     /// How loud it is, in dB under the first.
     pub db: f64,
     /// The beat depth it was inverted from, dB.
@@ -141,10 +144,12 @@ pub struct Companion {
 
 impl Companion {
     /// Whether this row is inside the schema's own bounds — a rate a false beat
-    /// can have and a level the engine can be asked for.
+    /// can have and a level the engine can be asked for — and near enough to its
+    /// partial to be its beat ([`MAX_FALSE_BEAT_SHARE`]).
     pub fn in_range(&self) -> bool {
         (f64::from(MIN_FALSE_BEAT_HZ)..=f64::from(MAX_FALSE_BEAT_HZ)).contains(&self.hz)
             && (f64::from(MIN_FALSE_BEAT_DB)..=f64::from(MAX_FALSE_BEAT_DB)).contains(&self.db)
+            && self.hz <= MAX_FALSE_BEAT_SHARE * self.partial_hz
     }
 }
 
@@ -204,6 +209,7 @@ pub fn fit_false_beat(key: u8, motions: &[(u32, Motion)], config: &MotionConfig)
             m.companion_db().map(|db| Companion {
                 k: *k,
                 hz: m.beat_rate_hz,
+                partial_hz: m.mean_hz,
                 db,
                 depth_db: m.beat_depth_db,
                 peak_db: m.peak_db,
@@ -987,6 +993,24 @@ mod tests {
         assert_eq!(fit.verdict, FalseBeatVerdict::NoneInRange);
         assert!(fit.rows.is_empty());
         assert_eq!(fit.measured.len(), 3);
+    }
+
+    /// A0 of a Yamaha C3: 2.7 Hz on a partial at 27.4 is 160 cents, more than a
+    /// semitone and not a beat. The same rate two octaves up is one.
+    #[test]
+    fn a_companion_a_tenth_of_its_partials_frequency_away_is_not_a_beat() {
+        let rows = |f0: f64| {
+            let cells: Vec<(u32, Motion)> = [2.68, 0.5, 0.8, 0.6]
+                .iter()
+                .zip(1u32..)
+                .map(|(&hz, k)| (k, Motion { mean_hz: f64::from(k) * f0, ..motion(depth_for(-6.0), hz) }))
+                .collect();
+            let fit = fit_false_beat(21, &cells, &MotionConfig::default());
+            assert_eq!(fit.measured.len(), 4);
+            fit.rows.iter().map(|r| r.k).collect::<Vec<_>>()
+        };
+        assert_eq!(rows(27.4), [2, 3, 4]);
+        assert_eq!(rows(110.0), [1, 2, 3, 4]);
     }
 
     /// Fewer partials than the correlation test needs is not a licence to skip

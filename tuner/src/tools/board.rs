@@ -143,9 +143,9 @@ fn under_the_thump(preset: &Preset) -> Result<f32, String> {
 }
 
 /// The widest `stereo_width`, less one step, at which the notes stand still: side over mid
-/// steps from key to key as the recordings' does, a tune does not move between
+/// steps from key to key as the recordings' does, no key lags by more than a head is wide, a tune does not move between
 /// the ears, no preset that is to be wider is narrower, and the median key is no
-/// wider than the recordings'. The first is the preset's own; the next two are
+/// wider than the recordings'. The first two are the preset's own; the next two are
 /// read with the other presets as shipped. With `melody`, Salamander's
 /// recordings, the melody board's columns of place hold too.
 fn stereo_width(
@@ -194,6 +194,7 @@ fn stereo_width(
             }
             let chord = image::chord(&so_wide).side_db;
             let mut faults = image::side_step_faults(&sides);
+            faults.extend(image::lag_faults(&so_wide));
             if !partners.is_empty() {
                 faults.extend(image::tune_faults(&steps));
             }
@@ -283,7 +284,9 @@ mod tests {
     /// of it is given.
     #[test]
     fn the_ring_is_set_where_the_recordings_have_it() {
-        let preset = shipped("default");
+        let mut preset = shipped("default");
+        // The floors below are amplitudes, given for the instrument's own level.
+        preset.soundboard.output_gain_db = 0.0;
         let asked = |mix: f32, floor: f32| {
             let mut piano = preset.clone();
             piano.soundboard.body_mix = mix;

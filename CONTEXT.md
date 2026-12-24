@@ -80,10 +80,12 @@ the shipped file, so the diff is the fix's footprint), and
 cannot see this class of defect: its fixed 65536-sample window is not the
 survey's per-note geometry.
 
-**Three measured pianos, one factory.** `salamander-c5` (Yamaha C5, CC BY 3.0),
+**Four measured pianos, one factory.** `salamander-c5` (Yamaha C5, CC BY 3.0),
 `concert-grand-d` (Steinway D concert grand, bitKlavier Grand "Piano Bar"
-image, Princeton, CC BY 4.0) and `upright-parlour` (Knight upright, VCSL,
-CC0 1.0). **Preset names are descriptive, never brand names**; the instrument,
+image, Princeton, CC BY 4.0), `upright-parlour` (Knight upright, VCSL,
+CC0 1.0) and `small-grand` (Yamaha C3, Headroom Piano, CC BY 4.0; D653). The
+voiced presets are recipes in `tuner/src/tools/voice.rs` (D650), and all play at
+one loudness (D652). **Preset names are descriptive, never brand names**; the instrument,
 library, author and licence live in `ATTRIBUTION.md` and in each preset's own
 `description` field, and the standing rule — licence + URL recorded in
 `ATTRIBUTION.md` *and* in the fetch script *before* a parameter ships — is now

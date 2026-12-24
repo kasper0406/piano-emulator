@@ -1056,6 +1056,49 @@ static SPECS: &[LibrarySpec] = &[
              library; its pedal term has four takes each way.",
         ],
     },
+    LibrarySpec {
+        id: "headroom-piano",
+        instrument: "Yamaha C3 grand (Headroom Piano, close pair)",
+        credit: "Bengt Nilsson; SFZ version by kinwie",
+        licence: "CC BY 4.0 — https://creativecommons.org/licenses/by/4.0/",
+        source_url: "https://github.com/sfzinstruments/BengtNilsson.HeadroomPiano",
+        published_rate_hz: 44_100,
+        delivered_rate_hz: 48_000,
+        extension: "wav",
+        source: Source::Generated,
+        layout: Layout::Interval { lo: 21, step: 3, extra: &[] },
+        // The bands of the library's own map, which plays each layer at the
+        // level it was recorded at at the top of its band and nowhere else:
+        // its group volumes (13.3, 6.2, 3.3, 1.1, 0 dB) are its velocity law
+        // undone there.
+        bands: Bands::Explicit(&[(1, 59), (60, 89), (90, 105), (106, 119), (120, 127)]),
+        notes: FilePattern {
+            dir: "Samples",
+            template: "HEADROOM PIANO LEVEL{layer} CLOSE {key}",
+            octave_offset: 0,
+            key_offset: 0,
+        },
+        mechanism: &[],
+        ampeg_release_s: 1.0,
+        caveats: &[
+            "NO MECHANISM RECORDINGS: no key-off, no release, no pedal. The `noise` \
+             stage, the duplex fit and the halo read off release resonances have no \
+             material here, and what they write is inherited.",
+            "RESAMPLED ONCE, OFFLINE, 44100 -> 48000, by audio::resample, from 16-bit \
+             files. The floor of the close pair is -103 dBFS in 4-8 kHz, the format's \
+             own, and -65 in 20-60 Hz, the room's: a pianissimo peaks at -28, so its \
+             partials above 4 kHz are not in the recording.",
+            "FIVE LAYERS, NOT NORMALISED: 6.8, 3.6, 3.9 and 4.0 dB apart at the median. \
+             No sign of noise reduction: the floor is the same under a note as after it.",
+            "ONSETS ARE TRIMMED UNEVENLY, 0 to 14 ms before the strike and up to 31 ms on \
+             C4, A3 and C8 fortissimo. From A5 up the last second is faded to silence, so \
+             late decay there is the editor's.",
+            "THE LIBRARY'S OWN MAP IS NOT READ: it is built from #include and #define, \
+             it plays the close pair and the Decca tree together, and its volumes are \
+             a velocity law. The Decca tree is not unpacked: its fortissimo layer was \
+             turned down.",
+        ],
+    },
 ];
 
 #[cfg(test)]

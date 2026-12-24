@@ -12,7 +12,7 @@ use piano_tuner::SampleLibrary;
 #[test]
 #[cfg_attr(debug_assertions, ignore = "a release-mode measurement")]
 fn a_measured_presets_partials_hold_their_pitch_as_its_recordings_do() {
-    for name in ["salamander-c5", "upright-parlour"] {
+    for name in ["salamander-c5", "upright-parlour", "small-grand"] {
         let sfz = plan_for(name).expect("a measured preset").sfz();
         if !sfz.exists() {
             eprintln!("no {} in this tree; skipping {name}", sfz.display());

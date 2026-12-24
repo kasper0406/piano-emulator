@@ -95,11 +95,12 @@ the preset factory, in the order the stages run:
         against MAX_MECHANISM_LEVEL_DB, a group that fails it inheriting
         --base's table rather than writing one (DECISIONS.md 531). It has
         no render in it, is re-entrant, and may write in place.
-  retune <instrument.sfz> --preset <in.toml> --out <f>
+  retune <instrument.sfz> --preset <in.toml> --out <f> [--keep-refused]
         last, on a measured preset: level, presence where its plan has it,
         the board's body_mix and stereo_width, ring, level again, segments
         and the strike's velocity law, then the gates of the test suite.
-        Writes --out only if every gate passes (DECISIONS.md 679-681)
+        Writes --out only if every gate passes (DECISIONS.md 679-681), and
+        with --keep-refused what did not pass, as <out>.refused
   mics [data/salamander] [preset.toml] [--out <f>] [--stage <name>]...
         stage 2, the microphone pair: [voicing.mics]. --stage geometry
         inverts spacing_m and span_m from the recording's own interchannel
@@ -108,6 +109,12 @@ the preset factory, in the order the stages run:
         and --stage modal the board's mode-controlled band, both on the engine's render against the same recordings.
         All but profile run when --stage is not given. --no-holdout skips
         the held-out velocity check.
+
+the presets that are voiced and not measured (tuner/src/tools/voice.rs):
+  voice <name>...|all [--dir presets] [--out presets]
+        writes them from their recipes, evens the compass, sets the loudness
+  voice --loudness [--dir presets] [--out presets]
+        brings every preset in the directory to that loudness by its output gain
 
 the listening material, per preset, against its OWN library:
   listen <data-dir> <preset.toml> [renders/<name>]
@@ -205,6 +212,7 @@ fn run(args: Vec<String>) -> Exit {
         Some("retune") => tools::retune::run(rest()),
         Some("listen") => tools::listen::run(rest()),
         Some("tail") => tools::tail::run(rest()),
+        Some("voice") => tools::voice::run(rest()),
         Some("bench") => tools::bench::run(rest()),
         Some("compass") => tools::compass::run(rest()),
         Some("melody") => tools::melody::run(rest()),

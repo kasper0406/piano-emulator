@@ -134,6 +134,57 @@ from it:**
    It is kept in the tree as `shipped-VCSL-generated.sfz` for reference and
    nothing reads it.
 
+## `presets/small-grand.toml` — Yamaha C3 grand
+
+Estimated from the close pair of the **Headroom Piano**: a Yamaha C3 sampled
+in 2002 at Headroom Recordings, Karlstad, Sweden, in a room of 120 m².
+
+| | |
+|---|---|
+| instrument | Yamaha C3 grand |
+| library | Headroom Piano, close microphones |
+| author | **Bengt Nilsson** (<http://www.bengtnilsson.com/samplelibraries.html>); SFZ version by kinwie |
+| licence | **CC BY 4.0** — <https://creativecommons.org/licenses/by/4.0/> |
+| licence provenance | the repository's `LICENSE` is the CC BY 4.0 legal code, and its README states "This work is licensed under a Creative Commons Attribution 4.0 International License" and "with the author's permission as long keeping the original instrument name". The author's own page calls the library a "FREEBIE" and names no licence |
+| source | <https://github.com/sfzinstruments/BengtNilsson.HeadroomPiano>, commit `2a7df3f7252227a3484202c1d61bc1bfe352a971` |
+| shape | 30 keys at minor thirds A0–C8, 5 velocity layers, two microphone positions, published at 44.1 kHz / 16 bit |
+| fetch | `data/fetch_headroom_piano.sh` |
+| ships | estimated parameters plus authored clean-room `open_plate` spruce soundboard voicing |
+| does not ship | the recordings, in any form, whole or excerpted |
+
+**What is part of every number estimated from it:**
+
+1. **Struck notes only.** There is no key-off, release or pedal recording, so
+   the action's noise and the halo are inherited, and there are no duplex segments.
+2. **Resampled once, offline, 44 100 → 48 000 Hz**, like the upright, and
+   16-bit: a pianissimo's partials above 4 kHz are under the format's floor.
+3. **The close pair only.** In the Decca recordings the loudest layer has been
+   turned down: 0.7 dB over the fourth, against 4.0 on the close pair.
+4. **The layers are not normalised** and there is no sign of noise reduction,
+   but the onsets are trimmed unevenly and the top octaves' tails are faded.
+
+## `presets/warm-grand.toml` — voiced from salamander-c5
+
+`presets/salamander-c5.toml` with its hammers, lid, radiation and shelf
+changed by hand (`tuner/src/tools/voice.rs`). The strings, tuning, decay and
+texture are still estimates from the **Salamander Grand Piano V3** by
+**Alexander Holm**, **CC BY 3.0** — <https://creativecommons.org/licenses/by/3.0/>
+— as stated above for that preset.
+
+## `presets/felt-upright.toml` — voiced from upright-parlour
+
+`presets/upright-parlour.toml` with its hammers, microphones, radiation and
+mechanism noise changed by hand (`tuner/src/tools/voice.rs`). The strings,
+tuning and decay are still estimates from VCSL's **"Upright Piano, Knight"** by
+**Versilian Studios LLC**, sampled by **Simon Dalzell**, **CC0 1.0**.
+
+## The fortepiano's sources
+
+`presets/fortepiano.toml` is computed from published dimensions and measures no
+recording: string lengths and gauges from M. Latcham's thesis (Edinburgh, 1998,
+<https://era.ed.ac.uk/items/cb79d241-3e72-4e5e-961f-44576d9bfe55>), hammer
+masses and the leather's force from B. Bokiau's (Louvain, 2016).
+
 ---
 
 ## Candidates examined and refused
@@ -152,7 +203,6 @@ is a checkable claim rather than a memory.
 | **City Piano** (bigcat Instruments) | Baldwin baby grand | Deliberately dry and well shaped, but the packager's public-domain claim has **no upstream provenance for the raw recordings**, and distribution is MediaFire only. Flagged, not taken. |
 | **Upright Piano KW** (FreePats) | Kawai upright | CC0 and clean, but **disqualified by its material rather than its licence**: the map is `loop_mode=loop_continuous` and the files are truncated to the loop — A4 fortissimo is **2.96 s long**. There is no decay to measure, so `tail`, `decay`, `sympathetic` and `halo` all read a cut tape. |
 | **VCSL "Grand Piano, S Model B 1895"** | 1895 Steinway B | CC0, 42 keys whole-tone — but its own folder carries `NORMALIZED.txt`: "The sustain and non-sustain articulations for this instrument have been normalized." Usable for tuning, inharmonicity and decay; useless for `level` and the velocity law. A candidate for a later voice, with that written down. |
-| **Headroom Piano** (Bengt Nilsson) | Yamaha C3 | CC BY 4.0 and usable; adds little next to Salamander's C5. |
 | **FreePats honky-tonk** (Francis Bacon player piano) | player piano | CC0; a period voice for a later range, too small for a factory run today. |
 | **FreePats YDP Grand** | Yamaha Disklavier Pro | CC BY 3.0, but **SF2 only** and 36 MiB — too little material to be worth a factory run. |
 

@@ -568,6 +568,16 @@ fn the_grands_fundamentals_hold_their_place() {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
 #[cfg_attr(
+    all(not(headroom), not(debug_assertions)),
+    ignore = "needs data/headroom-piano"
+)]
+fn the_small_grands_fundamentals_hold_their_place() {
+    the_fundamentals_hold_their_place("small-grand");
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+#[cfg_attr(
     all(not(salamander), not(debug_assertions)),
     ignore = "needs data/salamander"
 )]

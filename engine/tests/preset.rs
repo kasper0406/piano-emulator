@@ -279,6 +279,10 @@ fn all_shipped_presets_load_validate_and_render_cleanly() {
         "felt-intimate.toml",
         "vintage-honkytonk.toml",
         "bright-stage.toml",
+        "warm-grand.toml",
+        "felt-upright.toml",
+        "fortepiano.toml",
+        "small-grand.toml",
     ] {
         let path = presets_dir.join(name);
         let preset = Preset::load(&path).unwrap_or_else(|e| panic!("{name} loads: {e}"));
@@ -310,9 +314,8 @@ fn all_shipped_presets_load_validate_and_render_cleanly() {
         );
     }
 
-    // The three generalization presets plus upright-parlour must serialize
-    // byte-for-byte identically, leave single-string bass detuning at 0.0 on the
-    // generalization presets, and stay strictly below the -1 dBFS safety limiter
+    // Every preset must serialize byte-for-byte identically, leave single-string
+    // bass detuning at 0.0 on the generalization presets, and stay strictly below the -1 dBFS safety limiter
     // on the repo's reference ten-note velocity-127 fortissimo chord
     // (`DECISIONS.md` 42, 277; `forensics/src/bin/limiter_probe.rs`).
     let ff_chord: Vec<RenderEvent> = [36u8, 43, 48, 52, 55, 60, 64, 67, 72, 76]
@@ -320,10 +323,17 @@ fn all_shipped_presets_load_validate_and_render_cleanly() {
         .map(|key| RenderEvent::new(0.0, Event::NoteOn { key, vel: 127 }))
         .collect();
     for name in [
+        "default.toml",
+        "salamander-c5.toml",
+        "concert-grand-d.toml",
         "felt-intimate.toml",
         "vintage-honkytonk.toml",
         "bright-stage.toml",
         "upright-parlour.toml",
+        "warm-grand.toml",
+        "felt-upright.toml",
+        "fortepiano.toml",
+        "small-grand.toml",
     ] {
         let path = presets_dir.join(name);
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{name} reads: {e}"));
@@ -333,7 +343,7 @@ fn all_shipped_presets_load_validate_and_render_cleanly() {
             text,
             "{name} is not byte-for-byte canonical; re-emit with `piano-emulator preset`"
         );
-        if name != "upright-parlour.toml" {
+        if ["felt-intimate.toml", "vintage-honkytonk.toml", "bright-stage.toml"].contains(&name) {
             for (i, (&u, &c)) in preset
                 .notes
                 .unison
@@ -364,9 +374,11 @@ fn all_shipped_presets_load_validate_and_render_cleanly() {
 }
 
 /// The three generalization presets occupy distinct acoustic regimes:
-/// dark soft-felt, wide-detuned vintage upright, and bright dynamically compressed stage.
+/// dark soft-felt, wide-detuned vintage upright, and bright stage.
 #[test]
 fn generalization_presets_have_distinct_physical_signatures() {
+    use rustfft::{num_complex::Complex, FftPlanner};
+
     let presets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../presets");
     let default = Preset::load(&presets_dir.join("default.toml")).unwrap();
     let felt = Preset::load(&presets_dir.join("felt-intimate.toml")).unwrap();
@@ -395,31 +407,37 @@ fn generalization_presets_have_distinct_physical_signatures() {
         );
     }
 
-    // Bright-stage has a noticeably compressed dynamic range (vel=110 vs vel=35 dB delta).
-    let rms = |preset: &Preset, vel: u16| -> f32 {
+    // Bright-stage answers the key like the default, and is brighter by the blow:
+    // its share of energy above 2 kHz rises with velocity and is over the default's.
+    let c4_at = |preset: &Preset, vel: u16| -> (f32, f32) {
         let ev = vec![
             RenderEvent::new(0.0, Event::NoteOn { key: 60, vel }),
             RenderEvent::new(0.4, Event::NoteOff { key: 60, vel: 64 }),
         ];
         let (l, r) = render_to_buffer(preset, &ev, 0.5);
-        let energy: f32 = l
-            .iter()
-            .zip(&r)
-            .map(|(a, b)| {
-                let m = 0.5 * (a + b);
-                m * m
-            })
-            .sum();
-        (energy / l.len() as f32).sqrt()
+        let mut bins: Vec<Complex<f32>> =
+            l.iter().zip(&r).map(|(a, b)| Complex::new(0.5 * (a + b), 0.0)).collect();
+        let n = bins.len();
+        FftPlanner::new().plan_fft_forward(n).process(&mut bins);
+        let above = |hz: f32| -> f32 {
+            bins[(hz * n as f32 / SAMPLE_RATE) as usize..n / 2].iter().map(|b| b.norm_sqr()).sum()
+        };
+        (10.0 * above(0.0).log10(), 10.0 * (above(2000.0) / above(0.0)).log10())
     };
-    let delta_db = |preset: &Preset| -> f32 {
-        20.0 * (rms(preset, 110) / rms(preset, 35).max(1e-9)).log10()
-    };
-    let default_dyn = delta_db(&default);
-    let bright_dyn = delta_db(&bright);
+    // The tacks: metal on wire however soft the blow.
+    let (tacks, felts) = (c4_at(&honky, 20).1, c4_at(&default, 20).1);
+    println!("over 2 kHz at velocity 20: vintage-honkytonk {tacks:.1} dB, default {felts:.1}");
+    assert!(tacks > felts + 15.0, "vintage-honkytonk has {tacks:.1} dB over 2 kHz, default {felts:.1}");
+    let ((soft, soft_top), (hard, hard_top)) = (c4_at(&bright, 35), c4_at(&bright, 110));
+    let ((default_soft, _), (default_hard, default_top)) = (c4_at(&default, 35), c4_at(&default, 110));
+    let (range, default_range) = (hard - soft, default_hard - default_soft);
     assert!(
-        bright_dyn < default_dyn - 6.0,
-        "expected bright-stage dynamic range ({bright_dyn:.2} dB) to be >6 dB more compressed than default ({default_dyn:.2} dB)"
+        range > default_range - 2.0,
+        "velocity 35 to 110 is {range:.2} dB on bright-stage and {default_range:.2} on default"
+    );
+    assert!(
+        hard_top > soft_top + 3.0 && hard_top > default_top + 3.0,
+        "over 2 kHz bright-stage has {soft_top:.1} dB at velocity 35 and {hard_top:.1} at 110, default {default_top:.1}"
     );
 }
 
@@ -443,9 +461,13 @@ fn all_builtin_presets_enable_open_plate_and_meet_radiator_invariants() {
         "concert-grand-d.toml",
         "default.toml",
         "felt-intimate.toml",
+        "felt-upright.toml",
+        "fortepiano.toml",
         "salamander-c5.toml",
+        "small-grand.toml",
         "upright-parlour.toml",
         "vintage-honkytonk.toml",
+        "warm-grand.toml",
     ]
     .into_iter()
     .collect();
@@ -890,7 +912,7 @@ fn a_preset_with_the_removed_soundboards_fields_plays_as_it_did() {
         );
         seen += 1;
     }
-    assert_eq!(seen, 7);
+    assert_eq!(seen, 11);
 }
 
 #[test]

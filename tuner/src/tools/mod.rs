@@ -42,6 +42,7 @@ pub mod score;
 pub mod stereo;
 pub mod sympathetic;
 pub mod tail;
+pub mod voice;
 
 /// The engine's own take, both channels, for a reader that takes a recording.
 fn render(preset: &Preset, events: &[RenderEvent], seconds: f32) -> Audio {

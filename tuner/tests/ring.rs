@@ -21,6 +21,13 @@ fn what_is_left_of_a_held_note_on_the_grand_is_what_its_recording_has() {
 
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+#[cfg_attr(all(not(headroom), not(debug_assertions)), ignore = "needs data/headroom-piano")]
+fn what_is_left_of_a_held_note_on_the_small_grand_is_what_its_recording_has() {
+    a_held_note_is_as_its_recording("small-grand");
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
 #[cfg_attr(all(not(vcsl), not(debug_assertions)), ignore = "needs data/vcsl-knight-upright")]
 fn what_is_left_of_a_held_note_on_the_upright_is_what_its_recording_has() {
     a_held_note_is_as_its_recording("upright-parlour");

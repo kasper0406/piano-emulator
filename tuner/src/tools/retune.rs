@@ -19,7 +19,7 @@
 //! | board | the ring's level, then the plate's width | both against the note as presence leaves it, and in turn until the ring stays: each is read with the other in place |
 //! | ring | each partial's decay | what is left of a held note after 2 to 8 s, which presence does not read and would undo |
 //! | level again | each key's level | the board moves a soft top note by decibels, and a decay changes how much of a note there is |
-//! | segments | `notes.duplex` | the release recordings, then each segment against its note at its *level* |
+//! | segments, where there are release recordings | `notes.duplex` | the release recordings, then each segment against its note at its *level* |
 //! | level, last | each key's level | with the segments gone a note can have lost 2 dB |
 //! | velocity law, where planned | the strike noise's slope | the finished note; it turns about velocity 90, near where the level is read, so it moves no level |
 //!
@@ -50,15 +50,19 @@ const LEVEL_PASSES: usize = 3;
 const LEVEL_RUNS: usize = 4;
 
 const USAGE: &str =
-    "usage: retune <library.sfz> --preset <in.toml> --out <out.toml>";
+    "usage: retune <library.sfz> --preset <in.toml> --out <out.toml> [--keep-refused]";
 
 pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
-    let (mut sfz, mut preset, mut out) = (None, None, None);
+    let (mut sfz, mut preset, mut out, mut keep) = (None, None, None, false);
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let slot = match arg.as_str() {
             "--preset" => &mut preset,
             "--out" => &mut out,
+            "--keep-refused" => {
+                keep = true;
+                continue;
+            }
             flag if flag.starts_with("--") => return Err(format!("{flag}? {USAGE}").into()),
             _ => {
                 if sfz.replace(PathBuf::from(arg)).is_some() {
@@ -72,6 +76,11 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let (Some(sfz), Some(preset), Some(out)) = (sfz, preset, out) else {
         return Err(USAGE.into());
     };
+
+    let refused = keep.then(|| beside(&out, "refused"));
+    if let Some(taken) = refused.iter().find(|path| path.exists()) {
+        return Err(format!("{} is there already: move it away first", taken.display()).into());
+    }
 
     let was = Preset::load(&preset)?;
     let Some(plan) = plan_for(&was.name) else {
@@ -109,10 +118,12 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         cells[partial - 1] = scale;
     }
     now = levelled(data, &sfz, Preset::from_toml(&row.to_toml())?)?;
-    let mut row = piano_tuner::preset::Preset::from_toml(&now.to_toml())?;
-    row.notes.duplex = sympathetic::fit_duplex(&library, &row)?;
-    fit::segments::cap_segments(&mut row, &library, &[])?;
-    now = levelled(data, &sfz, Preset::from_toml(&row.to_toml())?)?;
+    if plan.releases {
+        let mut row = piano_tuner::preset::Preset::from_toml(&now.to_toml())?;
+        row.notes.duplex = sympathetic::fit_duplex(&library, &row)?;
+        fit::segments::cap_segments(&mut row, &library, &[])?;
+        now = levelled(data, &sfz, Preset::from_toml(&row.to_toml())?)?;
+    }
     if plan.law {
         now = noise::fit_velocity_law(data, &sfz, &now)?.ok_or("the velocity law did not fit")?;
     }
@@ -132,9 +143,27 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         segments(&was),
         segments(&now),
     );
-    check_and_save(&out, &now, plan, &sfz)?;
+    check_and_save(&out, &now, plan, &sfz)
+        .map_err(|refusal| kept(refusal.to_string(), &now, refused.as_deref()))?;
     println!("\nevery check passes: wrote {}", out.display());
     Ok(())
+}
+
+/// `path` with `.ending` after its whole name, so never `path` itself.
+fn beside(path: &Path, ending: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{ending}"));
+    PathBuf::from(name)
+}
+
+/// Writes what was refused beside where it would have gone, for the stages that may still
+/// mend it, and says so after the reason.
+fn kept(refusal: String, preset: &Preset, at: Option<&Path>) -> String {
+    let Some(at) = at else { return refusal };
+    match replace(at, &preset.to_toml()) {
+        Ok(()) => format!("{refusal}\nwhat was refused is in {}", at.display()),
+        Err(e) => format!("{refusal}\nwhat was refused is lost, {}: {e}", at.display()),
+    }
 }
 
 /// The one way out of this command.
@@ -175,9 +204,7 @@ fn levelled(
 /// Writes beside `path` and renames, so that what was there is there until all
 /// of what replaces it is.
 fn replace(path: &Path, text: &str) -> std::io::Result<()> {
-    let mut beside = path.as_os_str().to_owned();
-    beside.push(format!(".{}.tmp", std::process::id()));
-    let beside = PathBuf::from(beside);
+    let beside = beside(path, &format!("{}.tmp", std::process::id()));
     std::fs::write(&beside, text)
         .and_then(|()| std::fs::rename(&beside, path))
         .inspect_err(|_| {
@@ -202,6 +229,15 @@ mod tests {
         assert_eq!(read(), "old");
         save_if_sound(&path, &preset, &[]).expect("saves");
         assert_eq!(read(), preset.to_toml());
+        // What is refused is kept if that was asked for, and the reason comes first.
+        let aside = beside(&dir.join("new.toml"), "refused");
+        assert_eq!(kept("why".into(), &preset, None), "why");
+        assert!(kept("why".into(), &preset, Some(&aside)).starts_with("why\n"));
+        let is = std::fs::read_to_string(dir.join("new.toml.refused")).expect("reads");
+        assert_eq!(is, preset.to_toml());
+        assert!(!dir.join("new.toml").exists());
+        assert!(kept("why".into(), &preset, Some(&dir)).starts_with("why\n"));
+        std::fs::remove_file(&aside).expect("removes");
         // A directory in the way: the rename fails and nothing is left behind.
         assert!(replace(&dir, "new").is_err());
         assert_eq!(std::fs::read_dir(&dir).expect("lists").count(), 1);
@@ -238,6 +274,16 @@ mod tests {
             let args = [sfz, "--preset", &preset, "--out", "/nonexistent/out.toml"];
             run(args.map(String::from).to_vec()).expect_err("refused").to_string()
         };
+        // Nor is what an earlier run kept written over: it may be the input.
+        let out = std::env::temp_dir().join(format!("kept-{}.toml", std::process::id()));
+        let kept = std::env::temp_dir().join(format!("kept-{}.toml.refused", std::process::id()));
+        std::fs::write(&kept, "old").expect("writes");
+        let out = out.display().to_string();
+        let args = ["any.sfz", "--preset", "any.toml", "--out", &out, "--keep-refused"];
+        let said = run(args.map(String::from).to_vec()).expect_err("refused").to_string();
+        assert!(said.contains("is there already"), "{said}");
+        assert_eq!(std::fs::read_to_string(&kept).expect("reads"), "old");
+        std::fs::remove_file(&kept).expect("removes");
         let said = retune("any.sfz", "presets/default.toml");
         assert!(said.contains("not a measured preset"), "{said}");
         let said = retune("any.sfz", "presets/upright-parlour.toml");

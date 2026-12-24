@@ -14,7 +14,7 @@ use rustfft::{num_complex::Complex64, FftPlanner};
 use std::path::PathBuf;
 use std::process::Command;
 
-const BUILTIN_PRESETS: [&str; 7] = [
+const BUILTIN_PRESETS: [&str; 11] = [
     "default.toml",
     "concert-grand-d.toml",
     "salamander-c5.toml",
@@ -22,6 +22,10 @@ const BUILTIN_PRESETS: [&str; 7] = [
     "felt-intimate.toml",
     "vintage-honkytonk.toml",
     "bright-stage.toml",
+    "warm-grand.toml",
+    "felt-upright.toml",
+    "fortepiano.toml",
+    "small-grand.toml",
 ];
 
 fn presets_dir() -> PathBuf {
@@ -417,7 +421,7 @@ fn cli_preset_and_render_vary_are_bit_identical() {
 /// 7 built-in presets x 50 seeds x 3 amounts (`0.25, 0.5, 1.0`) = 1,050 variants:
 /// 100% pass `Preset::validate()`, canonical TOML round-trip, and structural physical invariants.
 #[test]
-fn all_seven_presets_50_seeds_three_amounts_validate_and_roundtrip() {
+fn all_presets_50_seeds_three_amounts_validate_and_roundtrip() {
     let mut total_checked = 0usize;
     for name in BUILTIN_PRESETS {
         let base = load_builtin(name);
@@ -539,7 +543,7 @@ fn all_seven_presets_50_seeds_three_amounts_validate_and_roundtrip() {
             }
         }
     }
-    assert_eq!(total_checked, 7 * 50 * 3);
+    assert_eq!(total_checked, BUILTIN_PRESETS.len() * 50 * 3);
 }
 
 /// Detector for isolated block-boundary clicks/steps (identical to `tests/preset.rs`).
@@ -621,19 +625,19 @@ fn decay_t60(l: &[f32], r: &[f32], w1: (f32, f32), w2: (f32, f32)) -> f64 {
 /// The seeds the diversity spans are claimed over.
 const SWEEP_SEEDS: [u64; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 
-/// Acoustic invariants of all 7 built-in presets at `amount = 1.0`, on a quarter
+/// Acoustic invariants of every built-in preset at `amount = 1.0`, on a quarter
 /// of the sweep's seeds.
 #[test]
-fn all_seven_presets_acoustic_invariants_at_full_amount() {
+fn all_presets_acoustic_invariants_at_full_amount() {
     acoustic_invariants_and_diversity(&SWEEP_SEEDS[..4]);
 }
 
-/// The whole sweep, 7 presets x 16 seeds, and the diversity across it: how far
+/// The whole sweep, every preset x 16 seeds, and the diversity across it: how far
 /// the rendered spectra, widths and decays spread is a statement about the
 /// population, and four seeds of it do not make it. Minutes of CPU.
 #[test]
 #[ignore = "slow: the whole seed sweep; run with `--ignored slow_`"]
-fn slow_all_seven_presets_acoustic_invariants_and_diversity_at_full_amount() {
+fn slow_all_presets_acoustic_invariants_and_diversity_at_full_amount() {
     acoustic_invariants_and_diversity(&SWEEP_SEEDS);
 }
 
@@ -692,6 +696,10 @@ fn acoustic_invariants_and_diversity(seeds: &[u64]) {
     let sustain_probe = vec![RenderEvent::new(0.0, Event::NoteOn { key: 60, vel: 90 })];
 
     // Onset probe (C4 at exact block 1).
+    // Every partial starts at zero phase, so a note's first sample is zero but
+    // for some 1e-14 of rounding, and in a few presets exactly zero. The second
+    // is about 1e-6.
+    const ROUNDING: f32 = 1.0e-9;
     let onset_probe = vec![RenderEvent::new(
         BLOCK as f32 / SAMPLE_RATE,
         Event::NoteOn { key: 60, vel: 96 },
@@ -814,7 +822,7 @@ fn acoustic_invariants_and_diversity(seeds: &[u64]) {
                     let base_onset = bdl
                         .iter()
                         .zip(&bdr)
-                        .position(|(a, b)| (0.5 * (a + b)).abs() > 0.0)
+                        .position(|(a, b)| (0.5 * (a + b)).abs() > ROUNDING)
                         .expect("base dry onset");
 
                     let (bfl, bfr) = render_to_buffer(&base, ff_chord, 0.5);
@@ -901,7 +909,7 @@ fn acoustic_invariants_and_diversity(seeds: &[u64]) {
                         let var_onset = dl
                             .iter()
                             .zip(&dr)
-                            .position(|(a, b)| (0.5 * (a + b)).abs() > 0.0)
+                            .position(|(a, b)| (0.5 * (a + b)).abs() > ROUNDING)
                             .expect("varied dry onset");
                         let shift = var_onset.abs_diff(base_onset);
                         max_onset_shift = max_onset_shift.max(shift);
@@ -1225,7 +1233,7 @@ fn headroom_rms_and_low_corner_coherence(headroom_seeds: &[u64]) {
     // 4. Upright cabinet + mic coloration presets stay strictly below LIMIT_THRESHOLD
     //    on FF10 across `headroom_seeds` at full amount and intermediate amount=0.25, and
     //    converge continuously (both controls and synthesized FIR kernels) as amount -> 0+.
-    for name in ["upright-parlour.toml", "vintage-honkytonk.toml"] {
+    for name in ["upright-parlour.toml", "vintage-honkytonk.toml", "felt-upright.toml"] {
         let base = load_builtin(name);
         let (bl, br) = render_to_buffer(&base, &ff_chord, 0.5);
         let base_ff = bl.iter().chain(&br).fold(0.0_f32, |m, &v| m.max(v.abs()));
@@ -1262,7 +1270,7 @@ fn headroom_rms_and_low_corner_coherence(headroom_seeds: &[u64]) {
     // Kernel & control continuity across amounts `[0, 1e-6, 1e-4, 0.25, 1.0]` on
     // both neutral (`default.toml`) and active upright (`upright-parlour.toml`,
     // `vintage-honkytonk.toml` with `upright_cabinet == 1.0`) bases.
-    for name in ["default.toml", "upright-parlour.toml", "vintage-honkytonk.toml"] {
+    for name in ["default.toml", "upright-parlour.toml", "vintage-honkytonk.toml", "felt-upright.toml"] {
         let base = load_builtin(name);
         let base_op = &base.soundboard.open_plate;
         let (bh, bd) = piano_emulator::open_plate::synthesize_kernels_with_mics(

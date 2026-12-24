@@ -21,3 +21,4 @@ renders/
 !/data/fetch_salamander.sh
 !/data/fetch_bitklavier.sh
 !/data/fetch_vcsl_knight_upright.sh
+!/data/fetch_headroom_piano.sh

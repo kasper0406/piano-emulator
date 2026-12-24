@@ -14,9 +14,9 @@ public struct PianoFactoryPreset: Sendable {
     public let name: String
     /// The resource, without the `.toml`.
     public let resource: String
-    /// The recordings the preset's parameters were estimated from, credited as
-    /// their licence asks (`ATTRIBUTION.md`, which ships in the bundle). `nil`
-    /// for a preset voiced by hand.
+    /// The recordings the preset's parameters were estimated from, directly or
+    /// through the preset it was voiced from, credited as their licence asks
+    /// (`ATTRIBUTION.md`, which ships in the bundle). `nil` where there are none.
     public var credit: String?
 }
 
@@ -25,7 +25,7 @@ public enum PresetLibrary {
     /// a project stores the *number*, so these never get reordered. New presets
     /// are appended.
     public static let presets: [PianoFactoryPreset] = [
-        PianoFactoryPreset(name: "Concert Grand", resource: "default"),
+        PianoFactoryPreset(name: "Modern Grand", resource: "default"),
         PianoFactoryPreset(
             name: "Salamander C5 (measured)", resource: "salamander-c5",
             credit: """
@@ -46,6 +46,25 @@ public enum PresetLibrary {
             credit: """
                 Parameters estimated from VCSL's Upright Piano, Knight by Versilian Studios LLC, \
                 sampled by Simon Dalzell, CC0 1.0
+                """),
+        PianoFactoryPreset(
+            name: "Warm Grand", resource: "warm-grand",
+            credit: """
+                Voiced by hand from parameters estimated from the Salamander Grand Piano V3 by \
+                Alexander Holm, CC BY 3.0 (creativecommons.org/licenses/by/3.0)
+                """),
+        PianoFactoryPreset(
+            name: "Felt Upright", resource: "felt-upright",
+            credit: """
+                Voiced by hand from parameters estimated from VCSL's Upright Piano, Knight by \
+                Versilian Studios LLC, sampled by Simon Dalzell, CC0 1.0
+                """),
+        PianoFactoryPreset(name: "Fortepiano", resource: "fortepiano"),
+        PianoFactoryPreset(
+            name: "Small Grand (measured)", resource: "small-grand",
+            credit: """
+                Parameters estimated from the Headroom Piano by Bengt Nilsson, \
+                CC BY 4.0 (creativecommons.org/licenses/by/4.0)
                 """),
     ]
 
