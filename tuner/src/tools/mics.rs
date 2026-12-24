@@ -1110,7 +1110,7 @@ geometry held, {free:.3} with it free"
         }
     );
     match voicing.modal {
-        None => println!("  [modal]           absent — the diffuse coherence alone"),
+        None => println!("  [modal]           absent"),
         Some(b) => println!(
             "  [modal] lo_hz {:.1}  hi_hz {:.1}  lift {:.4}",
             b.lo_hz, b.hi_hz, b.lift

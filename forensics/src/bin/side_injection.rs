@@ -1480,7 +1480,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sources: Vec<Source> = match arg.as_str() {
         "board-ap" => vec![Source::BoardAllpass],
         "mid-ap" => vec![Source::MidAllpass],
-        _ => vec![Source::BoardAllpass, Source::MidAllpass],
+        "all" => vec![Source::BoardAllpass, Source::MidAllpass],
+        _ => return Err(format!("no variant {arg}: board-ap, mid-ap or all").into()),
     };
     let grid = grid();
     let cp = control_points(&grid);
