@@ -86,7 +86,8 @@ fn drop_retired(file: &mut Table) -> Result<bool, ReadError> {
 fn drop_unread(table: &mut Table, names: &[&str]) -> bool {
     let before = table.len();
     // `lid_scale.x = 1.0` was never one of these.
-    table.retain(|name, value| value.is_table() || !names.contains(&name));
+    let nested = |value: &Value| value.is_table() || value.is_array();
+    table.retain(|name, value| nested(value) || !names.contains(&name));
     table.len() < before
 }
 
@@ -231,6 +232,7 @@ plate_mix = 0.88
             ("lid_scale = 1.0", "lid_scael = 1.0"),
             ("plate_mix = 0.88", "plate_mix = 0.88\nmix = 0.46"),
             ("lid_scale = 1.0", "lid_scale.x = 1.0"),
+            ("lid_scale = 1.0", "lid_scale = [{ x = 1.0 }]"),
             ("width = 0.28", "width = 0.28\ndiffuse_coherense = 2.0"),
         ] {
             for text in [NOW, BEFORE] {

@@ -390,12 +390,47 @@ struct Row {
 // The driver
 // ---------------------------------------------------------------------------
 
+/// The microphone pair `--set` names, a point source.
+///
+/// Five, six, eight and nine numbers are what it took while the fifth was
+/// `diffuse_coherence` (`DECISIONS.md` 675). They are refused rather than read as
+/// something else, which is why the source extent has an option of its own.
+fn voicing_from(text: &str) -> Result<MicVoicing, Box<dyn std::error::Error>> {
+    let n = text
+        .split(',')
+        .map(|f| f.trim().parse::<f32>())
+        .collect::<Result<Vec<f32>, _>>()?;
+    let (&[spacing_m, height_m, span_m, width], modal) = match n.len() {
+        4 | 7 => (n[..4].try_into().expect("four numbers"), &n[4..]),
+        _ => {
+            return Err("--set takes spacing,height,span,width and optionally modal \
+                        lo_hz,hi_hz,lift; the source extent is --set-extent"
+                .into())
+        }
+    };
+    Ok(MicVoicing {
+        spacing_m,
+        height_m,
+        span_m,
+        width,
+        source_extent_m: 0.0,
+        position_coloration: 0.0,
+        modal: (!modal.is_empty()).then(|| ModalBand {
+            lo_hz: modal[0],
+            hi_hz: modal[1],
+            lift: modal[2],
+        }),
+        unison_field: None,
+    })
+}
+
 pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut positional: Vec<String> = Vec::new();
     let mut out: Option<PathBuf> = None;
     let mut stages: Vec<String> = Vec::new();
     let mut holdout = true;
     let mut set: Option<MicVoicing> = None;
+    let mut extent: Option<f32> = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -403,41 +438,16 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             "--stage" => stages.push(args.next().ok_or("--stage needs a name")?),
             "--no-holdout" => holdout = false,
             "--set" => {
-                let text = args.next().ok_or("--set needs four comma-separated numbers or more")?;
-                let n: Vec<f32> = text
-                    .split(',')
-                    .map(|f| f.trim().parse::<f32>())
-                    .collect::<Result<Vec<f32>, _>>()?;
-                // Four is the geometry and the width; five adds the source
-                // extent (`DECISIONS.md` 468); either may be followed by the
-                // band's three numbers.
-                let (head, extent) = match n.len() {
-                    4 | 7 => (4, 0.0),
-                    5 | 8 => (5, n[4]),
-                    _ => {
-                        return Err("--set takes spacing,height,span,width, \
-                                    optionally source_extent_m, and optionally modal \
-                                    lo_hz,hi_hz,lift"
-                            .into())
-                    }
-                };
-                set = Some(MicVoicing {
-                    spacing_m: n[0],
-                    height_m: n[1],
-                    span_m: n[2],
-                    width: n[3],
-                    source_extent_m: extent,
-                    position_coloration: 0.0,
-                    modal: (n.len() > head).then(|| ModalBand {
-                        lo_hz: n[head],
-                        hi_hz: n[head + 1],
-                        lift: n[head + 2],
-                    }),
-                    unison_field: None,
-                });
+                set = Some(voicing_from(&args.next().ok_or("--set needs a list of numbers")?)?);
+            }
+            "--set-extent" => {
+                extent = Some(args.next().ok_or("--set-extent needs metres")?.parse::<f32>()?);
             }
             _ => positional.push(arg),
         }
+    }
+    if let Some(metres) = extent {
+        set.as_mut().ok_or("--set-extent goes with --set")?.source_extent_m = metres;
     }
     let data = PathBuf::from(
         positional
@@ -2974,4 +2984,25 @@ fn held_out_rows(
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_refuses_the_lists_that_had_a_coherence() {
+        let bare = voicing_from("0.36, 0.24, 1.45, 0.28").unwrap();
+        assert_eq!((bare.spacing_m, bare.width, bare.modal), (0.36, 0.28, None));
+        let band = voicing_from("0.36,0.24,1.45,0.28,190,330,0.9").unwrap().modal.unwrap();
+        assert_eq!((band.lo_hz, band.hi_hz, band.lift), (190.0, 330.0, 0.9));
+        for old in [
+            "0.36,0.24,1.45,0.28,2.0",
+            "0.36,0.24,1.45,0.28,2.0,0.2",
+            "0.36,0.24,1.45,0.28,2.0,190,330,0.9",
+            "0.36,0.24,1.45,0.28,2.0,0.2,190,330,0.9",
+        ] {
+            assert!(voicing_from(old).is_err(), "{old}");
+        }
+    }
 }

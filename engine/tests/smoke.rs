@@ -205,8 +205,7 @@ fn partial_level_db(signal: &[f32], f: f32, from_s: f32, to_s: f32) -> f32 {
 #[test]
 fn spreading_the_polarizations_makes_a_held_notes_balance_drift() {
     // Measured on the fundamental: it is the partial with the most left of it
-    // two seconds in, so the board's own ring — which is decorrelated
-    // between the channels and drifts a little by itself — is furthest down.
+    // two seconds in, so what the board adds of its own is furthest down.
     let drift = |key: u8, spread: f32| -> f32 {
         let mut preset = Preset::default();
         preset.voicing.mics = None;
