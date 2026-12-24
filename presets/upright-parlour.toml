@@ -220,14 +220,12 @@ weight = 0.2
 [voicing.strike_direction]
 vh_db_at_pp = 3.0
 vh_db_at_ff = -1.5
-share_tilt = 0.0
 
 [voicing.mics]
 spacing_m = 0.44
 height_m = 0.2
 span_m = 1.32
 width = 0.3
-diffuse_coherence = 1.9
 source_extent_m = 0.18
 position_coloration = 0.65
 
@@ -250,21 +248,10 @@ speeds = [
 ]
 
 [soundboard]
-board_mix = 1.0
 body_mix = 1.0
-board_level = 1.44
 lf_radiation_hz = 40.0
 shelf_hz = 4000.0
 shelf_gain_db = -1.5
-fdn_t60_lf = 0.8
-fdn_t60_hf = 0.12
-fdn_hf_hz = 8000.0
-
-[soundboard.early_reflections]
-dispersion = 0.56
-mix = 0.42
-hf_hz = 3400.0
-lid_scale = 0.88
 
 [soundboard.open_plate]
 plate_mix = 0.74

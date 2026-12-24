@@ -70,7 +70,7 @@ data/          # downloaded datasets (gitignored), fetch scripts with checksums
 - **Interpolation:** Salamander samples every 3 semitones → fit smooth curves (monotone cubic in log-f) across the compass for every estimated quantity; all 88 notes read from the curves. Estimated notes also keep their direct values.
 - **Loss functions (stage 2):** multi-resolution log-magnitude STFT loss (window sizes ~ {256, 1024, 4096}) with mel weighting, plus feature losses: partial decay-rate error, spectral-centroid-vs-velocity error, onset transient energy envelope error.
 - **Recording-chain absorber (stage 2):** a static linear filter applied to the engine output before loss — parameterized as a ~40-band cepstrally-smooth log-magnitude EQ (optionally + one short early-reflection IR later). Jointly optimized so room/mic/mastering coloration lands here instead of bending piano parameters. User room annotations seed/constrain it.
-- **Optimizer (stage 2):** CMA-ES over the ~15–25 interaction parameters (coupling, damper D and weight-curve, pedal response curve, soundboard mix, FDN decays, body-mode gains, chain-EQ). Batch candidate evaluation is embarrassingly parallel → rayon across cores now; the SME/batched-matmul formulation (DECISIONS.md #11) is the upgrade path if evaluation becomes the bottleneck.
+- **Optimizer (stage 2):** CMA-ES over the ~15–25 interaction parameters (coupling, damper D and weight-curve, pedal response curve, body-mode gains, chain-EQ). Batch candidate evaluation is embarrassingly parallel → rayon across cores now; the SME/batched-matmul formulation (DECISIONS.md #11) is the upgrade path if evaluation becomes the bottleneck.
 
 ## The self-calibration gate (do this before touching any real data)
 

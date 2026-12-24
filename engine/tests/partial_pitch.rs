@@ -117,7 +117,6 @@ fn no_row_the_schema_accepts_can_move_a_partials_pitch() {
         preset.voicing.strike_direction = Some(StrikeDirection {
             vh_db_at_pp: 12.0,
             vh_db_at_ff: 12.0,
-            share_tilt: 0.0,
         });
         // A key holds eight rows, and they may name any partial it has.
         for (db, top) in [

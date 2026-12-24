@@ -988,16 +988,9 @@ fn aftersound_paths(library: Option<&SampleLibrary>, after: &EnginePreset) {
         let mut loud = after.clone();
         loud.voicing.resonance_coupling = loud.max_safe_coupling();
         variants.push(("coupling at its bound", loud));
-        let mut board = after.clone();
-        board.soundboard.board_mix = 1.0;
-        variants.push(("board mix 1.0", board));
         let mut dry = after.clone();
         dry.soundboard.board_mix = 0.0;
         variants.push(("no board at all", dry));
-        let mut wet = after.clone();
-        wet.soundboard.fdn_t60_lf *= 4.0;
-        wet.soundboard.fdn_t60_hf *= 4.0;
-        variants.push(("diffuse field T60 x4", wet));
 
         for (name, preset) in variants {
             if preset.validate().is_err() {

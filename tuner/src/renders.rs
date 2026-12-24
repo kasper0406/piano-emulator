@@ -19,7 +19,8 @@
 //! * **the preset**, as its own TOML bytes — `Preset::to_toml`, which is the
 //!   only description of a preset the engine and the tuner agree on, and the
 //!   same one `tuner/tests/calibration.rs` keys its corpus with. Any field of
-//!   any section, anywhere, moves it;
+//!   any section, anywhere, moves it — and `board_mix` beside them, which is not
+//!   in the file;
 //! * **the engine**, fingerprinted by *what it sounds like* rather than by a
 //!   version number nobody remembers to bump — [`engine_fingerprint`] renders
 //!   two short probes through this crate's own render path and hashes their
@@ -85,7 +86,7 @@ use crate::SAMPLE_RATE;
 /// hashing a different set of fields. Everything an entry depends on is hashed
 /// rather than declared, so this is the only hand-maintained number and it does
 /// not move when the engine does.
-const ENGINE_CACHE_VERSION: u32 = 1;
+const ENGINE_CACHE_VERSION: u32 = 2;
 
 /// The probe [`engine_fingerprint`] renders the engine's own sounding path
 /// with: mid-compass, three-strung, struck hard enough to open the hammer's
@@ -248,10 +249,8 @@ pub fn engine_fingerprint() -> Fingerprint {
         // to those DSP paths invalidates cached renders.
         {
             let mut preset = Preset::default();
-            if let Some(op) = preset.soundboard.open_plate.as_mut() {
-                op.upright_cabinet = 0.85;
-                op.sub_fundamental_hpf = true;
-            }
+            preset.soundboard.open_plate.upright_cabinet = 0.85;
+            preset.soundboard.open_plate.sub_fundamental_hpf = true;
             let mut m = probe_mics();
             m.position_coloration = 0.75;
             preset.voicing.mics = Some(m);
@@ -287,7 +286,6 @@ fn probe_mics() -> MicVoicing {
         height_m: 0.12,
         span_m: 1.1,
         width: 1.3,
-        diffuse_coherence: 2.0,
         // **Zero, and the day a preset installs an extent this probe has to
         // gain a second entry that carries one** (`DECISIONS.md` 468). The key
         // of a cached render is this fingerprint *plus the preset's own TOML*,
@@ -444,7 +442,10 @@ impl EngineRenders {
     /// Everything a render is a function of except the material.
     fn base(&self, preset: &Preset) -> Fingerprint {
         let mut print = engine_fingerprint();
-        print.str("cache/engine/render").str(&preset.to_toml());
+        print
+            .str("cache/engine/render")
+            .str(&preset.to_toml())
+            .f64(f64::from(preset.soundboard.board_mix));
         print
     }
 

@@ -940,7 +940,6 @@ fn fit_spectral_envelope(notes: &mut [Note], base: &Preset, survey: &SurveyConfi
         let mut probe = base.clone();
         probe.notes.comb_floor[index] = note.comb_floor.unwrap_or(0.0) as f32;
         probe.notes.partial_gains[index] = note.shaping.gains.clone();
-        probe.soundboard.board_mix = 0.0;
         let Some(rendered) = rendered_spectrum(&probe, survey, note.key) else {
             continue;
         };
@@ -982,12 +981,13 @@ fn fit_spectral_envelope(notes: &mut [Note], base: &Preset, survey: &SurveyConfi
     }
 }
 
-/// One key's time-zero spectrum as the engine renders it, measured by the code
-/// that measured the recording.
+/// One key's time-zero spectrum as the engine renders it with the board off, measured by
+/// the code that measured the recording.
 fn rendered_spectrum(probe: &Preset, survey: &SurveyConfig, key: u8) -> Option<Vec<(u32, f64)>> {
     let index = key_index(key)?;
     let note_config = survey.note_config(equal_temperament(key)).ok()?;
-    let engine = piano_emulator::preset::Preset::from_toml(&probe.to_toml()).ok()?;
+    let mut engine = piano_emulator::preset::Preset::from_toml(&probe.to_toml()).ok()?;
+    engine.soundboard.board_mix = 0.0;
     let events = [RenderEvent::new(
         0.05,
         Event::NoteOn {
@@ -1031,13 +1031,13 @@ fn comb_line(
     for floor in COMB_PROBES {
         let mut probe = base.clone();
         probe.notes.comb_floor[index] = floor;
-        // The diffuse field is several dB of frequency-dependent gain on every
-        // partial and would be measured as roughness; the gate switches it off
-        // for the same reason (`tests/calibration.rs`).
-        probe.soundboard.board_mix = 0.0;
-        let Ok(engine) = piano_emulator::preset::Preset::from_toml(&probe.to_toml()) else {
+        let Ok(mut engine) = piano_emulator::preset::Preset::from_toml(&probe.to_toml()) else {
             continue;
         };
+        // The board is several dB of frequency-dependent gain on every
+        // partial and would be measured as roughness; the gate switches it off
+        // for the same reason (`tests/calibration.rs`).
+        engine.soundboard.board_mix = 0.0;
         let events = [RenderEvent::new(
             0.05,
             Event::NoteOn {

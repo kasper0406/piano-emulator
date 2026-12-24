@@ -29,8 +29,7 @@
 //!   own fundamental — in the [`BODY_S`] window (200-500 ms), engine minus
 //!   recording. That band holds no partial of the struck string; what is in it
 //!   on the recording is the board and the case ringing, and on the engine it
-//!   is the soundboard's FDN and its body modes — `soundboard.fdn_t60_lf`,
-//!   which was hand-set at 0.4 s and never fitted, and `[[soundboard.body_modes]]`.
+//!   is the body's ring after the blow, `[[soundboard.body_modes]]`.
 //!
 //! # The floor
 //!
@@ -236,24 +235,17 @@ pub const GATED: [(Statistic, &[Register]); 2] = [
 /// the shipped instrument does not pass and that are not a fair gate on it.
 ///
 /// **The band under the note, tenor and treble.** Under those notes the
-/// recording keeps the board's low band ringing for a second and more. The
-/// fitted `soundboard.fdn_t60_lf` is the best single value over the low octave
-/// bands and windows of `DECISIONS.md` 538's grid, and on that grid the
-/// residual is a *shape*: at 200-500 ms the engine's 31-125 Hz is 6-12 dB short
-/// of the recording while 125-500 Hz is 3-4 dB over, and a longer decay trades
-/// one for the other. So the treble reads about 6 dB short of a 1.6 dB bar and
-/// the tenor about 4 dB short of 1.5 at the fitted 0.65 s. At 0.8 s this column
-/// reads inside both bars, but only because it averages a 31-125 Hz still
-/// short with a 125-250 Hz about 9 dB over: a mean of 50-250 Hz cannot tell
-/// the board's shape from its level, which is why it is not gated. Whether the
-/// body modes' Q and gain or the FDN's low-band crossover close the shape is
-/// item 542's follow-up.
+/// recording keeps the board's low band ringing for a second and more, and at
+/// 200-500 ms the shipped preset stands about 5 dB short of it in both, against
+/// bars of about 1.4. A mean of 50-250 Hz cannot tell the ring's shape from
+/// its level, and 660 could not tell how much of it is the room, which is why
+/// it is not gated.
 /// `tuner/tests/register.rs` asserts the gap as an `#[ignore]`d known gap, the
-/// convention of `tuner/tests/melody.rs`'s D488 gate, and guards the fit itself
-/// with a comparison and a ratchet instead: with only `fdn_t60_lf` put back to
-/// the 0.4 s `ab057c7` shipped, the board must read further from the recording
-/// by more than its own floor, and the shipped preset must read no further out
-/// than it did at the fit plus that floor.
+/// convention of `tuner/tests/melody.rs`'s D488 gate, and guards the ring itself
+/// with a comparison and a ratchet instead: with the body modes damped sooner
+/// the board must read further from the recording by more than its own floor,
+/// and the shipped preset must read no further out than it did at the fit plus
+/// that floor.
 pub const KNOWN_GAP: [(Statistic, &[Register]); 1] =
     [(Statistic::Body, &[Register::Tenor, Register::Treble])];
 

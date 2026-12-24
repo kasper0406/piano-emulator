@@ -774,20 +774,16 @@ fn floor_pass(
     no_board.soundboard.board_mix = 0.0;
     let mut no_body = preset.clone();
     no_body.soundboard.body_mix = 0.0;
-    let mut dry = preset.clone();
-    dry.soundboard.fdn_t60_lf = 0.05;
-    dry.soundboard.fdn_t60_hf = 0.05;
     let mut silent = preset.clone();
     silent.voicing.resonance_coupling = 0.0;
     silent.notes.duplex = Vec::new();
 
-    let variants: [(&str, &piano_emulator::preset::Preset); 6] = [
+    let variants: [(&str, &piano_emulator::preset::Preset); 5] = [
         ("as shipped", preset),
         ("coupling x20", &coupled),
         ("no sympathetic coupling, no duplex", &silent),
         ("no board path (board_mix = 0)", &no_board),
         ("no body modes (body_mix = 0)", &no_body),
-        ("diffuse field 50 ms instead of seconds", &dry),
     ];
     println!(
         "{:>40} {:>14} {:>14} {:>14}",

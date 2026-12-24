@@ -8,9 +8,10 @@
 //! spaced pair of microphones — an AKG pair about 12 cm above the strings — two
 //! capsules well inside a wavelength of each other in the bass seeing one
 //! wavefront, and seeing the same sound about 60 % coherent a fraction of a
-//! millisecond apart above it. The engine is **inverted in every band**:
-//! −0.577 in the bass, where `soundboard`'s FDN sends two orthogonal-sign taps
-//! to the two channels, rising to +0.964 at 6-12 kHz, which is what
+//! millisecond apart above it. The engine was **inverted in every band**:
+//! −0.577 in the bass, where the soundboard of the time (an FDN, removed in 675)
+//! sent two orthogonal-sign taps to the two channels, rising to +0.964 at
+//! 6-12 kHz, which is what
 //! `soundboard::pan_for_key` is — one mono voice scaled into two channels, a
 //! pan-pot. Every metric in `REALISM.md` is computed on the mono sum and is
 //! blind to all of it.
@@ -474,11 +475,11 @@ fn measured() -> Option<&'static Measured> {
 /// or more `[voicing.mics]` settings and prints the columns for each.
 ///
 /// ```text
-/// MIC_SWEEP='0.12,0.30,0.70,1.0,1.0; 0.20,0.20,0.70,1.2,1.5' \
+/// MIC_SWEEP='0.12,0.30,0.70,0.2; 0.20,0.20,0.70,0.3' \
 ///   cargo test --release -p piano-tuner --test stereo -- --ignored --nocapture mic_geometry
 /// ```
 ///
-/// The fields are `spacing_m, height_m, span_m, width, diffuse_coherence` and,
+/// The fields are `spacing_m, height_m, span_m, width` and,
 /// optionally, the mode-controlled band's `lo_hz, hi_hz, lift`;
 /// the empty string scores the shipped preset as it stands. It is `#[ignore]`d
 /// because it asserts nothing — the gate above is what asserts.
@@ -492,11 +493,11 @@ fn mic_geometry_sweep() {
     for setting in spec.split(';').map(str::trim).filter(|s| !s.is_empty()) {
         let n: Vec<f32> = setting
             .split(',')
-            .map(|f| f.trim().parse().expect("five numbers"))
+            .map(|f| f.trim().parse().expect("a number"))
             .collect();
         assert!(
-            n.len() == 5 || n.len() == 8,
-            "spacing,height,span,width,coherence[,modal lo_hz,hi_hz,lift]"
+            n.len() == 4 || n.len() == 7,
+            "spacing,height,span,width[,modal lo_hz,hi_hz,lift]"
         );
         let mut preset = shipped_preset();
         preset.voicing.mics = Some(piano_emulator::preset::MicVoicing {
@@ -504,13 +505,12 @@ fn mic_geometry_sweep() {
             height_m: n[1],
             span_m: n[2],
             width: n[3],
-            diffuse_coherence: n[4],
             source_extent_m: 0.0,
             position_coloration: 0.0,
-            modal: (n.len() == 8).then(|| piano_emulator::preset::ModalBand {
-                lo_hz: n[5],
-                hi_hz: n[6],
-                lift: n[7],
+            modal: (n.len() == 7).then(|| piano_emulator::preset::ModalBand {
+                lo_hz: n[4],
+                hi_hz: n[5],
+                lift: n[6],
             }),
             unison_field: None,
         });

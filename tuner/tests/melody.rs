@@ -147,7 +147,7 @@ fn with_the_mechanism_before_the_refit(mut preset: Preset) -> Preset {
 ///
 /// The three numbers are `melody::M17_MODAL_BAND`, kept beside the metric they
 /// convict rather than hand-written into a fixture file, exactly as
-/// `STRIKE_REFIT_LEVEL_DB` is. The geometry, `width` and `diffuse_coherence`
+/// `STRIKE_REFIT_LEVEL_DB` is. The geometry and `width`
 /// are the shipping preset's, so a column that moves here moves for one reason.
 fn with_the_lobe_before_the_refit(mut preset: Preset) -> Preset {
     let mics = preset
@@ -663,8 +663,8 @@ fn no_note_of_the_line_arrives_from_two_places_at_once() {
 ///
 /// A gate nobody has seen fail is not a gate. The material is whatever preset
 /// ships with `[voicing.mics.modal]` replaced by `melody::M17_MODAL_BAND` and
-/// **nothing else moved** — same geometry, same `width`, same
-/// `diffuse_coherence` — so a column that moves here has moved for one reason.
+/// **nothing else moved** — same geometry, same
+/// `width` — so a column that moves here has moved for one reason.
 /// It asserts the **sign** as well as the size, because which loudspeaker the
 /// tune walks into is the whole attribution: the lobe is `L = m(1 + B)`,
 /// `R = m(1 − B)`, and over 174-456 Hz `Re B > 0`, so it is not a widener but a
@@ -957,42 +957,10 @@ fn the_comb_gate_fails_on_an_instrument_whose_polarization_spread_alternates_in_
     // renders, which is what item 467 measured.
     let with = column(&columns, "comb", Window::Head);
     let without = column(&flat_columns, "comb", Window::Head);
-    // **Two stereo-path checks at the shipped `mics.width <= 0.3` rail**:
-    // 1. On the matched pre-`open_plate_v1` legacy stereo path (`open_plate = None`,
-    //    `board_mix = 0.35`, `shelf_gain_db = -4.0`), item 485's width rail alone
-    //    kept the retired spread inside `comb`'s bars — preserving the historical
-    //    finding on the stereo path it was measured on.
-    // 2. On the shipped `open_plate` radiator (holding the plate fixed at the
-    //    shipped `mics.width = 0.3`), restoring alternating polarization pan spread
-    //    actively breaks `comb` (`!op_with_spread.pass`) and worsens both slope
-    //    error and swing relative to the shipped flat instrument, showing item
-    //    487's retirement of alternating pan spread is load-bearing on OpenPlate.
-    let legacy_with_spread = {
-        let mut p = shipped_preset();
-        p.soundboard.open_plate = None;
-        p.soundboard.board_mix = 0.35;
-        p.soundboard.shelf_gain_db = -4.0;
-        p.voicing.polarization_pan_spread = SPREAD_BEFORE_D487;
-        p.notes.pan_spread.clear();
-        p.validate()
-            .expect("the legacy stereo fixture with retired spread is legal");
-        let (c, _, _) = score(&p, &sfz);
-        column(&c, "comb", Window::Head).clone()
-    };
-    println!(
-        "legacy stereo path at width rail with retired spread: slope error {:.3} of {:.3}, \
-         swing {:.2} of {:.2} — {}",
-        legacy_with_spread.slope_error,
-        legacy_with_spread.slope_bar,
-        legacy_with_spread.swing,
-        legacy_with_spread.swing_bar,
-        if legacy_with_spread.pass { "inside" } else { "outside" },
-    );
-    assert!(
-        legacy_with_spread.pass,
-        "on the matched legacy stereo path, the width rail of item 485 does not suppress \
-         the spread's own image after all"
-    );
+    // **And at the shipped `mics.width <= 0.3` rail**: with the pair the preset ships,
+    // restoring the alternating polarization pan spread breaks `comb`
+    // (`!op_with_spread.pass`) and worsens both slope error and swing relative to the
+    // shipped flat instrument, so item 487's retirement of it is load-bearing.
     let op_flat = shipped()
         .map(|cs| column(cs, "comb", Window::Head).clone())
         .expect("shipped melody board scored");

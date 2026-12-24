@@ -61,7 +61,7 @@ pub use attack::{fit_strike, residual_metrics, AttackConfig, AttackResidual, Str
 pub use compass::{interpolate_keys, CompassCurve};
 pub use damper::{band_release, tail_decay_s, DamperConfig, DamperLine};
 pub use directivity::{
-    balance_drift, pan_spread_for_drift, pan_spread_table, BalanceDrift, DirectivityConfig,
+    balance_drift, pan_spread_table, BalanceDrift, DirectivityConfig,
     KeyDriftLine,
 };
 pub use duplex::{duplex_row, residual_modes, DuplexConfig, ResidualMode};

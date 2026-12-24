@@ -156,14 +156,12 @@ pub const CULL_AMPLITUDE: f32 = 3.162e-5 / (FLOOR_REFERENCE_GAIN * 2.0 * MAX_UNI
 /// Three decades and not four. At `1.0e-8` every family-1 number is identical —
 /// the note is already decaying freely through the compass's window at `1.0e-6`
 /// — and `tuner/tests/calibration.rs`'s
-/// `the_pan_spread_comes_back_from_the_drift_it_puts_in_the_image` goes red:
+/// `the_pan_spread_comes_back_from_the_drift_it_puts_in_the_image`, since removed, went red:
 /// its drift is read over an **8 s** render, so a C7 that now rings for all of
 /// it moves the median drift 3.46 -> 3.66 dB and the inverted spread 0.379 ->
 /// 0.400 against a 0.08 gate. That gate was passing by 0.001 because
-/// `estimate::directivity`'s line is itself stale — the engine's measured slope
-/// is 10.97 dB per unit spread against the constant's 8.3
-/// (`forensics/src/bin/drift_line.rs`) — and re-deriving it is that estimator's
-/// milestone, not this one's. Nothing is bought past `1.0e-7` and something is
+/// `estimate::directivity`'s line was itself stale — the engine's measured slope
+/// was 10.97 dB per unit spread against the constant's 8.3. Nothing is bought past `1.0e-7` and something is
 /// spent, so the floor stops there.
 ///
 /// The cost is that a voice stays awake longer after its note has ended, which

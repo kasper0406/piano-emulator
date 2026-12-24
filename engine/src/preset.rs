@@ -36,7 +36,7 @@
 //! strike comb, nulls and all), `notes.partial_gains` and
 //! `notes.partial_sigma_scale` absent (one on every partial of every key),
 //! `[noise.strike]` at its default (the hammer makes no noise of its own), and
-//! `[voicing.mics]` absent (the pan-pot, and the board's orthogonal taps).
+//! `[voicing.mics]` absent (the pan-pot).
 //! The three **inert** fields of `DECISIONS.md` 225 are written the same way
 //! for a different reason — `voicing.unison_coupling` at zero,
 //! `voicing.horizontal_offset_hz` all zero and `voicing.unison_sigma_scale` at
@@ -71,10 +71,9 @@ use crate::hammer::{build_velocity_lut, HammerParams};
 use crate::longitudinal::MAX_LONGITUDINAL_GAIN;
 use crate::resonance::{BridgeFilter, MAX_BRIDGE_LOOP_GAIN, MAX_COUPLING};
 use crate::soundboard::{
-    EARLY_DISPERSION, EARLY_HF_HZ, EARLY_LID_SCALE, EARLY_MIX, LF_RADIATION_HZ, MAX_MIC_SPACING_M,
-    MAX_PAN_SPREAD, MIC_DIFFUSE_COHERENCE, MIC_HEIGHT_M, MIC_MODAL_HZ, MIC_MODAL_LIFT,
-    MIC_POSITION_COLORATION, MIC_SOURCE_EXTENT_M, MIC_SPAN_M, MIC_UNISON_FIELD_DEPTH,
-    MIC_UNISON_FIELD_HZ, MIC_UNISON_FIELD_TILT, MIC_WIDTH,
+    LF_RADIATION_HZ, MAX_MIC_SPACING_M, MAX_PAN_SPREAD, MIC_HEIGHT_M, MIC_MODAL_HZ,
+    MIC_MODAL_LIFT, MIC_POSITION_COLORATION, MIC_SOURCE_EXTENT_M, MIC_SPAN_M,
+    MIC_UNISON_FIELD_DEPTH, MIC_UNISON_FIELD_HZ, MIC_UNISON_FIELD_TILT, MIC_WIDTH,
 };
 use crate::string::{
     PartialShaping, StringParams, MAX_COMB_FLOOR, MAX_CONTACT_WIDTH, MAX_PARTIAL_GAIN,
@@ -84,6 +83,7 @@ use crate::string::{
 use crate::types::{
     amp_to_db, db_to_amp, index_to_note, key_index, HIGHEST_KEY, LOWEST_KEY, MAX_UNISON, NUM_KEYS,
 };
+use piano_emulator_schema::{read_preset, ReadError};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::Path;
@@ -243,8 +243,8 @@ pub struct Voicing {
     pub strike_direction: Option<StrikeDirection>,
     /// The virtual microphone pair the instrument is heard through.
     ///
-    /// Absent — the default — is the pan-pot and the board's orthogonal output
-    /// taps, bit for bit. See [`MicVoicing`] and `soundboard::Mics`.
+    /// Absent — the default — is the pan-pot, bit for bit. See [`MicVoicing`]
+    /// and `soundboard::Mics`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mics: Option<MicVoicing>,
     /// One-way bass longitudinal mode coupling gain (`<= A3`, `PHYSICS.md` §1).
@@ -267,8 +267,7 @@ pub struct Voicing {
 /// # The neutrality contract
 ///
 /// The section absent is the pan-pot: `Soundboard::new` builds no geometry at
-/// all, `add_voice` runs the same two multiply-accumulates it always ran, and
-/// the board's two orthogonal taps go out untouched. That is `DECISIONS.md`
+/// all and `add_voice` runs the same two multiply-accumulates it always ran. That is `DECISIONS.md`
 /// 103's rule, and it is asserted by rendering rather than by reasoning —
 /// `presets/default.toml` has no `[voicing.mics]` and its demo and compass
 /// renders are byte-identical across this change.
@@ -304,16 +303,6 @@ pub struct MicVoicing {
     /// only the side.
     #[serde(serialize_with = "short::scalar")]
     pub width: f32,
-    /// How much longer than an isotropic field's the board field's coherence
-    /// length is; 1.0 is isotropic.
-    ///
-    /// The board's diffuse field is the near field of one large plate rather
-    /// than a room's superposition of plane waves from every direction, so it
-    /// stays organised across the capsules to a higher frequency than
-    /// `sin(kd)/kd` says. This is the multiplier on that curve's corner, and it
-    /// is the only number in the section not fixed by a length.
-    #[serde(serialize_with = "short::scalar")]
-    pub diffuse_coherence: f32,
     /// How long the key's own radiating region is along the keyboard axis,
     /// metres — the line the two capsule pressures are averaged over before the
     /// pair reads a level and a time off them.
@@ -353,7 +342,7 @@ pub struct MicVoicing {
     /// `[voicing.mics]` across the linear operating range. Positive values bake
     /// smooth, bounded proximity/presence/air coloration derived from capsule
     /// height, normalized spacing, lid mix, and cabinet profile into the
-    /// `[soundboard.open_plate]` kernels (no effect on legacy FDN boards).
+    /// `[soundboard.open_plate]` kernels.
     #[serde(
         default,
         skip_serializing_if = "is_zero",
@@ -363,8 +352,7 @@ pub struct MicVoicing {
     /// The band over which the board is **mode-controlled** and the pair sees
     /// its two capsules in opposition.
     ///
-    /// Absent — the default — is the diffuse coherence alone, which is the
-    /// four-of-six image `DECISIONS.md` 359-367 shipped, bit for bit. See
+    /// Absent — the default — is the pair's geometry alone. See
     /// [`ModalBand`] and `soundboard::ModalLobe`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modal: Option<ModalBand>,
@@ -446,8 +434,7 @@ pub struct ModalBand {
     /// How much larger than the sum the pair sees the difference, inside the
     /// band.
     ///
-    /// One is the diffuse field's own coherence — the orthogonal taps as they
-    /// stand, `r0 = 0`. Above one the band goes *anti-phase*, which is what the
+    /// Above one the band goes *anti-phase*, which is what the
     /// recording does: `-3.5 dB` of mid over side at 200 Hz, on both takes.
     /// Zero is the section not being there.
     #[serde(serialize_with = "short::scalar")]
@@ -469,30 +456,18 @@ pub struct ModalBand {
 ///
 /// What *can* move with velocity is where the blow points. A hammer that
 /// arrives faster arrives with its felt more compressed and its face at a
-/// slightly different angle, so two ratios inside `u` move while its length
-/// goes on scaling with the blow:
+/// slightly different angle, so a ratio inside `u` moves while its length
+/// goes on scaling with the blow: the **vertical/horizontal** one — how much of
+/// the force goes into the plane perpendicular to the soundboard and how much
+/// into the plane parallel to it.
 ///
-/// * the **vertical/horizontal** ratio — how much of the force goes into the
-///   plane perpendicular to the soundboard and how much into the plane parallel
-///   to it ([`StrikeDirection::vh_db_at_pp`], [`StrikeDirection::vh_db_at_ff`]);
-/// * the **per-string share** asymmetry — the hammer is not square to the
-///   strings, and how far out of square it is depends on how hard it is
-///   travelling ([`StrikeDirection::share_tilt`]).
+/// It is not a second velocity law on the note's loudness: it moves a component
+/// that starts 27.6 dB down. What it changes is the **mixture** `V^-1 u` — the one
+/// thing §7.3 proved a velocity-independent direction cannot change.
 ///
-/// Both are ratios *inside* `u`, so neither changes the length of the strike
-/// vector and neither is a second velocity law on the note's loudness: the
-/// share tilt is applied about the group's mean, which stays exactly 1, and the
-/// v/h ratio moves a component that starts 27.6 dB down. What they change is
-/// the **mixture** `V^-1 u` — the one thing §7.3 proved a velocity-independent
-/// direction cannot change.
-///
-/// All three fields zero is the fitted, velocity-independent strike vector at
-/// every velocity, bit for bit; that is the neutrality contract, and it is what
-/// `presets/default.toml` and `presets/salamander-c5.toml` both get by leaving
-/// the section out.
-///
-/// Nothing here can be fitted yet — `docs/history/FUNDAMENTALS.md` §7.7's last row is the
-/// estimator that would do it, and it is the next milestone.
+/// Both fields zero is the fitted, velocity-independent strike vector at
+/// every velocity, bit for bit; that is the neutrality contract, and a preset
+/// that leaves the section out gets the same.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StrikeDirection {
@@ -511,24 +486,6 @@ pub struct StrikeDirection {
     /// relative to its prompt than a pianissimo one does.
     #[serde(serialize_with = "short::scalar")]
     pub vh_db_at_ff: f32,
-    /// Full pianissimo-to-fortissimo swing of the group's share asymmetry, as a
-    /// fraction of that asymmetry.
-    ///
-    /// `voicing.unison_layout.share` is a row averaging 1; this tilts how far
-    /// each string sits from that mean, **about the mean and about
-    /// mid-velocity**:
-    ///
-    /// ```text
-    ///     s_j(v) = 1 + (1 + share_tilt (2 t - 1)) (s_j - 1),   t = (vel - 1)/126
-    /// ```
-    ///
-    /// so the row still averages exactly 1 at every velocity (no loudness law
-    /// smuggled in), the fitted shares are the shares of a mezzo blow, and a
-    /// positive value is a hammer that meets the group *more* out of square the
-    /// harder it is thrown. Zero leaves `unison_layout.share` alone at every
-    /// velocity, to the last bit.
-    #[serde(serialize_with = "short::scalar")]
-    pub share_tilt: f32,
 }
 
 /// Largest v/h offset a [`StrikeDirection`] may declare at either end, in dB.
@@ -541,14 +498,6 @@ pub struct StrikeDirection {
 /// than a second note; it is a bound on a knob nobody has fitted yet, not a
 /// measurement.
 pub const MAX_STRIKE_DIRECTION_DB: f32 = 12.0;
-/// Largest share tilt, as a fraction of the group's fitted share asymmetry.
-///
-/// The shares are within a few percent of each other, so a fifth of that
-/// asymmetry is already a hammer whose squareness visibly depends on how hard
-/// it is thrown, and it keeps every share comfortably positive: a hammer cannot
-/// pull.
-pub const MAX_SHARE_TILT: f32 = 0.2;
-
 /// Widest unison spread a key may declare, in cents (`notes.detune_cents`).
 ///
 /// A unison is a group of strings a tuner has failed to make identical, and the
@@ -1016,35 +965,6 @@ pub struct HammerVoicing {
     pub reflection_gain: f32,
 }
 
-/// Fixed-cost passive soundboard dispersion + acoustic lid/early-reflection stage.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EarlyReflectionsVoicing {
-    /// Schroeder allpass dispersion coefficient (`0.0..=0.65`). Zero bypasses.
-    #[serde(serialize_with = "short::scalar")]
-    pub dispersion: f32,
-    /// Wet reflection mix (`0.0..=0.6`). Zero bypasses the FIR taps.
-    #[serde(serialize_with = "short::scalar")]
-    pub mix: f32,
-    /// One-pole HF wood/air absorption corner on the reflection taps, Hz.
-    #[serde(serialize_with = "short::scalar")]
-    pub hf_hz: f32,
-    /// Path-length scale on the base 2.4-31.3 ms reflection taps (`0.5..=2.0`).
-    #[serde(serialize_with = "short::scalar")]
-    pub lid_scale: f32,
-}
-
-impl Default for EarlyReflectionsVoicing {
-    fn default() -> Self {
-        EarlyReflectionsVoicing {
-            dispersion: 0.60,
-            mix: 0.46,
-            hf_hz: 4_400.0,
-            lid_scale: 1.0,
-        }
-    }
-}
-
 /// Clean-room 42.7 ms open spruce soundboard + open-lid stereo radiator (`open_plate_v1`).
 ///
 /// Re-exported from the shared `piano-emulator-schema` wire crate so engine
@@ -1055,17 +975,14 @@ pub use piano_emulator_schema::OpenPlateVoicing;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SoundboardVoicing {
-    /// Direct/board balance: `out = (1 - mix) * panned + mix * board`.
-    #[serde(serialize_with = "short::scalar")]
+    /// Direct/board balance: `out = (1 - mix) * panned + mix * board`. Not in the file:
+    /// every preset plays at 1, and 0 is the strings alone, which the tuner and the tests
+    /// measure. A preset that goes through [`Preset::to_toml`] comes back at 1.
+    #[serde(skip, default = "all_board")]
     pub board_mix: f32,
-    /// Weight of the body-mode bank in the board's drive signal; with `open_plate`, the
-    /// level of the ring it leaves after the blow.
+    /// Level of the ring the body modes leave after the blow.
     #[serde(serialize_with = "short::scalar")]
     pub body_mix: f32,
-    /// Broadband gain correction that makes the board path unity, so
-    /// `board_mix` is a loudness-preserving crossfade.
-    #[serde(serialize_with = "short::scalar")]
-    pub board_level: f32,
     /// Physical LF dipole radiation rolloff corner, Hz (`|H| = f/sqrt(f^2+f_c^2)`).
     #[serde(serialize_with = "short::scalar")]
     pub lf_radiation_hz: f32,
@@ -1075,23 +992,10 @@ pub struct SoundboardVoicing {
     pub shelf_hz: f32,
     #[serde(serialize_with = "short::scalar")]
     pub shelf_gain_db: f32,
-    /// Reverberation time of the diffuse board field at DC and at
-    /// `fdn_hf_hz`.
-    #[serde(serialize_with = "short::scalar")]
-    pub fdn_t60_lf: f32,
-    #[serde(serialize_with = "short::scalar")]
-    pub fdn_t60_hf: f32,
-    #[serde(serialize_with = "short::scalar")]
-    pub fdn_hf_hz: f32,
-    /// Passive soundboard dispersion + acoustic lid/early-reflection stage.
-    pub early_reflections: EarlyReflectionsVoicing,
-    /// Optional 42.7 ms open spruce soundboard + lid radiator (`open_plate_v1`).
-    /// Absent selects the legacy FDN + body-mode + early-reflection path bit-for-bit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub open_plate: Option<OpenPlateVoicing>,
+    /// The 42.7 ms open spruce soundboard and lid radiator.
+    pub open_plate: OpenPlateVoicing,
     /// Body modes. Their frequencies are kept off the equal-tempered grid so
-    /// no single key is emphasised. With `open_plate` they ring 3 times as long as `q`
-    /// says.
+    /// no single key is emphasised. They ring 3 times as long as `q` says.
     pub body_modes: Vec<BodyMode>,
     /// The strings' **radiated response between their partials**.
     ///
@@ -1100,6 +1004,10 @@ pub struct SoundboardVoicing {
     /// for bit as it was. See [`Radiation`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radiation: Option<Radiation>,
+}
+
+fn all_board() -> f32 {
+    1.0
 }
 
 /// The strings' radiated response **between** their partials, as a sixth-octave
@@ -1161,8 +1069,8 @@ pub struct BodyMode {
     pub hz: f32,
     #[serde(serialize_with = "short::scalar")]
     pub q: f32,
-    /// Peak gain relative to the board's drive signal. With `open_plate`, the mode's weight
-    /// in the ring after the blow, before the ring's own band (`DECISIONS.md` 660).
+    /// The mode's weight in the ring after the blow, before the ring's own band
+    /// (`DECISIONS.md` 660).
     #[serde(serialize_with = "short::scalar")]
     pub gain: f32,
 }
@@ -1609,7 +1517,7 @@ impl Preset {
     }
 
     pub fn from_toml(text: &str) -> Result<Preset, PresetError> {
-        let preset: Preset = toml::from_str(text).map_err(PresetError::Parse)?;
+        let preset: Preset = read_preset(text)?;
         preset.validate()?;
         Ok(preset)
     }
@@ -1920,12 +1828,6 @@ impl Preset {
                 )));
             }
             within(
-                "voicing.mics.diffuse_coherence",
-                m.diffuse_coherence,
-                MIC_DIFFUSE_COHERENCE.0,
-                MIC_DIFFUSE_COHERENCE.1,
-            )?;
-            within(
                 "voicing.mics.source_extent_m",
                 m.source_extent_m,
                 MIC_SOURCE_EXTENT_M.0,
@@ -2093,16 +1995,6 @@ impl Preset {
                     MAX_STRIKE_DIRECTION_DB,
                 )?;
             }
-            // Signed: the physical direction is a hammer that leaks *more*
-            // sideways the harder it is thrown, but the sign of the share tilt
-            // is a property of one action and nothing here knows which way it
-            // goes, so only the magnitude is bounded.
-            within(
-                "voicing.strike_direction.share_tilt",
-                d.share_tilt,
-                -MAX_SHARE_TILT,
-                MAX_SHARE_TILT,
-            )?;
         }
         let max_b = self.validate_bridge()?;
         self.validate_duplex(max_b)?;
@@ -2152,46 +2044,16 @@ impl Preset {
         positive("hammer.reflection_gain", h.reflection_gain)?;
 
         let s = &self.soundboard;
-        // The FDN's per-pass loss is set by 1 / T60, and each body mode's
-        // bandwidth by f / Q.
-        positive("soundboard.fdn_t60_lf", s.fdn_t60_lf)?;
-        positive("soundboard.fdn_t60_hf", s.fdn_t60_hf)?;
-        positive("soundboard.fdn_hf_hz", s.fdn_hf_hz)?;
         within(
             "soundboard.lf_radiation_hz",
             s.lf_radiation_hz,
             LF_RADIATION_HZ.0,
             LF_RADIATION_HZ.1,
         )?;
-        within(
-            "soundboard.early_reflections.dispersion",
-            s.early_reflections.dispersion,
-            EARLY_DISPERSION.0,
-            EARLY_DISPERSION.1,
-        )?;
-        within(
-            "soundboard.early_reflections.mix",
-            s.early_reflections.mix,
-            EARLY_MIX.0,
-            EARLY_MIX.1,
-        )?;
-        within(
-            "soundboard.early_reflections.hf_hz",
-            s.early_reflections.hf_hz,
-            EARLY_HF_HZ.0,
-            EARLY_HF_HZ.1,
-        )?;
-        within(
-            "soundboard.early_reflections.lid_scale",
-            s.early_reflections.lid_scale,
-            EARLY_LID_SCALE.0,
-            EARLY_LID_SCALE.1,
-        )?;
         positive("soundboard.shelf_hz", s.shelf_hz)?;
         finite("soundboard.shelf_gain_db", s.shelf_gain_db)?;
         finite("soundboard.board_mix", s.board_mix)?;
         finite("soundboard.body_mix", s.body_mix)?;
-        finite("soundboard.board_level", s.board_level)?;
         if s.body_modes.is_empty() {
             return Err(PresetError::invalid("soundboard.body_modes is empty"));
         }
@@ -2200,9 +2062,9 @@ impl Preset {
             positive("soundboard.body_modes.q", mode.q)?;
             finite("soundboard.body_modes.gain", mode.gain)?;
         }
-        if let Some(op) = &s.open_plate {
-            op.validate().map_err(|e| PresetError::Invalid(e.to_string()))?;
-        }
+        s.open_plate
+            .validate()
+            .map_err(|e| PresetError::Invalid(e.to_string()))?;
         if let Some(radiation) = &s.radiation {
             validate_radiation(radiation)?;
         }
@@ -3249,6 +3111,15 @@ impl fmt::Display for PresetError {
 
 impl std::error::Error for PresetError {}
 
+impl From<ReadError> for PresetError {
+    fn from(e: ReadError) -> PresetError {
+        match e {
+            ReadError::Parse(e) => PresetError::Parse(e),
+            ReadError::Retired(m) => PresetError::Invalid(m),
+        }
+    }
+}
+
 // ------------------------------------------------------------ the default
 
 /// `presets/default.toml`, compiled in.
@@ -3550,7 +3421,6 @@ mod tests {
         let mut d = StrikeDirection {
             vh_db_at_pp: 0.0,
             vh_db_at_ff: 0.0,
-            share_tilt: 0.0,
         };
         break_it(&mut d);
         d
@@ -3568,7 +3438,6 @@ mod tests {
             // the schema accepts, or every row of it passes for the wrong
             // reason.
             width: 0.25,
-            diffuse_coherence: 5.0,
             source_extent_m: 0.0,
             position_coloration: 0.0,
             modal: Some(ModalBand {
@@ -3624,7 +3493,7 @@ mod tests {
 
         // Every one of these would reach the DSP as a divide by zero, a NaN,
         // or a resonator pole outside the unit circle.
-        let breakages: [fn(&mut Preset); 184] = [
+        let breakages: [fn(&mut Preset); 176] = [
             |p: &mut Preset| p.notes.f0_hz[3] = 0.0,
             |p: &mut Preset| p.notes.sigma0[3] = -1.0,
             |p: &mut Preset| p.notes.inharmonicity_b[3] = -1e-4,
@@ -3636,11 +3505,8 @@ mod tests {
             |p: &mut Preset| p.hammer.velocity_curve.registers[0].speeds[1] = 0.1,
             |p: &mut Preset| p.hammer.velocity_curve.velocities[0] = 2.0,
             |p: &mut Preset| p.soundboard.lf_radiation_hz = 5.0,
-            |p: &mut Preset| p.soundboard.early_reflections.dispersion = 0.9,
-            |p: &mut Preset| p.soundboard.early_reflections.mix = 0.9,
             |p: &mut Preset| p.voicing.longitudinal_gain = -0.1,
             |p: &mut Preset| p.hammer.reflection_gain = 0.0,
-            |p: &mut Preset| p.soundboard.fdn_t60_lf = 0.0,
             |p: &mut Preset| p.soundboard.body_modes[0].q = 0.0,
             |p: &mut Preset| {
                 p.voicing.unison_layout[2].share.pop();
@@ -3997,17 +3863,6 @@ mod tests {
             |p: &mut Preset| {
                 p.voicing.strike_direction = Some(direction_with(|d| d.vh_db_at_ff = f32::NAN))
             },
-            |p: &mut Preset| {
-                p.voicing.strike_direction =
-                    Some(direction_with(|d| d.share_tilt = MAX_SHARE_TILT + 0.01))
-            },
-            |p: &mut Preset| {
-                p.voicing.strike_direction =
-                    Some(direction_with(|d| d.share_tilt = -MAX_SHARE_TILT - 0.01))
-            },
-            |p: &mut Preset| {
-                p.voicing.strike_direction = Some(direction_with(|d| d.share_tilt = f32::NAN))
-            },
             // The three tables whose only bound used to be a sign, and which
             // `PianoString::new` rather than this function was left to discover
             // (`DECISIONS.md` 257). A fundamental past the partial cap, which
@@ -4019,8 +3874,8 @@ mod tests {
             |p: &mut Preset| p.notes.detune_cents[0] = MAX_DETUNE_CENTS + 0.1,
             |p: &mut Preset| p.notes.sigma0[3] = 1.0e-44,
             |p: &mut Preset| p.notes.sigma0[3] = MIN_MODE_SIGMA * 0.5,
-            // The microphone geometry. A spacing of zero is a division by zero
-            // in the diffuse field's coherence corner, one past the ceiling is
+            // The microphone geometry. A spacing of zero is one capsule and not
+            // a pair, one past the ceiling is
             // a delay past the buffer that carries it, and a length that is not
             // a length is not a capsule position.
             |p: &mut Preset| p.voicing.mics = Some(mics_with(|m| m.spacing_m = 0.0)),
@@ -4042,13 +3897,6 @@ mod tests {
                 p.voicing.mics = Some(mics_with(|m| m.width = MIC_WIDTH.1 + 0.01))
             },
             |p: &mut Preset| p.voicing.mics = Some(mics_with(|m| m.width = f32::NAN)),
-            |p: &mut Preset| {
-                p.voicing.mics = Some(mics_with(|m| m.diffuse_coherence = 0.0))
-            },
-            |p: &mut Preset| {
-                p.voicing.mics =
-                    Some(mics_with(|m| m.diffuse_coherence = MIC_DIFFUSE_COHERENCE.1 + 0.01))
-            },
             // The source's own length (`DECISIONS.md` 468): zero is legal and
             // is the point source, so only the two ends are refusals.
             |p: &mut Preset| {
@@ -4416,7 +4264,6 @@ mod tests {
             // the schema accepts, or every row of it passes for the wrong
             // reason.
             width: 0.25,
-            diffuse_coherence: 5.0,
             source_extent_m: 0.0,
             position_coloration: 0.0,
             modal: Some(ModalBand {
@@ -4431,7 +4278,7 @@ mod tests {
         let text = preset.to_toml();
         assert!(text.contains("[voicing.mics]"));
         assert!(text.contains("spacing_m = 0.5"));
-        assert!(text.contains("diffuse_coherence = 5.0"));
+        assert!(text.contains("height_m = 0.45"));
         let back = Preset::from_toml(&text).expect("round trip parses");
         assert_eq!(back, preset);
         assert_eq!(back.voicing.mics, Some(mics));
@@ -4444,7 +4291,6 @@ mod tests {
                 height_m: MIC_HEIGHT_M.1,
                 span_m: MIC_SPAN_M.1,
                 width: MIC_WIDTH.1,
-                diffuse_coherence: MIC_DIFFUSE_COHERENCE.1,
                 source_extent_m: MIC_SOURCE_EXTENT_M.1,
                 position_coloration: MIC_POSITION_COLORATION.1,
                 modal: Some(ModalBand {
@@ -4459,7 +4305,6 @@ mod tests {
                 height_m: MIC_HEIGHT_M.0,
                 span_m: MIC_SPAN_M.0,
                 width: MIC_WIDTH.0,
-                diffuse_coherence: MIC_DIFFUSE_COHERENCE.0,
                 source_extent_m: MIC_SOURCE_EXTENT_M.0,
                 position_coloration: MIC_POSITION_COLORATION.0,
                 modal: None,
@@ -4503,7 +4348,6 @@ mod tests {
         preset.voicing.strike_direction = Some(StrikeDirection {
             vh_db_at_pp: -3.0,
             vh_db_at_ff: 4.5,
-            share_tilt: 0.08,
         });
         assert!(
             preset.validate().is_ok(),
@@ -4855,7 +4699,7 @@ mod tests {
 
         for (field, mutate) in bad_cases {
             let mut p = base.clone();
-            mutate(p.soundboard.open_plate.as_mut().unwrap());
+            mutate(&mut p.soundboard.open_plate);
             let err = p
                 .validate()
                 .expect_err(&format!("expected open_plate.{field} to fail validation"))
@@ -4906,7 +4750,7 @@ mod tests {
         // Nonzero values alongside [voicing.mics.unison_field] serialize cleanly
         // (scalar precedes sub-table in TOML) and round-trip byte-for-byte.
         let mut active = base.clone();
-        active.soundboard.open_plate.as_mut().unwrap().upright_cabinet = 0.85;
+        active.soundboard.open_plate.upright_cabinet = 0.85;
         let m = active.voicing.mics.as_mut().unwrap();
         m.position_coloration = 0.65;
         m.unison_field = Some(UnisonField {
@@ -4938,12 +4782,7 @@ mod tests {
         assert_eq!(parsed.to_toml(), canonical);
 
         let mut active = base.clone();
-        active
-            .soundboard
-            .open_plate
-            .as_mut()
-            .unwrap()
-            .sub_fundamental_hpf = true;
+        active.soundboard.open_plate.sub_fundamental_hpf = true;
         active.validate().expect("active sub_fundamental_hpf valid");
         let toml1 = active.to_toml();
         assert!(toml1.contains("sub_fundamental_hpf = true"));
