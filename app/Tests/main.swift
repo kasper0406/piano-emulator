@@ -860,13 +860,13 @@ func the_trim_moves_in_order() throws {
 
 func the_tail_outlasts_the_strings() throws {
     for preset in PresetLibrary.presets.indices {
-        // C, and A below it: the slowest partials are not on the same keys.
-        for down: UInt8 in [0, 3] {
+        // The slowest partials are not on the same keys in every preset.
+        for chord: [UInt8] in [[24, 36, 43, 48], [21, 33, 40, 45], [33, 45]] {
             let unit = try makeUnit()
             unit.currentPreset = unit.factoryPresets?[preset]
             let player = try Player(unit)
             player.midi(0xB0, 64, 127)
-            for key: UInt8 in [24 - down, 36 - down, 43 - down, 48 - down] { player.midi(0x90, key, 127) }
+            for key in chord { player.midi(0x90, key, 127) }
             let peak = player.render(seconds: 0.5)
             var levels: [String] = []
             var last: Float = 1
@@ -878,7 +878,7 @@ func the_tail_outlasts_the_strings() throws {
             }
             check(
                 db(last) < db(peak) - 50,
-                "\(PresetLibrary.presets[preset].resource): pedalled ff bass, down \(down), peaks at "
+                "\(PresetLibrary.presets[preset].resource): pedalled ff \(chord) peaks at "
                     + String(format: "%.0f dBFS, every 5 s ", db(peak)) + levels.joined(separator: " "))
         }
     }

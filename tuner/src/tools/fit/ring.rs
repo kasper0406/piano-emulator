@@ -141,9 +141,12 @@ pub fn close_ring(
                     drops[0].push(less(&strike, &hold));
                     drops[1].push(less(&strike, &ring));
                 }
-                if over.is_empty() {
+                if drops[0].is_empty() {
                     return None;
                 }
+                // The hardest layer alone can last: it still says what is over.
+                over.push(vec![f64::NAN; hz.len()]);
+                under.push(vec![f64::NAN; hz.len()]);
                 let over: Vec<f64> = mean_rows(&over)
                     .into_iter()
                     .zip(hardest)

@@ -20,9 +20,17 @@ use rayon::prelude::*;
 /// takes of one key differ by up to 5.
 const BAR_DB: f64 = 6.0;
 
-/// More under than over is allowed: one row serves every velocity, and the
-/// hardest layer holds some down.
-const UNDER_BAR_DB: f64 = 9.0;
+/// What one library's recordings are held to.
+struct Held {
+    preset: &'static str,
+    sfz: &'static str,
+    /// The keys read are the recorded ones from A1 to here, and this many.
+    last: u8,
+    keys: usize,
+    /// More under than over is allowed: one row serves every velocity, and the
+    /// hardest layer holds some down.
+    under_bar_db: f64,
+}
 
 /// Above C6 only the earlier window is read: in the later one the recordings are
 /// down to their noise, and some have ended.
@@ -59,8 +67,8 @@ fn preset(name: &str) -> Preset {
     Preset::load(&root.join(name).with_extension("toml")).expect("a shipped preset loads")
 }
 
-/// Reads the recorded keys from A1 to `last`.
-fn a_held_note_is_as_its_recording(name: &str, sfz: &str, last: u8) {
+fn a_held_note_is_as_its_recording(held: &Held) {
+    let Held { preset: name, sfz, last, keys: count, under_bar_db } = *held;
     let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../data");
     let library = SampleLibrary::from_sfz(data.join(sfz)).expect("the library loads");
     let preset = preset(name);
@@ -94,11 +102,11 @@ fn a_held_note_is_as_its_recording(name: &str, sfz: &str, last: u8) {
         })
         .collect();
     println!("{name}: {read:.1?}");
-    assert!(read.len() >= 14, "{name}: only {} keys read", read.len());
+    assert!(read.len() >= count, "{name}: only {} keys read", read.len());
     let off: Vec<_> = read
         .iter()
         .filter(|&&(key, under, mean, hardest)| {
-            under > UNDER_BAR_DB || (key <= HIGHEST_RING_KEY && mean.max(hardest) > BAR_DB)
+            under > under_bar_db || (key <= HIGHEST_RING_KEY && mean.max(hardest) > BAR_DB)
         })
         .collect();
     assert!(off.is_empty(), "{name}: key, dB under, over, over at 127: {off:.1?}");
@@ -108,33 +116,39 @@ fn a_held_note_is_as_its_recording(name: &str, sfz: &str, last: u8) {
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
 #[cfg_attr(all(not(bitklavier), not(debug_assertions)), ignore = "needs data/bitklavier-piano-bar")]
 fn what_is_left_of_a_held_note_on_the_grand_is_what_its_recording_has() {
-    a_held_note_is_as_its_recording(
-        "concert-grand-d",
-        "bitklavier-piano-bar/bitklavier-piano-bar.sfz",
-        93,
-    );
+    a_held_note_is_as_its_recording(&Held {
+        preset: "concert-grand-d",
+        sfz: "bitklavier-piano-bar/bitklavier-piano-bar.sfz",
+        last: 93,
+        keys: 20,
+        under_bar_db: 8.0,
+    });
 }
 
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
 #[cfg_attr(all(not(vcsl), not(debug_assertions)), ignore = "needs data/vcsl-knight-upright")]
 fn what_is_left_of_a_held_note_on_the_upright_is_what_its_recording_has() {
-    a_held_note_is_as_its_recording(
-        "upright-parlour",
-        "vcsl-knight-upright/vcsl-knight-upright.sfz",
-        93,
-    );
+    a_held_note_is_as_its_recording(&Held {
+        preset: "upright-parlour",
+        sfz: "vcsl-knight-upright/vcsl-knight-upright.sfz",
+        last: 93,
+        keys: 30,
+        under_bar_db: 9.0,
+    });
 }
 
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
 #[cfg_attr(all(not(salamander), not(debug_assertions)), ignore = "needs data/salamander")]
 fn what_is_left_of_a_held_note_on_salamander_is_what_its_recording_has() {
-    a_held_note_is_as_its_recording(
-        "salamander-c5",
-        "salamander/SalamanderGrandPiano-V3+20200602.sfz",
-        75, // the stage ran up to A4 on it
-    );
+    a_held_note_is_as_its_recording(&Held {
+        preset: "salamander-c5",
+        sfz: "salamander/SalamanderGrandPiano-V3+20200602.sfz",
+        last: 75, // the stage ran up to A4 on it
+        keys: 15,
+        under_bar_db: 8.0,
+    });
 }
 
 /// Unsampled keys too: nothing recorded says what they should be, but a key

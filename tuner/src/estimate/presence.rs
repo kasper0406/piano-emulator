@@ -75,7 +75,7 @@ pub const RING_SLACK_DB: f64 = 3.0;
 /// A partial slower than this was read at the top of its beat, or before the
 /// slow start of its fall was over: on `upright-parlour` they were 6 to 10 dB
 /// over the recordings from 14 s on, where no window is.
-pub const MIN_RING_SCALE: f32 = 0.5;
+pub const MIN_RING_SCALE: f32 = 0.6;
 
 /// A recorded partial has to fall this much, dB, from [`HOLD_WINDOW_S`] to
 /// [`RING_WINDOW_S`] for the first to be read as the note: noise does not fall.
