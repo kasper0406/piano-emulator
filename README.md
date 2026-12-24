@@ -326,7 +326,7 @@ and `open_plate.stereo_width`, runs `fit --stage ring`, reads the ringing segmen
 and caps them, and fits the strike's velocity law where the library allows, in the one order that is right. Then it
 reads the test suite's own gates on level, held notes, segments, image, body, pitch, presence and, on Salamander,
 the melody board, and writes `--out` only if every one passes; if not it says which failed and by how much, and
-leaves the file that was there. It takes about a quarter of an hour. Run the whole suite once the preset is saved:
+leaves the file that was there; the refused result is kept beside it as `*.refused.toml`. It takes about a quarter of an hour. Run the whole suite once the preset is saved:
 the upper-band, halo and stereo boards are not in it. The order and the reasons are in `tuner/src/tools/retune.rs`
 (`DECISIONS.md` 679-681).
 
@@ -342,14 +342,17 @@ These are for voicing by ear. The ranges are what the shipped presets span.
 | setting | what it does | range |
 |---|---|---|
 | `soundboard.shelf_gain_db`, above `shelf_hz` | the whole instrument's brightness | -6 to 3 dB, from 2.3 to 4.5 kHz |
-| `soundboard.open_plate.air_shelf_db`, above `air_shelf_hz` | the very top: air, hiss | -8.5 to -1.5 dB, from 5.5 to 6.5 kHz |
-| `soundboard.open_plate.presence_db`, around `presence_hz` | how far forward the middle is | 0 to 2.5 dB, at 0.6 to 1.8 kHz |
-| `soundboard.open_plate.body_trim_db` | warmth, around 160 Hz | -1 to 0.5 dB |
+| `soundboard.open_plate.air_shelf_db`, above `air_shelf_hz` | the very top: air, hiss | -8.5 to -1 dB, from 5.5 to 6.5 kHz |
+| `soundboard.open_plate.presence_db`, around `presence_hz` | how far forward the middle is | -1.5 to 2.5 dB, at 0.6 to 1.8 kHz |
+| `soundboard.open_plate.body_trim_db` | warmth, around 160 Hz | -1 to 1 dB |
 | `soundboard.open_plate.lid_mix` | the lid, closed to open | 0.08 to 0.5 |
-| `soundboard.open_plate.sub_fundamental_hpf` | takes the thump under a middle note away | on in `salamander-c5`, where a gate asks for it |
+| `soundboard.open_plate.sub_fundamental_hpf` | takes the thump under a middle note away | on in `salamander-c5`, where a gate asks for it, `warm-grand`, `felt-upright` and `fortepiano` |
 | `voicing.longitudinal_gain` | the metal in a loud bass note | 0.06 to 0.22 |
-| `hammer.una_corda_stiffness` | the soft pedal; lower is softer | 0.58 to 0.78 |
+| `hammer.una_corda_stiffness` | the soft pedal; lower is softer | 0.58 to 0.85, and 0.08 in `fortepiano`, whose pedal puts cloth between |
 | `[noise.key_off]`, every `db` by the same amount | the key coming back up | 6 dB either way |
+
+`soundboard.output_gain_db` is not one of them: `piano-tuner voice --loudness` sets it, so that every preset
+plays at one loudness. Run it after any change to a preset's sound.
 
 No stage writes them but the last: `noise --stage mechanism` does on Salamander, 8 dB under what it
 measures. On a measured preset run `retune` afterwards: these move how loud a key is.
@@ -363,7 +366,7 @@ same piano and not the shipped file again: that one carries other inherited valu
 Everything else is measured or fitted, and a value put in by hand is lost at the next fit: tuning, decay and
 unisons by `survey`; the duplex, the halo and the pan by `sympathetic`; the partials' gains and beats by
 `fit`, their decay by `tail` and `retune`; the action by `noise`; the microphones by `mics`; the level of each key,
-`body_mix` and `stereo_width` by `retune`. A preset without recordings has only its hand-set values.
+`body_mix` and `stereo_width` by `retune`; `output_gain_db` by `voice --loudness`. A preset without recordings has only its hand-set values.
 
 ### Another piano: the library adapter
 
@@ -413,6 +416,25 @@ piano-tuner retune       data/bitklavier-piano-bar/bitklavier-piano-bar.sfz ... 
 piano-tuner bench        data/bitklavier-piano-bar renders/realism-grand presets/concert-grand-d.toml
 piano-tuner compass      data/bitklavier-piano-bar renders/compass-grand presets/concert-grand-d.toml
 piano-tuner listen       data/bitklavier-piano-bar presets/concert-grand-d.toml
+```
+
+`small-grand` leaves out what its library does not hold (`DECISIONS.md` 653): `sympathetic`, `noise` and
+`mics` are not run, and `fit` is told its stages, without the strike's direction:
+
+```sh
+piano-tuner survey data/headroom-piano/headroom-piano.sfz --preset presets/default.toml \
+    --cache data/cache/headroom --name small-grand --out /tmp/1.toml --credit '...'
+piano-tuner fit data/headroom-piano/headroom-piano.sfz --preset /tmp/1.toml --out /tmp/2.toml \
+    --stage false_beat --stage detune --stage partial_gains --stage texture
+piano-tuner tail data/headroom-piano /tmp/2.toml --passes 8 --out /tmp/3.toml
+piano-tuner level data/headroom-piano /tmp/3.toml --passes 3 --out /tmp/4.toml
+piano-tuner fit data/headroom-piano/headroom-piano.sfz --preset /tmp/4.toml --out /tmp/5.toml \
+    --stage presence --stage ring
+piano-tuner retune data/headroom-piano/headroom-piano.sfz --preset /tmp/5.toml --out /tmp/6.toml
+# refused: A4 and F#5 are gone too soon. Once more mends A4, and F#5 stays 0.3 dB over its bar
+piano-tuner fit data/headroom-piano/headroom-piano.sfz --preset /tmp/6.refused.toml --out /tmp/7.toml --stage ring
+piano-tuner level data/headroom-piano /tmp/7.toml --passes 3 --out presets/small-grand.toml
+piano-tuner voice --loudness      # and the description, by hand
 ```
 
 `listen` is the per-preset listening material: the melody line and a pedalled
@@ -669,11 +691,24 @@ preset's own `description` field.
 | `presets/salamander-c5.toml` | Yamaha C5 grand | Salamander Grand Piano V3 (Alexander Holm) | CC BY 3.0 | 30 keys at minor thirds, 16 layers, 48 kHz native |
 | `presets/concert-grand-d.toml` | Steinway D concert grand, Taplin Auditorium, Princeton | bitKlavier Grand Sample Library, Piano Bar image (Daniel Trueman) | CC BY 4.0 | 30 keys at minor thirds, 16 layers, 48 kHz native |
 | `presets/upright-parlour.toml` | Knight upright | VCSL "Upright Piano, Knight" (Versilian Studios / Simon Dalzell) | CC0 1.0 | 45 keys at whole tones + C8, 2 layers, resampled 44.1 → 48 kHz at fetch; compact open-plate spruce soundboard |
+| `presets/small-grand.toml` | Yamaha C3 grand | Headroom Piano, close pair (Bengt Nilsson) | CC BY 4.0 | 30 keys at minor thirds, 5 layers, resampled 44.1 → 48 kHz at fetch; its hammers, mechanism, halo and microphones are inherited |
 | `presets/felt-intimate.toml` | — | — | MIT | physically voiced soft-felt chamber piano: elevated felt hysteresis, cushioned contact width, warm soundboard roll-off with audible felt overtone detail, close-miked intimate open-plate spruce soundboard |
-| `presets/vintage-honkytonk.toml` | — | — | MIT | physically voiced aged parlour upright: charming vintage bar-piano unison spread (~8–10 c median, 0 c on single-string bass), bounded per-note tuning drift (±2–10 c), stiff short strings, warm vintage upright decay, compact open-plate spruce board with woody upper-mid bite |
-| `presets/bright-stage.toml` | — | — | MIT | physically voiced bright pop/stage grand: compressed hammer velocity range, crisp voiced felt, balanced upper presence shelf & radiation, wide open-lid stereo stage open-plate spruce soundboard |
+| `presets/vintage-honkytonk.toml` | — | — | MIT | voiced tack piano: an old bar upright, unisons ~8–10 c apart (0 c on single strings), bounded per-note drift (±2–10 c), a tack in every hammer, short stiff strings, upright cabinet |
+| `presets/bright-stage.toml` | — | — | MIT | voiced bright stage grand: hard lacquered hammers that still open with the blow, high lid, presence and treble lift, wide image |
+| `presets/warm-grand.toml` | — | from `salamander-c5` | CC BY 3.0 | voiced: needled hammers, half-stick lid, microphones further off |
+| `presets/felt-upright.toml` | — | from `upright-parlour` | CC0 1.0 | voiced: the practice rail's felt between hammers and strings, close microphones |
+| `presets/fortepiano.toml` | — | — | MIT | a Viennese grand of about 1795 computed from published string scales and leather hammers; real compass F1–F6 |
 
-The two new presets carry **five of the seven factory stages** — survey,
+The last five are written by `piano-tuner voice`: one recipe each in
+`tuner/src/tools/voice.rs`, a line and its reason per parameter. Change a line,
+run `piano-tuner voice <name>`, and the compass and the loudness are closed again;
+run it too after refitting a preset one of them is derived from. `voice --loudness`
+puts every preset at one loudness.
+
+A session or a standalone set saved with an earlier version holds the whole text of the preset it was saved with,
+so it keeps that preset's old sound and level. Choose the preset again to get the new one.
+
+`concert-grand-d` and `upright-parlour` carry **five of the seven factory stages** — survey,
 sympathetic, fit, tail, level. `noise` refuses on both libraries (its inversion
 rails: their mechanism recordings sit far louder against their own note than
 Salamander's attenuated key-off group) so `[noise.strike]` is not a measurement
@@ -683,7 +718,7 @@ what it does and leaves it), and `mics` had no
 pair both declare since PR 7 is hand-set, not measured). `DECISIONS.md` 528-530 has the numbers and the
 reasons; neither was forced.
 
-The three measured presets run on the hammer speed law and the compass
+The three presets measured first run on the hammer speed law and the compass
 `bridge_gain` table their recordings were fitted under, with the soundboard's LF
 corner and LF decay chosen by grid against those recordings (`DECISIONS.md` 535-542).
 PR 7's hammer law, bridge ramp and LF corner, on a board decay left at a
@@ -720,7 +755,8 @@ who does charge.
 The **recordings** the measured presets were estimated from are not MIT and are
 not distributed here — none of them, in any form, whole or excerpted. The
 Salamander Grand Piano V3 is CC BY 3.0 by Alexander Holm; the bitKlavier Grand
-Sample Library is CC BY 4.0 by Daniel Trueman of Princeton University; VCSL's
+Sample Library is CC BY 4.0 by Daniel Trueman of Princeton University; the Headroom Piano
+is CC BY 4.0 by Bengt Nilsson; VCSL's
 Knight upright is CC0 1.0 by Versilian Studios LLC, sampled by Simon Dalzell.
 Each is credited in `ATTRIBUTION.md`, in its preset's own `description` field,
 and by the fetch script that downloads it. What ships in this repository is the
@@ -924,7 +960,7 @@ open "app/build/Piano Emulator.app"
 
 Four playable octaves with an octave shift, velocity from where in the key you
 click (low on the key is a fast hammer, high is a slow one), a drag is a
-glissando, a continuous sustain slider, sostenuto, una corda, the seven
+glissando, a continuous sustain slider, sostenuto, una corda, the eleven
 factory presets, an output trim (the engine's output level, ahead of its limiter), a
 peak meter and a live voice count. It takes Core MIDI in from any
 keyboard, and it publishes a virtual destination called **Piano Emulator** so

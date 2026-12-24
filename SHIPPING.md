@@ -84,9 +84,10 @@ is the proof it works end to end.
   test, because every bar here was measured through it.
 - **Designed variants** (range without new data): physical parameter
   transforms — hammer hardness, string scaling, board decays — validated by the
-  same gates. Cheap because every parameter is physical and exposed; maps
-  directly onto the MIDI Piano Profile's registered controllers. Not built yet;
-  the schema makes it a small milestone.
+  same gates. Cheap because every parameter is physical and exposed. The voiced
+  presets are built this way, by the recipes of `piano-tuner voice`. A control
+  that does it at play time, on the MIDI Piano Profile's registered
+  controllers, is not built.
 - **Hygiene before presets multiply:** a schema-version key in the preset
   format (planned for host state in `DISTRIBUTION.md`, not yet in the TOML).
 
