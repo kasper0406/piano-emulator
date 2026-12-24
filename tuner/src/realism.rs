@@ -102,7 +102,7 @@ use std::f64::consts::PI;
 
 use rustfft::{num_complex::Complex32, FftPlanner};
 
-use crate::audio::Audio;
+use crate::audio::{Audio, Signal};
 use crate::error::{Error, Result};
 use crate::library::SampleLibrary;
 use crate::motion::{partial_motion, Motion, Spectrum, IF_FLOOR_CENTS};
@@ -1019,10 +1019,11 @@ pub fn strike_near(
 /// are the search's own convention (it returns the *start* of the three-block
 /// span that rose the most), which is identical on both sides and so cancels.
 ///
-/// `highpass_hz <= 0` skips the filter, which is what keeps [`strike_near`]
+/// The channels' powers are added, each filtered by itself. `highpass_hz <= 0`
+/// skips the filter, which is what keeps [`strike_near`]
 /// bit-identical for the phrase board's `attack` column.
-pub fn strike_near_banded(
-    signal: &[f32],
+pub fn strike_near_banded<S: Signal + ?Sized>(
+    signal: &S,
     sample_rate: f64,
     near_s: f64,
     back_s: f64,
@@ -1032,7 +1033,7 @@ pub fn strike_near_banded(
 ) -> f64 {
     let block = ((sample_rate * block_ms * 1e-3) as usize).max(1);
     let from = ((((near_s - back_s) * sample_rate) as isize).max(0)) as usize;
-    let to = ((((near_s + forward_s) * sample_rate) as usize) + block).min(signal.len());
+    let to = ((((near_s + forward_s) * sample_rate) as usize) + block).min(signal.frames());
     if from + 4 * block >= to {
         return near_s;
     }
@@ -1044,20 +1045,21 @@ pub fn strike_near_banded(
     } else {
         0
     };
-    let span = &signal[from - settle..to];
-    let filtered;
-    let span: &[f32] = if highpass_hz > 0.0 {
-        filtered = highpassed(span, sample_rate, highpass_hz);
-        &filtered[settle..]
-    } else {
-        span
-    };
-    let envelope: Vec<f64> = span
-        .chunks(block)
-        .map(|c| {
-            (c.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / c.len() as f64).sqrt()
-        })
-        .collect();
+    let channels = signal.span(from - settle, to);
+    let mut power = vec![0.0f64; (to - from).div_ceil(block)];
+    for channel in &channels {
+        let filtered;
+        let span: &[f32] = if highpass_hz > 0.0 {
+            filtered = highpassed(channel, sample_rate, highpass_hz);
+            &filtered[settle..]
+        } else {
+            channel
+        };
+        for (sum, c) in power.iter_mut().zip(span.chunks(block)) {
+            *sum += c.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / c.len() as f64;
+        }
+    }
+    let envelope: Vec<f64> = power.iter().map(|p| (p / channels.len() as f64).sqrt()).collect();
     let step = 3usize;
     let mut best = (0usize, f64::MIN);
     for i in 0..envelope.len().saturating_sub(step) {
@@ -1111,17 +1113,23 @@ fn highpass_section(x: &[f32], sample_rate: f64, cutoff: f64) -> Vec<f32> {
 /// Spectral flatness of a block, as a *tonality* in dB: the arithmetic mean of
 /// the power spectrum over its geometric mean, so a sinusoid is a large
 /// positive number and white noise is 0.
-pub fn attack_tonality_db(block: &[f32], sample_rate: f64) -> f64 {
-    let n = block.len().next_power_of_two().max(64);
+pub fn attack_tonality_db(block: &(impl Signal + ?Sized), sample_rate: f64) -> f64 {
+    let len = block.frames();
+    let n = len.next_power_of_two().max(64);
     let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(n);
-    let mut buffer = vec![Complex32::new(0.0, 0.0); n];
-    let len = block.len();
-    for (i, slot) in buffer.iter_mut().take(len).enumerate() {
-        let w = 0.5 - 0.5 * (2.0 * PI * i as f64 / len as f64).cos();
-        *slot = Complex32::new(block[i] * w as f32, 0.0);
+    let mut power = vec![0.0f64; n / 2 + 1];
+    for channel in block.channels() {
+        let mut buffer = vec![Complex32::new(0.0, 0.0); n];
+        for (i, (slot, &x)) in buffer.iter_mut().zip(channel).enumerate() {
+            let w = 0.5 - 0.5 * (2.0 * PI * i as f64 / len as f64).cos();
+            *slot = Complex32::new(x * w as f32, 0.0);
+        }
+        fft.process(&mut buffer);
+        for (p, bin) in power.iter_mut().zip(&buffer) {
+            *p += f64::from(bin.norm_sqr());
+        }
     }
-    fft.process(&mut buffer);
 
     // 50 Hz to 10 kHz: below is the window's own leakage, above is where a
     // 30 ms block of a piano note has nothing but the noise floor.
@@ -1135,8 +1143,7 @@ pub fn attack_tonality_db(block: &[f32], sample_rate: f64) -> f64 {
     let mut log_sum = 0.0f64;
     let mut count = 0usize;
     let mut peak = 0.0f64;
-    for slot in buffer.iter().take(k_hi + 1).skip(k_lo) {
-        let p = f64::from(slot.norm_sqr());
+    for &p in power.iter().take(k_hi + 1).skip(k_lo) {
         peak = peak.max(p);
         count += 1;
         sum += p;
@@ -1147,9 +1154,8 @@ pub fn attack_tonality_db(block: &[f32], sample_rate: f64) -> f64 {
     // A floor 120 dB under the block's own peak keeps the geometric mean from
     // being decided by a numerically empty bin.
     let floor = peak * 1e-12;
-    for slot in buffer.iter().take(k_hi + 1).skip(k_lo) {
-        let p = f64::from(slot.norm_sqr()).max(floor);
-        log_sum += p.ln();
+    for &p in power.iter().take(k_hi + 1).skip(k_lo) {
+        log_sum += p.max(floor).ln();
     }
     let arithmetic = sum / count as f64;
     let geometric = (log_sum / count as f64).exp();
@@ -1577,7 +1583,7 @@ fn peak(audio: &Audio) -> f32 {
 /// engine is not measured against a moved goalpost and the reference is not
 /// bent to fit.
 pub fn level_match(a: &Audio, b: &Audio) -> Result<(Audio, Audio)> {
-    let (ra, rb) = (rms(&a.mono()), rms(&b.mono()));
+    let (ra, rb) = (rms(&a.fold_down()), rms(&b.fold_down()));
     if ra <= 0.0 || rb <= 0.0 {
         return Err(Error::Config(
             "a silent render cannot be level-matched".into(),
@@ -4922,7 +4928,7 @@ mod tests {
         let x = plucks(220.0, 0.4, 1.5, 4.0, SR);
         let loud: Vec<f32> = x.iter().map(|&v| v * 2.0).collect();
         let (a, b) = level_match(&audio(&x), &audio(&loud)).unwrap();
-        let (ma, mb) = (a.mono(), b.mono());
+        let (ma, mb) = (a.fold_down(), b.fold_down());
         // The match is exact, so every metric must read zero.
         assert!((rms(&ma) - rms(&mb)).abs() < 1e-9);
         let d = multi_res_log_mel_distance(&ma, &mb, SR).unwrap();

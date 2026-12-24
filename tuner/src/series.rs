@@ -18,6 +18,8 @@
 
 use std::f64::consts::TAU;
 
+use crate::audio::Signal;
+
 /// How far a partial must stand over the signal *between* partials before it is
 /// counted as present, in dB.
 ///
@@ -50,14 +52,19 @@ pub struct Series {
 }
 
 impl Series {
-    pub fn measure(window: &[f32], partial_hz: &[f64], sr: f64) -> Series {
-        if window.is_empty() || partial_hz.is_empty() {
+    pub fn measure(
+        window: &(impl Signal + ?Sized),
+        partial_hz: &[f64],
+        sr: f64,
+    ) -> Series {
+        let channels = window.channels();
+        let n = window.frames();
+        if n == 0 || partial_hz.is_empty() {
             return Series {
                 levels_db: vec![f64::NEG_INFINITY; partial_hz.len()],
                 present: vec![false; partial_hz.len()],
             };
         }
-        let n = window.len();
         // Hann, so a neighbouring partial 1/T away is 31 dB down.
         let taper: Vec<f64> = (0..n)
             .map(|i| 0.5 - 0.5 * (TAU * i as f64 / n as f64).cos())
@@ -73,17 +80,19 @@ impl Series {
                 if f <= 0.0 {
                     continue;
                 }
-                let (mut re, mut im) = (0.0f64, 0.0f64);
                 let w = TAU * f / sr;
-                for (i, (&s, &t)) in window.iter().zip(&taper).enumerate() {
-                    let phase = w * i as f64;
-                    let v = f64::from(s) * t;
-                    re += v * phase.cos();
-                    im -= v * phase.sin();
+                for channel in &channels {
+                    let (mut re, mut im) = (0.0f64, 0.0f64);
+                    for (i, (&s, &t)) in channel.iter().zip(&taper).enumerate() {
+                        let phase = w * i as f64;
+                        let v = f64::from(s) * t;
+                        re += v * phase.cos();
+                        im -= v * phase.sin();
+                    }
+                    power += re * re + im * im;
                 }
-                power += re * re + im * im;
             }
-            amp_db(2.0 * power.sqrt() / n as f64)
+            amp_db(2.0 * (power / channels.len() as f64).sqrt() / n as f64)
         };
         let levels_db: Vec<f64> = partial_hz.iter().map(|&hz| at(hz)).collect();
         // The floor is measured where the note is not: 45 % of the way to each

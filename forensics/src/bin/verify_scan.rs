@@ -54,7 +54,7 @@ fn engine_note(preset: &Preset, key: u8, vel: u8, seconds: f64) -> Vec<f32> {
 fn reference_note(sampler: &mut Sampler, key: u8, vel: u8, seconds: f64) -> Vec<f32> {
     let events = [TimedEvent::new(0.0, SamplerEvent::NoteOn { key, vel })];
     let rendered = sampler.render(&events, seconds + 0.2).expect("sampler");
-    let mono = rendered.mono();
+    let mono = rendered.fold_down();
     let onset = piano_tuner::detect_onset(&mono, f64::from(SAMPLE_RATE));
     let skip = (onset * f64::from(SAMPLE_RATE)).round() as usize;
     let frames = (seconds * f64::from(SAMPLE_RATE)) as usize;

@@ -37,7 +37,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (label, path) in [("engine", &engine), ("reference", &reference)] {
         let audio = audio::load(path)?;
         let sr = f64::from(audio.sample_rate);
-        let mono = audio.mono();
+        let mono = audio.fold_down();
         let hf = highpass(&mono, sr, 2000.0);
         println!("\n{label}  {path}");
         println!("  #  key   grid s |  hf truth ms |  broadband 2 ms envelope, dB, from grid-20 ms");

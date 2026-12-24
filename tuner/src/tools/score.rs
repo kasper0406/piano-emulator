@@ -54,7 +54,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 .iter()
                 .find(|s| (s.lovel..=s.hivel).contains(&velocity))
                 .and_then(|sample| {
-                    let mono = audio::load_at(&sample.path, SAMPLE_RATE).ok()?.mono();
+                    let mono = audio::load_at(&sample.path, SAMPLE_RATE).ok()?.fold_down();
                     let start = (detect_onset(&mono, sample_rate) * sample_rate).round() as usize;
                     let frames = (RENDER_S * sample_rate) as usize;
                     let cut: Vec<f64> = (0..frames)

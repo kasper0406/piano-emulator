@@ -22,7 +22,7 @@
 //!
 //! let recording = audio::load_at("data/C4-v8.flac", 48_000)?;
 //! let analysis = analyze_note(
-//!     &recording.mono(),
+//!     &recording,
 //!     48_000.0,
 //!     InharmonicModel::new(261.6, 4e-4),
 //!     &NoteConfig::default(),

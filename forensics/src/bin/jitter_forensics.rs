@@ -847,7 +847,7 @@ fn recording(sample: &Sample) -> Result<Stereo, Box<dyn std::error::Error>> {
 
 fn recording_of(sample: &Sample, seconds: f64) -> Result<Stereo, Box<dyn std::error::Error>> {
     let audio = audio::load_at(&sample.path, SAMPLE_RATE)?;
-    let onset = detect_onset(&audio.mono(), SR);
+    let onset = detect_onset(&audio.fold_down(), SR);
     let start = (onset * SR).round() as usize;
     let frames = (seconds * SR) as usize;
     let channel = |i: usize| -> Vec<f32> {

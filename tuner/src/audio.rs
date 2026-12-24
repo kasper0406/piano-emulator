@@ -11,6 +11,80 @@ use rubato::{
 
 use crate::error::{Error, Result};
 
+/// A note as one or more channels, which is how anything that measures level, a
+/// spectrum or a partial takes it. The reader transforms each channel by itself
+/// and adds their **powers**, so a partial that reaches two spaced microphones
+/// out of phase is read at the level it has and not at what is left of it in
+/// their sum (`DECISIONS.md` 560, 571, 671, 674). Levels are the mean power of
+/// the channels: one channel, or two equal ones, read as that channel does.
+pub trait Signal {
+    /// The channels, all of one length.
+    fn channels(&self) -> Vec<&[f32]>;
+
+    fn frames(&self) -> usize {
+        self.channels().first().map_or(0, |c| c.len())
+    }
+
+    /// Frames `from..to` of every channel, cut where the signal ends.
+    fn span(&self, from: usize, to: usize) -> Vec<&[f32]> {
+        let to = to.min(self.frames());
+        self.channels().into_iter().map(|c| &c[from.min(to)..to]).collect()
+    }
+
+    /// The root of the channels' mean power, sample by sample.
+    fn magnitude(&self) -> Vec<f64> {
+        let channels = self.channels();
+        (0..self.frames())
+            .map(|n| {
+                let power: f64 = channels.iter().map(|c| f64::from(c[n]).powi(2)).sum();
+                (power / channels.len() as f64).sqrt()
+            })
+            .collect()
+    }
+}
+
+impl Signal for Audio {
+    fn channels(&self) -> Vec<&[f32]> {
+        self.channels.iter().map(Vec::as_slice).collect()
+    }
+}
+
+impl Signal for [f32] {
+    fn channels(&self) -> Vec<&[f32]> {
+        vec![self]
+    }
+}
+
+impl Signal for Vec<f32> {
+    fn channels(&self) -> Vec<&[f32]> {
+        vec![self]
+    }
+}
+
+impl<const N: usize> Signal for [f32; N] {
+    fn channels(&self) -> Vec<&[f32]> {
+        vec![self]
+    }
+}
+
+impl Signal for Vec<&[f32]> {
+    fn channels(&self) -> Vec<&[f32]> {
+        self.clone()
+    }
+}
+
+impl Signal for Vec<Vec<f32>> {
+    fn channels(&self) -> Vec<&[f32]> {
+        self.iter().map(Vec::as_slice).collect()
+    }
+}
+
+impl<T: Signal + ?Sized> Signal for &T {
+    fn channels(&self) -> Vec<&[f32]> {
+        (**self).channels()
+    }
+}
+
 /// Decoded audio, de-interleaved: one `Vec<f32>` per channel, all the same
 /// length, samples normalised to ±1.
 #[derive(Clone, Debug)]
@@ -46,11 +120,22 @@ impl Audio {
         self.frames() as f64 / f64::from(self.sample_rate)
     }
 
-    /// Mean of the channels. The right reduction for partial tracking: a
-    /// piano note is one physical source, so its partials are coherent across
-    /// a stereo pair and averaging raises them relative to the (largely
-    /// decorrelated) room and noise.
-    pub fn mono(&self) -> Vec<f32> {
+    /// The same audio with every sample multiplied by `gain`.
+    pub fn scaled(mut self, gain: f32) -> Self {
+        for x in self.channels.iter_mut().flatten() {
+            *x *= gain;
+        }
+        self
+    }
+
+    /// The mean of the channels' waveforms: what a mono loudspeaker plays.
+    ///
+    /// **Not for measuring a recording.** Partials that reach a spaced pair out
+    /// of phase cancel here, by up to all of their level. Pass the [`Audio`]
+    /// itself to a reader ([`Signal`]) for a level, a spectrum or a partial;
+    /// this is for signals that are mono already, for finding an onset, and for
+    /// the boards that ask what the fold-down itself sounds like.
+    pub fn fold_down(&self) -> Vec<f32> {
         if self.channels.len() == 1 {
             return self.channels[0].clone();
         }
@@ -274,7 +359,7 @@ mod tests {
     #[test]
     fn mono_averages_the_channels() {
         let audio = Audio::new(48_000, vec![vec![1.0, -1.0], vec![0.0, 1.0]]).unwrap();
-        assert_eq!(audio.mono(), vec![0.5, 0.0]);
+        assert_eq!(audio.fold_down(), vec![0.5, 0.0]);
         assert_eq!(audio.frames(), 2);
         assert_eq!(audio.channel_count(), 2);
     }

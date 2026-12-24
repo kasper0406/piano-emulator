@@ -156,7 +156,7 @@
 //! notes are marked `transposed — unscored`, rendered and listened to and never
 //! scored.
 
-use crate::audio::Audio;
+use crate::audio::{Audio, Signal};
 use crate::estimate::brilliance::{band, FULL, HF1};
 use crate::realism::{self, Phrase, RecordedKeys};
 use crate::sampler::{SamplerEvent, TimedEvent};
@@ -1182,7 +1182,7 @@ pub fn measure_line(
     partial_hz: &dyn Fn(u8) -> Vec<f64>,
     window: Window,
 ) -> Vec<NoteTexture> {
-    let mono = audio.mono();
+    let mono = audio.fold_down();
     let stereo = (audio.channel_count() >= 2)
         .then(|| (&audio.channels[0], &audio.channels[1]));
     let (from_s, to_s) = window.span_s();
@@ -1713,9 +1713,9 @@ pub fn correlation(a: &[f64], b: &[f64]) -> f64 {
 /// One primitive, two boards: [`realism::strike_near`] is the same search with
 /// the band and the block at their old values, which is what the phrase board's
 /// `attack` column of `DECISIONS.md` 338 still runs.
-pub fn note_onset(mono: &[f32], sample_rate: f64, nominal_s: f64) -> f64 {
+pub fn note_onset<S: Signal + ?Sized>(signal: &S, sample_rate: f64, nominal_s: f64) -> f64 {
     realism::strike_near_banded(
-        mono,
+        signal,
         sample_rate,
         nominal_s,
         -ONSET_SEARCH_S.0,
@@ -2982,7 +2982,7 @@ pub fn reference_line(
 /// sampler's recordings begin with their own pre-attack silence, and a per-note
 /// window that did not remove it would read the note before.
 pub fn align_reference(rendered: &Audio, first_onset_s: f64) -> Audio {
-    let mono = rendered.mono();
+    let mono = rendered.fold_down();
     let sr = f64::from(rendered.sample_rate);
     let onset = crate::detect_onset(&mono, sr);
     let shift = onset - first_onset_s;

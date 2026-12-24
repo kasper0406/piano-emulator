@@ -111,8 +111,7 @@ fn render_engine(preset: &Preset, key: u8) -> Audio {
     .expect("the engine renders stereo")
 }
 
-/// The recording of one key, trimmed and cached with `tuner/tests/stereo.rs`'s
-/// own fingerprint so the fit and the gate share one set of files on disk.
+/// The recording of one key, trimmed and cached with `mics`'s own fingerprint.
 fn render_reference(
     data: &Path,
     sfz: &Path,
@@ -125,7 +124,7 @@ fn render_reference(
 
     let mut print = cache::Fingerprint::new();
     print
-        .str("tests/stereo/reference")
+        .str("stereo/reference/rms-onset")
         .u64(u64::from(SAMPLER_VERSION))
         .file(sfz)?
         .u64(u64::from(SAMPLE_RATE))
@@ -143,8 +142,7 @@ fn render_reference(
             SamplerEvent::NoteOn { key, vel: velocity },
         )];
         let rendered = sampler.render(&events, RENDER_S + 0.2)?;
-        let mono = rendered.mono();
-        let onset = piano_tuner::detect_onset(&mono, f64::from(SAMPLE_RATE));
+        let onset = piano_tuner::detect_onset(&rendered, f64::from(SAMPLE_RATE));
         let skip = (onset * f64::from(SAMPLE_RATE)).round() as usize;
         let frames = (RENDER_S * f64::from(SAMPLE_RATE)) as usize;
         let channels: Vec<Vec<f32>> = rendered

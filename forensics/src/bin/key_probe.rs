@@ -116,7 +116,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut preset = base.clone();
             edit(&mut preset);
             let audio = render(&preset, key);
-            let mono = audio.mono();
+            let mono = audio.fold_down();
             let levels = partial_levels(&mono, &partial_hz);
             let signal: Vec<f64> = mono.iter().map(|&v| f64::from(v)).collect();
             let motions = realism::measure_partials(&signal, &partial_hz);
@@ -142,7 +142,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // The per-partial ledger, on the shipped preset, next to the row that
         // is supposed to be closing the gap.
         let audio = render(&base, key);
-        let levels = partial_levels(&audio.mono(), &partial_hz);
+        let levels = partial_levels(&audio.fold_down(), &partial_hz);
         let offset = common_offset(&levels, &reference);
         let gains = base.notes.partial_gains.get(i).cloned().unwrap_or_default();
         println!(
@@ -237,7 +237,7 @@ fn reference_levels(
         SamplerEvent::NoteOn { key, vel: VELOCITY },
     )];
     let rendered = sampler.render(&events, RENDER_S + 0.2)?;
-    let mono = rendered.mono();
+    let mono = rendered.fold_down();
     let onset = piano_tuner::detect_onset(&mono, f64::from(SAMPLE_RATE));
     let skip = (onset * f64::from(SAMPLE_RATE)).round() as usize;
     let cut: Vec<f32> = mono[skip.min(mono.len())..].to_vec();

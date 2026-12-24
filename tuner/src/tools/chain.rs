@@ -179,7 +179,7 @@ fn render_reference_note(
         with_sampler(sfz, |sampler| {
             let events = [TimedEvent::new(0.0, SamplerEvent::NoteOn { key, vel })];
             let rendered = sampler.render(&events, NOTE_S + 0.2)?;
-            let mono = rendered.mono();
+            let mono = rendered.fold_down();
             let onset = piano_tuner::detect_onset(&mono, SR);
             let skip = (onset * SR).round() as usize;
             let frames = (NOTE_S * SR) as usize;
@@ -293,7 +293,7 @@ fn tilt_db_per_octave(engine: &[f64], reference: &[f64]) -> f64 {
 
 fn distances(stft: &Stft, engine: &Audio, reference: &Audio) -> Distances {
     let (a, b) = realism::level_match(engine, reference).expect("two non-silent renders");
-    let (ea, eb) = (a.mono(), b.mono());
+    let (ea, eb) = (a.fold_down(), b.fold_down());
     let mel = realism::multi_res_log_mel_distance(&ea, &eb, SR)
         .map(|d| d.mean)
         .unwrap_or(f64::NAN);
@@ -430,7 +430,7 @@ fn oracle_bounds(per_phrase: &[Vec<Vec<f64>>]) -> (f64, f64, f64) {
 
 /// Scale a render to the benchmark's own target level, guarding the peak.
 fn normalized(audio: &Audio) -> Audio {
-    let r = realism::rms(&audio.mono());
+    let r = realism::rms(&audio.fold_down());
     let gain = if r > 0.0 {
         f64::from(TARGET_RMS) / r
     } else {
@@ -458,7 +458,7 @@ fn normalized(audio: &Audio) -> Audio {
 
 /// A recording cut to its own onset, with 1 ms of run-up kept.
 fn onset_trimmed(audio: &Audio) -> Audio {
-    let mono = audio.mono();
+    let mono = audio.fold_down();
     let onset = piano_tuner::detect_onset(&mono, SR);
     let skip = ((onset * SR).round() as usize).saturating_sub((0.001 * SR) as usize);
     Audio {
@@ -560,8 +560,8 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         .map(|&(key, vel)| -> Result<EqSample, piano_tuner::Error> {
             let engine = render_engine_note(&preset, key, vel);
             let reference = render_reference_note(&sfz, &data, key, vel)?;
-            let pe = total_power(&stft, &engine.mono());
-            let pr = total_power(&stft, &reference.mono());
+            let pe = total_power(&stft, &engine.fold_down());
+            let pr = total_power(&stft, &reference.fold_down());
             Ok(EqSample {
                 engine: piano_tuner::estimate::chain::band_powers(&pe, SR),
                 reference: piano_tuner::estimate::chain::band_powers(&pr, SR),
@@ -768,7 +768,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
 
     let decays: Vec<_> = impulsive
         .iter()
-        .map(|(_, a)| energy_decay(&a.mono(), SR))
+        .map(|(_, a)| energy_decay(&a.fold_down(), SR))
         .collect();
     let edt = median_of(decays.iter().filter_map(|d| d.edt_s).collect());
     let t20 = median_of(decays.iter().filter_map(|d| d.t20_s).collect());
@@ -786,7 +786,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     // Reflections: candidates pooled over the impulsive recordings, clustered.
     let mut candidates: Vec<(f64, f64, f64)> = Vec::new(); // delay, level dB, side
     for (_, a) in &impulsive {
-        let mono = a.mono();
+        let mono = a.fold_down();
         for (delay, level) in reflection_candidates(
             &mono,
             SR,
@@ -981,14 +981,14 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         {
             let (a, b) = realism::level_match(&engine, &reference)?;
             cells_before.push(mel_cells(
-                &a.mono(),
-                &b.mono(),
+                &a.fold_down(),
+                &b.fold_down(),
                 realism::MULTI_RES_WINDOWS[1],
             ));
             let (a, b) = realism::level_match(&eq_only, &reference)?;
             cells_eq.push(mel_cells(
-                &a.mono(),
-                &b.mono(),
+                &a.fold_down(),
+                &b.fold_down(),
                 realism::MULTI_RES_WINDOWS[1],
             ));
         }

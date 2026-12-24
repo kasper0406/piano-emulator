@@ -321,7 +321,7 @@ fn census(library: Option<&SampleLibrary>, before: Option<&EnginePreset>, after:
                     .find(|s| (s.lovel..=s.hivel).contains(&vel))
                 {
                     if let Ok(recording) = audio::load_at(&sample.path, SAMPLE_RATE) {
-                        let signal = recording.mono();
+                        let signal = recording.fold_down();
                         let layout = partials(after, key, 12_000.0);
                         let start = onset(&signal);
                         row("salamander", key, sample.midi_velocity(), &signal, start, &layout);
@@ -834,8 +834,8 @@ fn provenance(library: Option<&SampleLibrary>, repo: &std::path::Path, after: &E
                 .find(|s| (s.lovel..=s.hivel).contains(&90u8))
                 .and_then(|s| audio::load_at(&s.path, SAMPLE_RATE).ok());
             if let (Ok(release), Some(strike)) = (audio::load_at(&path, SAMPLE_RATE), strike) {
-                let release = release.mono();
-                let strike = strike.mono();
+                let release = release.fold_down();
+                let strike = strike.fold_down();
                 let start = onset(&release);
                 let (own, rest) = partial_split(&release, start, &layout);
                 let level = db(peak(&release[start..])) - 4.0 - db(peak(&strike));
@@ -966,7 +966,7 @@ fn aftersound_paths(library: Option<&SampleLibrary>, after: &EnginePreset) {
                 .find(|s| (s.lovel..=s.hivel).contains(&108u8))
             {
                 if let Ok(recording) = audio::load_at(&sample.path, SAMPLE_RATE) {
-                    let signal = recording.mono();
+                    let signal = recording.fold_down();
                     let start = onset(&signal);
                     println!(
                         "{:>22} {key:>4} {:>10.1} {:>10.1} {:>10.1}",

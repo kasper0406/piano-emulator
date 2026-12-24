@@ -57,7 +57,7 @@ use crate::stft::StftConfig;
 use crate::tracker::TrackerConfig;
 use crate::residual::transient_metrics;
 use crate::trajectory::{InharmonicModel, NoteId, NoteTrajectories};
-use crate::{audio, SAMPLE_RATE};
+use crate::{audio, Audio, SAMPLE_RATE};
 
 /// How a survey reads a library.
 #[derive(Clone, Debug, PartialEq)]
@@ -832,11 +832,10 @@ pub fn trajectories_for(
 }
 
 /// Decodes a recording onto the engine's clock and cuts it to the part that is
-/// the instrument: mono, tail trimmed, length capped.
-pub fn load_signal(path: &Path, config: &SurveyConfig) -> Result<Vec<f32>> {
-    let recording = audio::load_at(path, SAMPLE_RATE)?;
+/// the instrument: tail trimmed, length capped.
+pub fn load_signal(path: &Path, config: &SurveyConfig) -> Result<Audio> {
+    let mut recording = audio::load_at(path, SAMPLE_RATE)?;
     let rate = f64::from(recording.sample_rate);
-    let mut signal = recording.mono();
     let keep = ((recording.duration_s() - config.trim_tail_s).min(config.max_duration_s) * rate)
         .max(0.0) as usize;
     if keep == 0 {
@@ -847,8 +846,10 @@ pub fn load_signal(path: &Path, config: &SurveyConfig) -> Result<Vec<f32>> {
             config.trim_tail_s
         )));
     }
-    signal.truncate(keep);
-    Ok(signal)
+    for channel in &mut recording.channels {
+        channel.truncate(keep);
+    }
+    Ok(recording)
 }
 
 /// Where one recording's trajectories live.
@@ -856,10 +857,10 @@ pub fn load_signal(path: &Path, config: &SurveyConfig) -> Result<Vec<f32>> {
 /// The name carries the transform geometry, so changing it invalidates the
 /// cache by missing it rather than by reading something that no longer applies.
 /// Other tracker settings do not appear: `refresh_cache` is how those get
-/// re-run.
+/// re-run. `power` says the recording was read per channel.
 fn cache_path(dir: &Path, sample: &Sample, stft: &StftConfig) -> PathBuf {
     dir.join(format!(
-        "key{:03}-layer{:02}-w{}-h{}-n{}.json",
+        "key{:03}-layer{:02}-w{}-h{}-n{}-power.json",
         sample.key, sample.layer, stft.window, stft.hop, stft.fft_size
     ))
 }
@@ -872,6 +873,10 @@ fn cache_path(dir: &Path, sample: &Sample, stft: &StftConfig) -> PathBuf {
 /// under the note" and "a damper landing is as loud as the note". A key-off
 /// recording of a key the library never struck is measured against the nearest
 /// key it did, and says which.
+///
+/// It still reads the fold-down, where every other stage reads the channels
+/// (`DECISIONS.md` 678): the shipped `[noise]` tables are pinned bit for bit to
+/// what it writes, so reading it right is a change to `salamander-c5`.
 ///
 /// A recording that will not decode is skipped rather than fatal: this runs at
 /// the end of a survey that took minutes, and one missing file must not cost
@@ -889,7 +894,7 @@ pub fn measure_mechanism(
         let sample = library.nearest_layer(key, config.reference_velocity)?;
         let level = *strikes.entry(sample.path.clone()).or_insert_with(|| {
             let recording = audio::load_at(&sample.path, SAMPLE_RATE).ok()?;
-            let metrics = transient_metrics(&recording.mono(), f64::from(SAMPLE_RATE))?;
+            let metrics = transient_metrics(&recording.fold_down(), f64::from(SAMPLE_RATE))?;
             Some(sample.volume_db + 20.0 * metrics.peak.log10())
         });
         Some((sample.key, level?))
@@ -900,7 +905,7 @@ pub fn measure_mechanism(
             .into_iter()
             .filter_map(|sample| {
                 let recording = audio::load_at(&sample.path, SAMPLE_RATE).ok()?;
-                let metrics = transient_metrics(&recording.mono(), f64::from(SAMPLE_RATE))?;
+                let metrics = transient_metrics(&recording.fold_down(), f64::from(SAMPLE_RATE))?;
                 // A global event has no key of its own; the middle of the
                 // keyboard is what §5 measured the pedal against.
                 let (reference_key, strike_db) = reference(sample.key.unwrap_or(60))?;

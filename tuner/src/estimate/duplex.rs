@@ -59,6 +59,7 @@
 //! `guard_cents` cannot do on its own wherever the note's partials are closer
 //! together than the guard is wide.
 
+use crate::audio::Signal;
 use crate::error::{Error, Result};
 use crate::preset::{
     DuplexMode, MAX_DUPLEX_GAIN_DB, MAX_DUPLEX_HZ, MAX_DUPLEX_MODES, MAX_DUPLEX_T60_S,
@@ -297,7 +298,7 @@ pub struct ResidualMode {
 /// `guard_cents` of one of them is dropped before the ranking, because it is
 /// the note and not a segment.
 pub fn residual_modes(
-    signal: &[f32],
+    signal: &(impl Signal + ?Sized),
     sample_rate: f64,
     exclude_hz: &[f64],
     config: &DuplexConfig,
@@ -308,7 +309,7 @@ pub fn residual_modes(
 /// [`residual_modes`], with the struck note's fundamental so that the band cut
 /// can be relative to it as well as absolute.
 pub fn residual_modes_above(
-    signal: &[f32],
+    signal: &(impl Signal + ?Sized),
     sample_rate: f64,
     exclude_hz: &[f64],
     f0_hz: f64,
@@ -550,7 +551,11 @@ impl Chain {
 /// conventions is a constant of the note, and is why
 /// [`DUPLEX_LEVEL_OFFSET_DB`] is measured on the engine through this same
 /// routine rather than derived.
-pub fn strongest_peak(signal: &[f32], sample_rate: f64, config: &DuplexConfig) -> Option<f64> {
+pub fn strongest_peak(
+    signal: &(impl Signal + ?Sized),
+    sample_rate: f64,
+    config: &DuplexConfig,
+) -> Option<f64> {
     let stft = Stft::new(StftConfig::padded(config.window, config.hop, 2).ok()?).ok()?;
     let fft_size = stft.config().fft_size;
     let mut peaks: Vec<Peak> = Vec::new();
@@ -626,8 +631,10 @@ pub const CAP_WINDOWS_S: [(f64, f64); 2] = [(0.0, 0.4), (0.4, 1.0)];
 /// [`duplex_row`] turns a level heard after a *release* into a gain through one
 /// constant, and nothing in that asks what the segment then sounds like while
 /// the note is held. This does. The engine plays the key twice, with and
-/// without its `notes.duplex` row, and the difference is the segments alone;
-/// that, at each segment's frequency, is held against everything the recording
+/// without its `notes.duplex` row, and the difference is the segments, but for
+/// the strike noise: its level is stated against the note, and moves a little
+/// with the row (under 0.003 dB of the reading on the three measured presets).
+/// That, at each segment's frequency, is held against everything the recording
 /// has there. The recording's reading also holds its noise and the skirts of
 /// its partials, so this never understates what the piano does: a segment over
 /// it is one the recording does not contain (`DECISIONS.md` 672).

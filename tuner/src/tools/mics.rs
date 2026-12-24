@@ -284,9 +284,8 @@ fn render_engine(preset: &Preset, key: u8, velocity: u8) -> Audio {
 }
 
 /// The recording of one key at one velocity, trimmed to its own onset and
-/// cached exactly as `tuner/tests/stereo.rs` caches it — same fingerprint, so
-/// the tool and the gate share one set of files on disk and can never be
-/// measuring two different trims of the same take.
+/// cached. The onset is found on both channels; `tuner/tests/stereo.rs` finds
+/// it on their mean, up to 3 ms from here, and keeps its own files.
 fn render_reference(
     data: &std::path::Path,
     sfz: &std::path::Path,
@@ -295,7 +294,7 @@ fn render_reference(
 ) -> Result<Audio, piano_tuner::Error> {
     let mut print = cache::Fingerprint::new();
     print
-        .str("tests/stereo/reference")
+        .str("stereo/reference/rms-onset")
         .u64(u64::from(SAMPLER_VERSION))
         .file(sfz)?
         .u64(u64::from(SAMPLE_RATE))
@@ -313,8 +312,7 @@ fn render_reference(
             SamplerEvent::NoteOn { key, vel: velocity },
         )];
         let rendered = sampler.render(&events, RENDER_S + 0.2)?;
-        let mono = rendered.mono();
-        let onset = piano_tuner::detect_onset(&mono, f64::from(SAMPLE_RATE));
+        let onset = piano_tuner::detect_onset(&rendered, f64::from(SAMPLE_RATE));
         let skip = (onset * f64::from(SAMPLE_RATE)).round() as usize;
         let frames = (RENDER_S * f64::from(SAMPLE_RATE)) as usize;
         let channels: Vec<Vec<f32>> = rendered

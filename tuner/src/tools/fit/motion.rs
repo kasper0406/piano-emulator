@@ -75,8 +75,9 @@ use std::path::PathBuf;
 
 use rayon::prelude::*;
 
-use piano_emulator::render::{render_to_buffer, RenderEvent};
+use piano_emulator::render::RenderEvent;
 use piano_emulator::types::Event;
+use piano_tuner::audio::Signal;
 use piano_tuner::estimate::motion::{
     fit_false_beat, fit_strike_direction, strike_direction_for, FalseBeatLoop, FalseBeatVerdict,
     MotionConfig, SwingLine, VelocityCell,
@@ -94,7 +95,9 @@ use piano_tuner::preset::{
 use piano_tuner::series::{amp_db, Series, PARTIALS, WINDOW_S};
 use piano_tuner::survey::SurveyConfig;
 use piano_tuner::trajectory::InharmonicModel;
-use piano_tuner::{audio, detect_onset, Sample, SampleLibrary, SAMPLE_RATE};
+use piano_tuner::{audio, detect_onset, Audio, Sample, SampleLibrary, SAMPLE_RATE};
+
+use crate::tools;
 
 const SR: f64 = SAMPLE_RATE as f64;
 
@@ -1581,24 +1584,20 @@ fn rendered_series(preset: &Preset, key: u8) -> (f64, f64) {
             vel: u16::from(REFERENCE_VELOCITY),
         },
     )];
-    let (left, right) = render_to_buffer(&engine, &events, SERIES_RENDER_S);
+    let take = tools::render(&engine, &events, SERIES_RENDER_S);
     let onset = (PREROLL_S * SR) as usize;
-    let mono: Vec<f32> = left
-        .iter()
-        .zip(&right)
-        .skip(onset)
-        .map(|(&l, &r)| 0.5 * (l + r))
-        .collect();
     let params = engine.string_params(key);
     let partial_hz: Vec<f64> = (1..=PARTIALS)
         .map(|k| f64::from(params.partial_freq(k)))
         .collect();
-    let lo = (WINDOW_S.0 * SR) as usize;
-    let hi = ((WINDOW_S.1 * SR) as usize).min(mono.len());
-    let window = &mono[lo.min(hi)..hi];
+    let window = take.span(
+        onset + (WINDOW_S.0 * SR) as usize,
+        onset + (WINDOW_S.1 * SR) as usize,
+    );
+    let power = window.magnitude().iter().map(|x| x * x).sum::<f64>() / window.frames() as f64;
     (
-        amp_db(piano_tuner::realism::rms(window)),
-        Series::measure(window, &partial_hz, SR).irregularity(),
+        amp_db(power.sqrt()),
+        Series::measure(&window, &partial_hz, SR).irregularity(),
     )
 }
 
@@ -1613,8 +1612,7 @@ fn partial_count(preset: &Preset, key: u8) -> usize {
 fn reference_series(library: &SampleLibrary, key: u8, preset: &Preset) -> Option<Series> {
     let sample = layer_for(library, key, REFERENCE_VELOCITY)?;
     let audio = audio::load_at(&sample.path, SAMPLE_RATE).ok()?;
-    let mono = audio.mono();
-    let onset = (detect_onset(&mono, SR) * SR).round() as usize;
+    let onset = (detect_onset(&audio, SR) * SR).round() as usize;
     let index = key_index(key)?;
     let engine_params = piano_emulator::preset::Preset::from_toml(&preset.to_toml())
         .ok()
@@ -1624,11 +1622,11 @@ fn reference_series(library: &SampleLibrary, key: u8, preset: &Preset) -> Option
         .map(|k| f64::from(engine_params.partial_freq(k)))
         .collect();
     let lo = onset + (WINDOW_S.0 * SR) as usize;
-    let hi = (onset + (WINDOW_S.1 * SR) as usize).min(mono.len());
+    let hi = (onset + (WINDOW_S.1 * SR) as usize).min(audio.frames());
     if lo >= hi {
         return None;
     }
-    Some(Series::measure(&mono[lo..hi], &partial_hz, SR))
+    Some(Series::measure(&audio.span(lo, hi), &partial_hz, SR))
 }
 
 fn verdict_name(verdict: FalseBeatVerdict) -> &'static str {
@@ -1773,27 +1771,35 @@ fn gain_layers(library: &SampleLibrary, key: u8) -> Vec<Sample> {
     layers[lo..=hi].to_vec()
 }
 
-/// The recording, on the engine's clock, cut so that frame 0 is the strike.
-fn recording(sample: &Sample) -> Result<Vec<f64>, Box<dyn std::error::Error>> {
+/// A note's channels from the strike, on the engine's clock.
+type Channels = Vec<Vec<f64>>;
+
+/// `audio` from frame `start` on.
+fn from_strike(audio: &Audio, start: usize) -> Channels {
+    let cut = |c: &[f32]| c.iter().map(|&x| f64::from(x)).collect();
+    audio.span(start, audio.frames()).into_iter().map(cut).collect()
+}
+
+/// The recording, cut so that frame 0 is the strike, as long as a render of it.
+fn recording(sample: &Sample) -> Result<Channels, Box<dyn std::error::Error>> {
     let audio = audio::load_at(&sample.path, SAMPLE_RATE)?;
-    let mono = audio.mono();
-    let onset = detect_onset(&mono, SR);
-    let start = (onset * SR).round() as usize;
-    let frames = (RENDER_S * SR) as usize;
-    Ok((0..frames)
-        .map(|n| f64::from(mono.get(start + n).copied().unwrap_or(0.0)))
-        .collect())
+    let start = (detect_onset(&audio, SR) * SR).round() as usize;
+    let mut channels = from_strike(&audio, start);
+    for channel in &mut channels {
+        channel.resize((RENDER_S * SR) as usize, 0.0);
+    }
+    Ok(channels)
 }
 
 /// Every partial of `key` this signal resolves, measured the one way.
-fn measure(preset: &Preset, key: u8, signal: &[f64], max_partial: u32) -> Vec<(u32, Motion)> {
+fn measure(preset: &Preset, key: u8, signal: &[Vec<f64>], max_partial: u32) -> Vec<(u32, Motion)> {
     let Some(index) = key_index(key) else {
         return Vec::new();
     };
     let f0 = f64::from(preset.notes.f0_hz[index]);
     let b = f64::from(preset.notes.inharmonicity_b[index]);
     let b4 = f64::from(preset.notes.inharmonicity_b4[index]);
-    let mut spectrum = Spectrum::new(signal);
+    let mut spectrum = Spectrum::of_channels(signal);
     (1..=max_partial)
         .filter_map(|k| {
             let k2 = f64::from(k) * f64::from(k);
@@ -1803,21 +1809,16 @@ fn measure(preset: &Preset, key: u8, signal: &[f64], max_partial: u32) -> Vec<(u
         .collect()
 }
 
-/// The engine's own render of one note, mono, from the strike.
-fn render(preset: &Preset, key: u8, vel: u8, seconds: f64) -> Vec<f64> {
+/// The engine's own render of one note, from the strike.
+fn render(preset: &Preset, key: u8, vel: u8, seconds: f64) -> Channels {
     let engine = piano_emulator::preset::Preset::from_toml(&preset.to_toml())
         .expect("the tuner's preset is the engine's");
     let events = [RenderEvent::new(
         PREROLL_S as f32,
         Event::NoteOn { key, vel: u16::from(vel) },
     )];
-    let (left, right) = render_to_buffer(&engine, &events, (PREROLL_S + seconds) as f32);
-    let skip = (PREROLL_S * SR) as usize;
-    left.iter()
-        .zip(&right)
-        .skip(skip)
-        .map(|(&l, &r)| 0.5 * (f64::from(l) + f64::from(r)))
-        .collect()
+    let take = tools::render(&engine, &events, (PREROLL_S + seconds) as f32);
+    from_strike(&take, (PREROLL_S * SR) as usize)
 }
 
 /// Where the tail's straight line extrapolates back to at the strike, relative
@@ -1846,7 +1847,7 @@ fn beat_slope(rates: &[(u32, f64)]) -> f64 {
 }
 
 /// The same statistic on a signal the caller already has.
-fn aftersound_of(preset: &Preset, key: u8, signal: &[f64]) -> Option<f64> {
+fn aftersound_of(preset: &Preset, key: u8, signal: &[Vec<f64>]) -> Option<f64> {
     measure(preset, key, signal, 1)
         .first()
         // A fundamental that does not stand over its own neighbourhood has no
@@ -1928,10 +1929,9 @@ fn recorded_spectrum(
 ) -> Option<Vec<(u32, f64)>> {
     let index = key_index(key)?;
     let audio = audio::load_at(&sample.path, SAMPLE_RATE).ok()?;
-    let mono = audio.mono();
     let note_config = survey.note_config(equal_temperament(key)).ok()?;
     let seed = InharmonicModel::harmonic(f64::from(preset.notes.f0_hz[index]));
-    let analysis = analyze_note(&mono, SR, seed, &note_config).ok()?;
+    let analysis = analyze_note(&audio, SR, seed, &note_config).ok()?;
     Some(spectrum_of(&analysis))
 }
 
@@ -1945,15 +1945,10 @@ fn rendered_spectrum(
     let index = key_index(key)?;
     let engine = piano_emulator::preset::Preset::from_toml(&probe.to_toml()).ok()?;
     let events = [RenderEvent::new(0.05, Event::NoteOn { key, vel: u16::from(vel) })];
-    let (left, right) = render_to_buffer(&engine, &events, SPECTRUM_RENDER_S);
-    let mono: Vec<f32> = left
-        .iter()
-        .zip(&right)
-        .map(|(&l, &r)| 0.5 * (l + r))
-        .collect();
+    let take = tools::render(&engine, &events, SPECTRUM_RENDER_S);
     let note_config = survey.note_config(equal_temperament(key)).ok()?;
     let seed = InharmonicModel::harmonic(f64::from(probe.notes.f0_hz[index]));
-    let analysis = analyze_note(&mono, SR, seed, &note_config).ok()?;
+    let analysis = analyze_note(&take, SR, seed, &note_config).ok()?;
     Some(spectrum_of(&analysis))
 }
 

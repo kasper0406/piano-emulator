@@ -223,7 +223,6 @@ fn run(args: Vec<String>) -> Exit {
 fn track(args: &[String]) -> Result<()> {
     let options = parse_options(args)?;
     let recording = audio::load_at(&options.input, SAMPLE_RATE)?;
-    let signal = recording.mono();
     println!(
         "{}: {:.2} s, {} channel(s), {} Hz",
         options.input,
@@ -235,7 +234,7 @@ fn track(args: &[String]) -> Result<()> {
     let seed = InharmonicModel::new(options.f0, options.b);
     let tracker = PartialTracker::new(options.tracker()?)?;
     let trajectories = tracker
-        .track(&signal, f64::from(SAMPLE_RATE), seed)
+        .track(&recording, f64::from(SAMPLE_RATE), seed)
         .with_source(options.input.clone());
 
     if let Some(path) = &options.out {
@@ -336,13 +335,12 @@ impl Options {
 fn estimate(args: &[String]) -> Result<()> {
     let options = parse_options(args)?;
     let recording = audio::load_at(&options.input, SAMPLE_RATE)?;
-    let signal = recording.mono();
     let config = NoteConfig {
         tracker: options.tracker()?,
         ..NoteConfig::default()
     };
     let analysis = analyze_note(
-        &signal,
+        &recording,
         f64::from(SAMPLE_RATE),
         InharmonicModel::new(options.f0, options.b),
         &config,
