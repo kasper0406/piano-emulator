@@ -50,15 +50,16 @@ const LEVEL_PASSES: usize = 3;
 const LEVEL_RUNS: usize = 4;
 
 const USAGE: &str =
-    "usage: retune <library.sfz> --preset <in.toml> --out <out.toml>";
+    "usage: retune <library.sfz> --preset <in.toml> --out <out.toml> [--refused <file>]";
 
 pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
-    let (mut sfz, mut preset, mut out) = (None, None, None);
+    let (mut sfz, mut preset, mut out, mut refused) = (None, None, None, None);
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let slot = match arg.as_str() {
             "--preset" => &mut preset,
             "--out" => &mut out,
+            "--refused" => &mut refused,
             flag if flag.starts_with("--") => return Err(format!("{flag}? {USAGE}").into()),
             _ => {
                 if sfz.replace(PathBuf::from(arg)).is_some() {
@@ -72,6 +73,10 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let (Some(sfz), Some(preset), Some(out)) = (sfz, preset, out) else {
         return Err(USAGE.into());
     };
+
+    if let Some(taken) = refused.iter().find(|path| path.exists() || **path == out) {
+        return Err(format!("--refused {}: it wants a file of its own", taken.display()).into());
+    }
 
     let was = Preset::load(&preset)?;
     let Some(plan) = plan_for(&was.name) else {
@@ -134,14 +139,20 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         segments(&was),
         segments(&now),
     );
-    if let Err(refusal) = check_and_save(&out, &now, plan, &sfz) {
-        // A quarter of an hour's work, for the stages that may still mend it.
-        let refused = out.with_extension("refused.toml");
-        now.save(&refused)?;
-        return Err(format!("{refusal}\nwhat was refused is in {}", refused.display()).into());
-    }
+    check_and_save(&out, &now, plan, &sfz)
+        .map_err(|refusal| kept(refusal.to_string(), &now, refused.as_deref()))?;
     println!("\nevery check passes: wrote {}", out.display());
     Ok(())
+}
+
+/// Writes what was refused where it was asked for, for the stages that may still
+/// mend it, and says so after the reason.
+fn kept(refusal: String, preset: &Preset, at: Option<&Path>) -> String {
+    let Some(at) = at else { return refusal };
+    match replace(at, &preset.to_toml()) {
+        Ok(()) => format!("{refusal}\nwhat was refused is in {}", at.display()),
+        Err(e) => format!("{refusal}\nwhat was refused is lost, {}: {e}", at.display()),
+    }
 }
 
 /// The one way out of this command.
@@ -209,6 +220,13 @@ mod tests {
         assert_eq!(read(), "old");
         save_if_sound(&path, &preset, &[]).expect("saves");
         assert_eq!(read(), preset.to_toml());
+        // What is refused goes where it was asked for, and the reason comes first.
+        let aside = dir.join("refused.toml");
+        assert_eq!(kept("why".into(), &preset, None), "why");
+        assert!(kept("why".into(), &preset, Some(&aside)).starts_with("why\n"));
+        assert_eq!(std::fs::read_to_string(&aside).expect("reads"), preset.to_toml());
+        assert!(kept("why".into(), &preset, Some(&dir)).starts_with("why\n"));
+        std::fs::remove_file(&aside).expect("removes");
         // A directory in the way: the rename fails and nothing is left behind.
         assert!(replace(&dir, "new").is_err());
         assert_eq!(std::fs::read_dir(&dir).expect("lists").count(), 1);
@@ -245,6 +263,11 @@ mod tests {
             let args = [sfz, "--preset", &preset, "--out", "/nonexistent/out.toml"];
             run(args.map(String::from).to_vec()).expect_err("refused").to_string()
         };
+        // Nor is a file that is there given to `--refused`: it may be the input.
+        let taken = repo.join("presets/default.toml").display().to_string();
+        let args = ["any.sfz", "--preset", &taken, "--out", "/nonexistent/out.toml", "--refused", &taken];
+        let said = run(args.map(String::from).to_vec()).expect_err("refused").to_string();
+        assert!(said.contains("a file of its own"), "{said}");
         let said = retune("any.sfz", "presets/default.toml");
         assert!(said.contains("not a measured preset"), "{said}");
         let said = retune("any.sfz", "presets/upright-parlour.toml");

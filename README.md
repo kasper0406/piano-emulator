@@ -326,7 +326,7 @@ and `open_plate.stereo_width`, runs `fit --stage ring`, reads the ringing segmen
 and caps them, and fits the strike's velocity law where the library allows, in the one order that is right. Then it
 reads the test suite's own gates on level, held notes, segments, image, body, pitch, presence and, on Salamander,
 the melody board, and writes `--out` only if every one passes; if not it says which failed and by how much, and
-leaves the file that was there; the refused result is kept beside it as `*.refused.toml`. It takes about a quarter of an hour. Run the whole suite once the preset is saved:
+leaves the file that was there; `--refused <file>` keeps the refused result. It takes about a quarter of an hour. Run the whole suite once the preset is saved:
 the upper-band, halo and stereo boards are not in it. The order and the reasons are in `tuner/src/tools/retune.rs`
 (`DECISIONS.md` 679-681).
 
@@ -342,12 +342,12 @@ These are for voicing by ear. The ranges are what the shipped presets span.
 | setting | what it does | range |
 |---|---|---|
 | `soundboard.shelf_gain_db`, above `shelf_hz` | the whole instrument's brightness | -6 to 3 dB, from 2.3 to 4.5 kHz |
-| `soundboard.open_plate.air_shelf_db`, above `air_shelf_hz` | the very top: air, hiss | -8.5 to -1 dB, from 5.5 to 6.5 kHz |
+| `soundboard.open_plate.air_shelf_db`, above `air_shelf_hz` | the very top: air, hiss | -8.5 to 0 dB, from 5.5 to 6.5 kHz |
 | `soundboard.open_plate.presence_db`, around `presence_hz` | how far forward the middle is | -1.5 to 2.5 dB, at 0.6 to 1.8 kHz |
 | `soundboard.open_plate.body_trim_db` | warmth, around 160 Hz | -1 to 1 dB |
 | `soundboard.open_plate.lid_mix` | the lid, closed to open | 0.08 to 0.5 |
 | `soundboard.open_plate.sub_fundamental_hpf` | takes the thump under a middle note away | on in `salamander-c5`, where a gate asks for it, `warm-grand`, `felt-upright` and `fortepiano` |
-| `voicing.longitudinal_gain` | the metal in a loud bass note | 0.06 to 0.22 |
+| `voicing.longitudinal_gain` | the metal in a loud bass note | 0 to 0.22 |
 | `hammer.una_corda_stiffness` | the soft pedal; lower is softer | 0.58 to 0.85, and 0.08 in `fortepiano`, whose pedal puts cloth between |
 | `[noise.key_off]`, every `db` by the same amount | the key coming back up | 6 dB either way |
 
@@ -430,9 +430,10 @@ piano-tuner tail data/headroom-piano /tmp/2.toml --passes 8 --out /tmp/3.toml
 piano-tuner level data/headroom-piano /tmp/3.toml --passes 3 --out /tmp/4.toml
 piano-tuner fit data/headroom-piano/headroom-piano.sfz --preset /tmp/4.toml --out /tmp/5.toml \
     --stage presence --stage ring
-piano-tuner retune data/headroom-piano/headroom-piano.sfz --preset /tmp/5.toml --out /tmp/6.toml
+piano-tuner retune data/headroom-piano/headroom-piano.sfz --preset /tmp/5.toml --out /tmp/6.toml \
+    --refused /tmp/6r.toml
 # refused: A4 and F#5 are gone too soon. Once more mends A4, and F#5 stays 0.3 dB over its bar
-piano-tuner fit data/headroom-piano/headroom-piano.sfz --preset /tmp/6.refused.toml --out /tmp/7.toml --stage ring
+piano-tuner fit data/headroom-piano/headroom-piano.sfz --preset /tmp/6r.toml --out /tmp/7.toml --stage ring
 piano-tuner level data/headroom-piano /tmp/7.toml --passes 3 --out presets/small-grand.toml
 piano-tuner voice --loudness      # and the description, by hand
 ```

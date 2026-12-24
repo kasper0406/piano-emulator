@@ -424,6 +424,10 @@ fn generalization_presets_have_distinct_physical_signatures() {
         };
         (10.0 * above(0.0).log10(), 10.0 * (above(2000.0) / above(0.0)).log10())
     };
+    // The tacks: metal on wire however soft the blow.
+    let (tacks, felts) = (c4_at(&honky, 20).1, c4_at(&default, 20).1);
+    println!("over 2 kHz at velocity 20: vintage-honkytonk {tacks:.1} dB, default {felts:.1}");
+    assert!(tacks > felts + 15.0, "vintage-honkytonk has {tacks:.1} dB over 2 kHz, default {felts:.1}");
     let ((soft, soft_top), (hard, hard_top)) = (c4_at(&bright, 35), c4_at(&bright, 110));
     let ((default_soft, _), (default_hard, default_top)) = (c4_at(&default, 35), c4_at(&default, 110));
     let (range, default_range) = (hard - soft, default_hard - default_soft);

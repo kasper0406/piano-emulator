@@ -514,6 +514,8 @@ fn level_all(dir: &Path, out: &Path, written: &[String]) -> Exit {
 /// How far a key may stand from its neighbours, dB, before [`even`] moves it:
 /// the unevenness of a well-regulated piano is left in.
 const EVEN_DB: f64 = 0.5;
+/// And how far the furthest may be left, dB: a pass moves what its neighbours hear.
+const EVEN_ENOUGH_DB: f64 = 0.8;
 
 /// Each key's level as the level stage reads it, dB(A), the mean of three
 /// velocities.
@@ -555,7 +557,8 @@ fn slow_curve(levels: &[f64]) -> Vec<f64> {
 }
 
 /// Closes each key on the slow curve of `compass`'s levels, or of its own,
-/// through `notes.bridge_gain`, to within [`EVEN_DB`].
+/// through `notes.bridge_gain`: a key further off than [`EVEN_ENOUGH_DB`] sends all
+/// that are over [`EVEN_DB`] back to that.
 fn even(preset: &mut Preset, compass: Option<&Preset>) -> Exit {
     let slow = slow_curve(&key_levels(compass.unwrap_or(preset)));
     for pass in 0..6 {
@@ -567,15 +570,15 @@ fn even(preset: &mut Preset, compass: Option<&Preset>) -> Exit {
         error.iter_mut().for_each(|e| *e -= common);
         let worst = error.iter().fold(0.0f64, |m, e| m.max(e.abs()));
         println!("{}: pass {pass}, worst key {worst:.2} dB from the compass", preset.name);
-        if worst <= EVEN_DB + 0.3 {
-            break;
+        if worst <= EVEN_ENOUGH_DB {
+            return Ok(());
         }
         for (gain, e) in preset.notes.bridge_gain.iter_mut().zip(&error) {
             *gain *= 10f64.powf(-e.signum() * (e.abs() - EVEN_DB).max(0.0) / 20.0) as f32;
         }
         Preset::from_toml(&preset.to_toml())?;
     }
-    Ok(())
+    Err(format!("{}: a key is still over {EVEN_ENOUGH_DB} dB from the compass", preset.name).into())
 }
 
 #[cfg(test)]
@@ -661,8 +664,8 @@ mod tests {
     /// a decibel is for the platform's arithmetic.
     #[test]
     fn every_preset_plays_at_one_loudness() {
-        for entry in std::fs::read_dir(presets()).unwrap() {
-            let preset = Preset::load(&entry.unwrap().path()).unwrap();
+        for name in piano_tuner::checks::SHIPPED {
+            let preset = piano_tuner::checks::shipped(name);
             let over = loudness_db(&preset) - LOUDNESS_DB;
             println!("{:18} {over:+.2} dB", preset.name);
             assert!(over.abs() <= 0.1, "{} is {over:+.2} dB off", preset.name);
