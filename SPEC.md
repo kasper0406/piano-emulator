@@ -135,7 +135,7 @@ Input: per-voice outputs with a per-key stereo pan position (bass keys slightly 
 
 Two components, both cheap:
 1. **Low-frequency body modes:** ~24 fixed resonators (another modal bank) 40–400 Hz, Q 5–30, mixed in lightly — gives the "cabinet" color.
-2. **Diffuse board reverberation:** small 8-line FDN (Householder or Hadamard feedback), delays 3–15 ms (mutually prime sample counts), frequency-dependent decay T60 ≈ 0.4 s at LF falling to ~0.1 s at 8 kHz, stereo-decorrelated output taps. This is the soundboard's diffuse field, NOT a room reverb — keep it short and dense.
+2. **Diffuse board reverberation** (built, and since replaced by the plate response in `open_plate.rs`, `DECISIONS.md` 675): small 8-line FDN (Householder or Hadamard feedback), delays 3–15 ms (mutually prime sample counts), frequency-dependent decay T60 ≈ 0.4 s at LF falling to ~0.1 s at 8 kHz, stereo-decorrelated output taps. This is the soundboard's diffuse field, NOT a room reverb — keep it short and dense.
 
 Mix: `out = 0.65 * panned_direct + 0.35 * board(direct_mono)` (make the ratio a parameter). A gentle global high-shelf and DC blocker (first-order HP @ 10 Hz) on the master. Soft-clip safety limiter (tanh-style) at the very end, engaged only above −1 dBFS.
 

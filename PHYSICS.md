@@ -3,7 +3,7 @@
 What the v1 instrument does not contain, ranked by truth bought per unit of work. Everything here is **additive**:
 nothing replaces modal strings, inharmonicity, frequency-dependent decay, two polarizations, unison groups with bridge
 coupling, the Hunt–Crossley hammer with its agraffe reflection, continuous dampers / sostenuto / una corda, the
-sympathetic bus, or the body modes + FDN soundboard.
+sympathetic bus, or the open-plate soundboard with its body-mode ring.
 
 **Cost yardstick.** ~20 000 live resonators measure 31–40 % of one M4 Pro core (`DECISIONS.md` 25b, 37), so one extra
 resonator ≈ **0.002 % of a core** and a per-sample scalar filter on one signal ≈ ten resonators. Everything below
@@ -187,8 +187,8 @@ a field that is not it (482).
 > switched off, i.e. it is the string's own damping and not loop feedback (`DECISIONS.md` 182). *And the treble
 > halo this entry was written about is not on this path at all*: with the sympathetic coupling raised to the
 > largest value the stability contract will ever certify, C7's between-partial energy one second in moves **0.0 dB**
-> (−38.5 dB, against the recording's −17.0); with the board's diffuse field `T60` multiplied by four it moves
-> **17 dB** at C7 and **28 dB** at C6, to within 4.5 and 0.4 dB of the recordings. The missing aftersound is the
+> (−38.5 dB, against the recording's −17.0); with the `T60` of the delay-network board of the time multiplied by
+> four it moves **17 dB** at C7 and **28 dB** at C6, to within 4.5 and 0.4 dB of the recordings. The missing aftersound is the
 > late field of §8/§9, not the coupling of §4 — and how much of the recordings' late field is the instrument and
 > how much is the room is exactly §9's question (`DECISIONS.md` 184).
 >
@@ -343,7 +343,7 @@ recording means anything.
 **Build.** A new stage between `Soundboard` and the master chain, changing neither. Two or more virtual mic positions;
 per mic, a per-key delay and gain from geometry (bass and treble bridge coordinates), a first-order distance/air
 filter, and one delayed, filtered lid reflection. Binaural is the same stage with an HRTF pair instead of mics, behind
-a preset switch rather than in the default path. Keep the FDN as the soundboard's diffuse field (`DECISIONS.md` 19). A
+a preset switch rather than in the default path. The soundboard stays the open plate. A
 few delay lines and biquads, < 1 % — but without measured directivity this becomes a plausible-sounding invention,
 worse than the honest pan-pot it replaces, and there is no shortcut: the TU Berlin instrument-directivity database
 ([arXiv:2307.02110](https://arxiv.org/abs/2307.02110)) covers 41 instruments and contains **no piano**. BiVib's three
@@ -386,12 +386,11 @@ static EQ that will happily swallow mic placement, lid and room in one curve. Sp
 
 ## 9. Room ambience as a separate stage
 
-**Physics & audibility.** A room is not a soundboard. The board's diffuse field is dense, short (T60 ≈ 0.4 s falling
-to 0.1 s at 8 kHz) and part of the instrument; its loss factor is only ~2 % (Ege & Boutillon), so its impulse response
-is far shorter than any room's. A room adds discrete early reflections and a longer, differently coloured tail, and
+**Physics & audibility.** A room is not a soundboard. The board's response is dense, short and
+part of the instrument; its loss factor is only ~2 % (Ege & Boutillon), so its impulse response is far shorter than any room's. A room adds discrete early reflections and a longer, differently coloured tail, and
 sits *after* the microphone — the separation Pianoteq also makes, its instrument model being anechoic with the room a
-third, convolution stage. Not available here at any setting: the FDN cannot be lengthened into a room without changing
-the instrument's own colour, because it lives inside the board path.
+third, convolution stage. Not available here at any setting: the plate's response cannot be lengthened into a room
+without changing the instrument's own colour.
 
 The board's own ring is not a room and is in the engine: 50-250 Hz go on for some tenths of a second after the
 blow, on the body modes, driven by the hammer's force (`DECISIONS.md` 660, which also says how much of the recorded

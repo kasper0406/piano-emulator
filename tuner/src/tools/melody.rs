@@ -525,7 +525,7 @@ tune with one note wrong in it is what opened `DECISIONS.md` 284.\n\n\
 | `splitting` | that same image position at `f0` **minus** its energy-weighted mean over the note's own partials 2-4, dB — positive means the pitch is left of the note's own colour | `[voicing.mics]`, against the recording's own split at the same note (`DECISIONS.md` 451) |\n\
 | `comb` | the energy-weighted mean image position over the note's own partials 2-4, dB — **where the note's colour sits**, which is the term `splitting` subtracts | the pair **geometry**, against the recording's own slope and swing across the tune (`DECISIONS.md` 459) |\n\
 | `cue` | the interchannel **time** difference at the note's own `f0`, µs, from the phase of the same heterodyne — positive means the left channel leads | `[voicing.mics]`, against the head's own 660 µs and against how well the recording's two localisation cues agree (`DECISIONS.md` 460) |\n\
-| `loudness` | A-weighted energy of the note's own window on the **mono fold-down**, dB | `notes.partial_gains`' per-key level, against the recording of the same key (`DECISIONS.md` 456-457) |\n\n\
+| `loudness` | A-weighted energy of the note's own window, the mean over the **channels**, dB | `notes.partial_gains`' per-key level, against the recording of the same key (`DECISIONS.md` 456-457) |\n\n\
 The first three are measured in **two windows** of the same note, found again \
 inside the phrase by the largest rise in a 1 ms envelope — the sampler plays \
 every recording from its own start, so the offset between a note-on and its \
@@ -723,7 +723,7 @@ distance from one recorded key departs from the register's **median** distance \
 — and until this milestone not one of them was gated on it. `loudness` is the \
 column where that is not a detail but the whole defect, and it is the one \
 column of this board whose verdict is a seam.\n\n\
-It is the A-weighted energy of the note's own head on the **mono fold-down** \
+It is the A-weighted energy of the note's own head, the mean over its **channels** \
 — the only column here that is a function of how *loud* the note is at all. \
 `roughness`, `wobble` and `hf` are shapes, `strike`, `channel` and `splitting` \
 are ratios and `balance` is a position; a note eight decibels under the piano's \
@@ -731,7 +731,7 @@ own at the same key moves none of them, which is exactly what `DECISIONS.md` \
 453 found on C4 and what item 272 decided not to write anywhere. A-weighted \
 because that is what makes a level comparable across keys — 261.6 and 392.0 Hz \
 are 2.3 dB apart on that curve before anything about the piano is considered — \
-and mono because items 417 and 451 forbid solving a level in the pair.\n\n\
+and per channel because a spaced pair cancels in the sum (item 671).\n\n\
 Its **median** is printed and never gated: for this column that median is the \
 engine's master gain against the library's mastering, about 15 dB, and it is \
 nobody's error. What is gated is the departure from it, against the same \

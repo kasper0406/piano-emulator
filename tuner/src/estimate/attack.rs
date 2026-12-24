@@ -25,7 +25,8 @@
 //!
 //! # The measurement
 //!
-//! Per key and per velocity layer, on the recording's mono sum:
+//! Per key and per velocity layer, on each channel of the recording, the
+//! channels' powers averaged:
 //!
 //! 1. Take the partial frequencies the decay stage fitted — the ones that
 //!    survived its level floor, so a "partial" in the noise is not subtracted as
@@ -140,6 +141,7 @@
 //! level and a tonality in it, and a strike noise fitted here has to move the
 //! second without moving the first.
 
+use crate::audio::Signal;
 use crate::estimate::noise::{compass_anchors, NoiseConfig};
 use crate::numeric::weighted_least_squares;
 use crate::preset::{
@@ -289,7 +291,7 @@ pub struct AttackResidual {
 pub fn residual_metrics(
     key: u8,
     midi_velocity: u8,
-    signal: &[f32],
+    signal: &(impl Signal + ?Sized),
     sample_rate: f64,
     partial_hz: &[f64],
     onset_s: f64,
@@ -305,12 +307,18 @@ pub fn residual_metrics(
     if f0 < config.min_f0_hz || !f0.is_finite() || partial_hz.len() < config.min_partials {
         return None;
     }
-    let residual = onset_residual(signal, sample_rate, partial_hz, onset_s, config.residual_s)?;
+    let residual = channel_residuals(signal, sample_rate, partial_hz, onset_s, config.residual_s)?;
     // The level and the colour are measured on the same band-limited signal —
     // the band the event exists to fill, and the band the engine will play it
     // in. See the module header.
-    let band = band_limited(&residual, sample_rate, config.band_hz.0, config.band_hz.1);
-    let peak = band.iter().fold(0.0f64, |m, &x| m.max(x.abs()));
+    let band: Vec<Vec<f64>> = residual
+        .iter()
+        .map(|r| band_limited(r, sample_rate, config.band_hz.0, config.band_hz.1))
+        .collect();
+    let magnitude: Vec<f64> = (0..band[0].len())
+        .map(|n| (band.iter().map(|c| c[n] * c[n]).sum::<f64>() / band.len() as f64).sqrt())
+        .collect();
+    let peak = magnitude.iter().copied().fold(0.0, f64::max);
     if peak <= 0.0 {
         return None;
     }
@@ -319,7 +327,7 @@ pub fn residual_metrics(
         return None;
     }
     let (centroid_hz, bandwidth_hz, flatness_db) = colour(&band, sample_rate, config)?;
-    let decay_s = fitted_decay_s(&band, sample_rate, config)?;
+    let decay_s = fitted_decay_s(&magnitude, sample_rate, config)?;
     Some(AttackResidual {
         key,
         midi_velocity,
@@ -329,6 +337,34 @@ pub fn residual_metrics(
         decay_s,
         flatness_db,
     })
+}
+
+/// [`onset_residual`] of each channel by itself.
+fn channel_residuals(
+    signal: &(impl Signal + ?Sized),
+    sample_rate: f64,
+    partial_hz: &[f64],
+    onset_s: f64,
+    span_s: f64,
+) -> Option<Vec<Vec<f64>>> {
+    let channels = signal.channels();
+    channels
+        .iter()
+        .map(|c| onset_residual(c, sample_rate, partial_hz, onset_s, span_s))
+        .collect()
+}
+
+/// The onset residual's spectrum over the schema's whole band, as
+/// [`density_db`] has it: the form [`deficit_band`] compares two of.
+pub fn residual_density_db(
+    signal: &(impl Signal + ?Sized),
+    sample_rate: f64,
+    partial_hz: &[f64],
+    onset_s: f64,
+    span_s: f64,
+) -> Option<Vec<(f64, f64)>> {
+    let residual = channel_residuals(signal, sample_rate, partial_hz, onset_s, span_s)?;
+    density_bands(&residual, sample_rate, &AttackConfig::default()).map(|bands| density_db(&bands))
 }
 
 /// The band the engine's own attack is short of the recording's, in Hz.
@@ -429,18 +465,20 @@ fn band_limited(residual: &[f64], sample_rate: f64, low_hz: f64, high_hz: f64) -
     out
 }
 
-/// Third-octave (or finer) power density of a signal: `(centre Hz, power)`.
+/// Third-octave (or finer) power density of a signal, its channels' powers
+/// averaged: `(centre Hz, power)`.
 ///
 /// Public because the spectrum a preset was fitted from is worth printing beside
 /// the four numbers it was reduced to.
 pub fn density_bands(
-    signal: &[f64],
+    channels: &[Vec<f64>],
     sample_rate: f64,
     config: &AttackConfig,
 ) -> Option<Vec<(f64, f64)>> {
     let size = config.spectrum_size.max(64).next_power_of_two();
-    let padded: Vec<f32> = (0..size)
-        .map(|i| signal.get(i).copied().unwrap_or(0.0) as f32)
+    let padded: Vec<Vec<f32>> = channels
+        .iter()
+        .map(|c| (0..size).map(|i| c.get(i).copied().unwrap_or(0.0) as f32).collect())
         .collect();
     let stft = Stft::new(StftConfig::padded(size, size, 1).ok()?).ok()?;
     let mut magnitude: Vec<f32> = Vec::new();
@@ -486,7 +524,7 @@ pub fn density_bands(
 /// the ordinary one — geometric over arithmetic mean of the density — and is
 /// reported rather than written, because it is the half of this measurement
 /// `ANALYSIS.md` §8.3 found trustworthy.
-fn colour(band: &[f64], sample_rate: f64, config: &AttackConfig) -> Option<(f64, f64, f64)> {
+fn colour(band: &[Vec<f64>], sample_rate: f64, config: &AttackConfig) -> Option<(f64, f64, f64)> {
     let bands = density_bands(band, sample_rate, config)?;
     let total: f64 = bands.iter().map(|&(_, p)| p).sum();
     if total <= 0.0 {
@@ -994,14 +1032,14 @@ mod tests {
 /// a noise-to-tone ratio; it is the same number `REALISM.md`'s `attack` column
 /// is a mean of, and it needs no level match, no partial subtraction and no
 /// model of the note.
-pub fn noise_to_tone_db(signal: &[f32], onset_s: f64, sample_rate: f64) -> f64 {
+pub fn noise_to_tone_db(signal: &(impl Signal + ?Sized), onset_s: f64, sample_rate: f64) -> f64 {
     let len = (crate::realism::ATTACK_WINDOW_S * sample_rate).round() as usize;
     let start = (onset_s * sample_rate).round().max(0.0) as usize;
     let end = start + len;
-    if end > signal.len() || len < 64 {
+    if end > signal.frames() || len < 64 {
         return f64::NAN;
     }
-    crate::realism::attack_tonality_db(&signal[start..end], sample_rate)
+    crate::realism::attack_tonality_db(&signal.span(start, end), sample_rate)
 }
 
 /// How far either way a level is searched when the balance is inverted, dB.
@@ -1069,6 +1107,16 @@ pub fn mix(tone: &[f32], burst: &[f32], db: f64) -> Vec<f32> {
         .collect()
 }
 
+/// [`mix`], channel by channel.
+fn mix_channels(
+    tone: &(impl Signal + ?Sized),
+    burst: &(impl Signal + ?Sized),
+    db: f64,
+) -> Vec<Vec<f32>> {
+    let (tone, burst) = (tone.channels(), burst.channels());
+    tone.iter().zip(&burst).map(|(t, b)| mix(t, b, db)).collect()
+}
+
 /// The offset on the event's level that puts the engine's attack tonality on
 /// `target`, bisected over [`BALANCE_REACH_DB`].
 ///
@@ -1076,13 +1124,13 @@ pub fn mix(tone: &[f32], burst: &[f32], db: f64) -> Vec<f32> {
 /// lower the arithmetic-over-geometric ratio, so tonality falls as the event
 /// rises, and the crossing is unique.
 pub fn balance_offset(
-    tone: &[f32],
-    burst: &[f32],
+    tone: &(impl Signal + ?Sized),
+    burst: &(impl Signal + ?Sized),
     onset_s: f64,
     sample_rate: f64,
     target: f64,
 ) -> Result<f64, BalanceVerdict> {
-    let at = |db: f64| noise_to_tone_db(&mix(tone, burst, db), onset_s, sample_rate);
+    let at = |db: f64| noise_to_tone_db(&mix_channels(tone, burst, db), onset_s, sample_rate);
     let (mut lo, mut hi) = (-BALANCE_REACH_DB, BALANCE_REACH_DB);
     let (quiet, loud) = (at(lo), at(hi));
     if !target.is_finite() || !quiet.is_finite() || !loud.is_finite() {
@@ -1111,17 +1159,17 @@ pub fn balance_offset(
 pub fn balance_reading(
     key: u8,
     midi_velocity: u8,
-    reference: &[f32],
+    reference: &(impl Signal + ?Sized),
     reference_onset_s: f64,
-    tone: &[f32],
-    burst: &[f32],
+    tone: &(impl Signal + ?Sized),
+    burst: &(impl Signal + ?Sized),
     engine_onset_s: f64,
     sample_rate: f64,
 ) -> BalanceReading {
     let reference_db = noise_to_tone_db(reference, reference_onset_s, sample_rate);
     let tone_db = noise_to_tone_db(tone, engine_onset_s, sample_rate);
     let engine_db = noise_to_tone_db(
-        &mix(tone, burst, 0.0),
+        &mix_channels(tone, burst, 0.0),
         engine_onset_s,
         sample_rate,
     );

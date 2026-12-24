@@ -365,7 +365,7 @@ pub struct Voice {
     /// Opt-in key-dependent sub-fundamental bridge-radiation high-pass filter
     /// applied only to the speaking-string copies sent to [`Soundboard`],
     /// keeping mechanical bridge force (felt, longitudinal, duplex, resonance)
-    /// untouched. `None` on legacy presets, presets without the flag, and all
+    /// untouched. `None` on presets without the flag and on all
     /// bass keys (`A0..=C3`).
     rad_coeffs: Option<BridgeLfCoeffs>,
     rad_vertical: BridgeLfState,
@@ -408,11 +408,7 @@ impl Voice {
         // whole instrument: every voice would put its aftersound on the same
         // side of itself and the sum of 88 of them is a lateral bias.
         let spread = preset.pan_spread(key) * if key % 2 == 0 { 1.0 } else { -1.0 };
-        let rad_hpf = allow_rad_hpf
-            && preset
-                .soundboard
-                .open_plate
-                .is_some_and(|op| op.sub_fundamental_hpf);
+        let rad_hpf = allow_rad_hpf && preset.soundboard.open_plate.sub_fundamental_hpf;
         let rad_coeffs = if rad_hpf {
             BridgeLfCoeffs::from_key(key, preset.string_params(key).f0)
         } else {
@@ -805,9 +801,8 @@ impl Voice {
             // the gain table the note-on selected.
             self.hammer.add_pulse(self.string.excitation_mut(), 0, 1.0);
             // The pulse is one string's share; the body takes the whole blow.
-            if let Some(blow) = board.blow_mut() {
-                self.hammer.add_pulse(blow, 0, self.hammer.params().strings);
-            }
+            self.hammer
+                .add_pulse(board.blow_mut(), 0, self.hammer.params().strings);
             self.hammer.advance(BLOCK);
         }
 
@@ -2505,12 +2500,7 @@ mod tests {
     fn sub_fundamental_hpf_bypasses_bass_and_preserves_mechanical_force() {
         let base = Preset::default();
         let mut hpf_preset = base.clone();
-        hpf_preset
-            .soundboard
-            .open_plate
-            .as_mut()
-            .unwrap()
-            .sub_fundamental_hpf = true;
+        hpf_preset.soundboard.open_plate.sub_fundamental_hpf = true;
 
         // A0..=C3 (keys 21, 36, 48): bit-for-bit identical radiated bass voice
         // output when enabled (checked with `resonance_coupling = 0` so undamped
@@ -2580,20 +2570,15 @@ mod tests {
             tilt: -0.2,
             lo_hz: 140.0,
         });
-        preset
-            .soundboard
-            .open_plate
-            .as_mut()
-            .unwrap()
-            .sub_fundamental_hpf = true;
+        preset.soundboard.open_plate.sub_fundamental_hpf = true;
 
         // 1. Dry and wet onset: first non-zero sample index matches unfiltered.
         for board_mix in [0.0f32, 1.0] {
             let mut p_off = preset.clone();
             p_off.soundboard.board_mix = board_mix;
-            p_off.soundboard.open_plate.as_mut().unwrap().sub_fundamental_hpf = false;
+            p_off.soundboard.open_plate.sub_fundamental_hpf = false;
             let mut p_on = p_off.clone();
-            p_on.soundboard.open_plate.as_mut().unwrap().sub_fundamental_hpf = true;
+            p_on.soundboard.open_plate.sub_fundamental_hpf = true;
             let evs = [crate::render::RenderEvent::new(
                 0.0,
                 crate::types::Event::NoteOn { key: 72, vel: 100 },

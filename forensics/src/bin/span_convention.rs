@@ -139,7 +139,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let n = usize::from(params.partial_count()).min(PARTIALS);
         let hz: Vec<f64> = (1..=n).map(|k| f64::from(params.partial_freq(k))).collect();
         let f0 = hz[0];
-        let engine = render(&preset, key).mono();
+        let engine = render(&preset, key).fold_down();
         let Ok(reference) = reference_mono(&mut sampler, key) else {
             eprintln!("  key {key}: no recording");
             continue;
@@ -468,7 +468,7 @@ fn reference_mono(sampler: &mut Sampler, key: u8) -> Result<Vec<f32>, piano_tune
         },
     )];
     let rendered = sampler.render(&events, RENDER_S + 0.3)?;
-    let mono = rendered.mono();
+    let mono = rendered.fold_down();
     let onset = piano_tuner::detect_onset(&mono, f64::from(SAMPLE_RATE));
     let skip = ((onset * f64::from(SAMPLE_RATE)).round() as usize).min(mono.len());
     Ok(mono[skip..].to_vec())

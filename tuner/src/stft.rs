@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use rustfft::{num_complex::Complex32, Fft, FftPlanner};
 
+use crate::audio::Signal;
 use crate::error::{Error, Result};
 
 /// Geometry of the transform.
@@ -134,14 +135,17 @@ impl Stft {
     /// Stream the frames of `signal`, calling `frame(time_s, magnitudes)` for
     /// each. The magnitude slice is reused between calls, so the whole
     /// spectrogram of a long recording never has to exist at once — at the
-    /// default settings it would be hundreds of megabytes.
+    /// default settings it would be hundreds of megabytes. A magnitude is the
+    /// root of the channels' mean power in that bin.
     pub fn for_each_frame(
         &self,
-        signal: &[f32],
+        signal: &(impl Signal + ?Sized),
         sample_rate: f64,
         mut frame: impl FnMut(f64, &[f32]),
     ) {
-        let n = self.config.frame_count(signal.len());
+        let channels = signal.channels();
+        let n = self.config.frame_count(signal.frames());
+        let scale = self.amplitude_scale / (channels.len() as f32).sqrt();
         let mut buffer = vec![Complex32::new(0.0, 0.0); self.config.fft_size];
         let mut scratch = vec![Complex32::new(0.0, 0.0); self.fft.get_inplace_scratch_len()];
         let mut magnitude = vec![0.0f32; self.bins()];
@@ -149,16 +153,22 @@ impl Stft {
 
         for i in 0..n {
             let start = i * self.config.hop;
-            let block = &signal[start..start + self.config.window];
-            for (slot, (&x, &w)) in buffer.iter_mut().zip(block.iter().zip(self.window.iter())) {
-                *slot = Complex32::new(x * w, 0.0);
+            magnitude.fill(0.0);
+            for channel in &channels {
+                let block = &channel[start..start + self.config.window];
+                for (slot, (&x, &w)) in buffer.iter_mut().zip(block.iter().zip(&self.window)) {
+                    *slot = Complex32::new(x * w, 0.0);
+                }
+                for slot in buffer[self.config.window..].iter_mut() {
+                    *slot = Complex32::new(0.0, 0.0);
+                }
+                self.fft.process_with_scratch(&mut buffer, &mut scratch);
+                for (m, slot) in magnitude.iter_mut().zip(buffer.iter()) {
+                    *m = m.hypot(slot.norm());
+                }
             }
-            for slot in buffer[self.config.window..].iter_mut() {
-                *slot = Complex32::new(0.0, 0.0);
-            }
-            self.fft.process_with_scratch(&mut buffer, &mut scratch);
-            for (m, slot) in magnitude.iter_mut().zip(buffer.iter()) {
-                *m = slot.norm() * self.amplitude_scale;
+            for m in magnitude.iter_mut() {
+                *m *= scale;
             }
             let time_s = (start as f64 + centre_offset) / sample_rate;
             frame(time_s, &magnitude);
@@ -167,8 +177,8 @@ impl Stft {
 
     /// Collect every frame into a `Spectrogram`. Convenient for tests and for
     /// short signals; prefer [`Stft::for_each_frame`] on real recordings.
-    pub fn analyze(&self, signal: &[f32], sample_rate: f64) -> Spectrogram {
-        let mut frames = Vec::with_capacity(self.config.frame_count(signal.len()));
+    pub fn analyze(&self, signal: &(impl Signal + ?Sized), sample_rate: f64) -> Spectrogram {
+        let mut frames = Vec::with_capacity(self.config.frame_count(signal.frames()));
         self.for_each_frame(signal, sample_rate, |time_s, magnitude| {
             frames.push(SpectrumFrame {
                 time_s,

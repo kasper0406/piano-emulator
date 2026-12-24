@@ -713,6 +713,7 @@ name = "piano-emulator-schema"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "toml",
 ]
 
 [[package]]

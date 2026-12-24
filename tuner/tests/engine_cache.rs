@@ -46,7 +46,6 @@ fn mic_preset() -> Preset {
         // branch of `Mics` in it; what it was before the rail moved is not part
         // of what it tests.
         width: 0.28,
-        diffuse_coherence: 2.5,
         source_extent_m: 0.0,
         position_coloration: 0.0,
         modal: Some(ModalBand {
@@ -131,6 +130,11 @@ fn anything_that_would_change_the_render_lands_on_a_different_entry() {
         "the fixture did not actually move"
     );
     cache.note(&turned, SPEC);
+    // The strings alone, which the TOML does not tell from the instrument.
+    let mut dry = base.clone();
+    dry.soundboard.board_mix = 0.0;
+    assert_eq!(base.to_toml(), dry.to_toml());
+    cache.note(&dry, SPEC);
     cache.note(
         &base,
         NoteSpec {
@@ -161,11 +165,11 @@ fn anything_that_would_change_the_render_lands_on_a_different_entry() {
     );
     let entries = std::fs::read_dir(&dir).expect("a directory").count();
     assert_eq!(
-        entries, 6,
-        "six different renders were asked for and the cache holds {entries} entries"
+        entries, 7,
+        "seven different renders were asked for and the cache holds {entries} entries"
     );
 
-    // The same six again: every one of them a hit, and the directory unmoved.
+    // Two of them again: both a hit, and the directory unmoved.
     let (hits_before, _) = piano_tuner::renders::stats();
     cache.note(&base, SPEC);
     cache.note(&turned, SPEC);

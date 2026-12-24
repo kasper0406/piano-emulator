@@ -126,7 +126,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .ok()
         .map(|a| {
-            let r = realism::note_off_hf(&a.mono(), 48_000.0, &offs);
+            let r = realism::note_off_hf(&a.fold_down(), 48_000.0, &offs);
             pooled_ref.extend(r.iter().copied());
             summary(&r)
         });

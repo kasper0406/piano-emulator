@@ -178,19 +178,33 @@ impl Motion {
 /// The forward transform of one signal, computed once and reused by every
 /// partial of it.
 pub struct Spectrum {
-    bins: Vec<Complex64>,
+    /// One transform per channel.
+    channels: Vec<Vec<Complex64>>,
     planner: FftPlanner<f64>,
 }
 
 impl Spectrum {
     /// Transforms `signal`, which must start at the strike.
     pub fn new(signal: &[f64]) -> Spectrum {
+        Self::of_channels(&[signal.to_vec()])
+    }
+
+    /// [`new`](Self::new) for a note in several channels, read together by
+    /// their powers.
+    pub fn of_channels(channels: &[Vec<f64>]) -> Spectrum {
         let mut planner = FftPlanner::<f64>::new();
-        let mut bins: Vec<Complex64> = (0..FFT_N)
-            .map(|n| Complex64::new(signal.get(n).copied().unwrap_or(0.0), 0.0))
+        let fft = planner.plan_fft_forward(FFT_N);
+        let channels = channels
+            .iter()
+            .map(|signal| {
+                let mut bins: Vec<Complex64> = (0..FFT_N)
+                    .map(|n| Complex64::new(signal.get(n).copied().unwrap_or(0.0), 0.0))
+                    .collect();
+                fft.process(&mut bins);
+                bins
+            })
             .collect();
-        planner.plan_fft_forward(FFT_N).process(&mut bins);
-        Spectrum { bins, planner }
+        Spectrum { channels, planner }
     }
 
     /// Frequency of bin `m`.
@@ -207,7 +221,7 @@ impl Spectrum {
         if hi <= lo {
             return (nominal, 0.0);
         }
-        let mag = |m: usize| self.bins[m].norm();
+        let mag = |m: usize| self.channels.iter().fold(0.0, |a: f64, c| a.hypot(c[m].norm()));
         let mut best = lo;
         for m in lo..=hi {
             if mag(m) > mag(best) {
@@ -237,13 +251,12 @@ impl Spectrum {
 
     /// The partial's analytic signal, band-passed by a Gaussian centred on
     /// `carrier` and demodulated down to zero, decimated to [`TRACK_HZ`] and cut
-    /// to the analysis window.
-    fn demodulate(&mut self, carrier: f64) -> Vec<Complex64> {
+    /// to the analysis window: one track per channel.
+    fn demodulate(&mut self, carrier: f64) -> Vec<Vec<Complex64>> {
         // Never wider than a quarter of the carrier: a Gaussian centred at
         // 110 Hz with a 32 Hz width would be cut off at DC, and a cut-off
         // Gaussian is a sharp edge whose ringing is not the partial's phase.
         let sigma_f = (1.0 / (TAU * SMOOTH_SIGMA_S)).min(carrier / 4.0);
-        let mut z = vec![Complex64::new(0.0, 0.0); FFT_N];
         // Positive frequencies only, at twice the amplitude: that is the
         // analytic signal, and the Gaussian is what separates this partial from
         // its neighbours. Six sigma out the weight is 1.5e-8, so the sum is over
@@ -252,22 +265,29 @@ impl Spectrum {
         let centre = (carrier * FFT_N as f64 / SR).round() as usize;
         let lo = centre.saturating_sub(span).max(1);
         let hi = (centre + span).min(FFT_N / 2 - 1);
-        for (m, bin) in z.iter_mut().enumerate().take(hi + 1).skip(lo) {
-            let u = (Spectrum::hz(m) - carrier) / sigma_f;
-            *bin = self.bins[m] * (2.0 * (-0.5 * u * u).exp());
-        }
-        self.planner.plan_fft_inverse(FFT_N).process(&mut z);
+        let inverse = self.planner.plan_fft_inverse(FFT_N);
         let scale = 1.0 / FFT_N as f64;
         let step = (SR / TRACK_HZ).round() as usize;
         let from = (WINDOW_LO_S * SR) as usize;
         // One extra sample at each end: the phase is differentiated, and the
         // deviation is quoted over exactly the window.
         let to = (WINDOW_HI_S * SR) as usize + step;
-        (from..=to)
-            .step_by(step)
-            .map(|n| {
-                let phase = -TAU * carrier * n as f64 / SR;
-                z[n] * scale * Complex64::from_polar(1.0, phase)
+        self.channels
+            .iter()
+            .map(|bins| {
+                let mut z = vec![Complex64::new(0.0, 0.0); FFT_N];
+                for (m, bin) in z.iter_mut().enumerate().take(hi + 1).skip(lo) {
+                    let u = (Spectrum::hz(m) - carrier) / sigma_f;
+                    *bin = bins[m] * (2.0 * (-0.5 * u * u).exp());
+                }
+                inverse.process(&mut z);
+                (from..=to)
+                    .step_by(step)
+                    .map(|n| {
+                        let phase = -TAU * carrier * n as f64 / SR;
+                        z[n] * scale * Complex64::from_polar(1.0, phase)
+                    })
+                    .collect()
             })
             .collect()
     }
@@ -281,20 +301,23 @@ pub fn partial_motion(spectrum: &mut Spectrum, nominal_hz: f64, half_width: f64)
         return None;
     }
     let y = spectrum.demodulate(carrier_hz);
-    if y.len() < 16 {
+    let points = y.first().map_or(0, Vec::len);
+    if points < 16 {
         return None;
     }
     // Instantaneous frequency from the phase increment. `arg(y[j+1] conj y[j])`
     // is the increment already wrapped into (−pi, pi], which cannot alias here:
-    // the filter is 32 Hz wide and the grid is 1 kHz.
-    let mut inst = Vec::with_capacity(y.len() - 1);
-    let mut weight = Vec::with_capacity(y.len() - 1);
-    for j in 0..y.len() - 1 {
-        let d = y[j + 1] * y[j].conj();
+    // the filter is 32 Hz wide and the grid is 1 kHz. Summed over the channels
+    // it is their increment weighted by their power, whatever phase they are in.
+    let power = |j: usize| y.iter().map(|c| c[j].norm_sqr()).sum::<f64>() / y.len() as f64;
+    let mut inst = Vec::with_capacity(points - 1);
+    let mut weight = Vec::with_capacity(points - 1);
+    for j in 0..points - 1 {
+        let d: Complex64 = y.iter().map(|c| c[j + 1] * c[j].conj()).sum();
         inst.push(carrier_hz + d.arg() * TRACK_HZ / TAU);
         // The weight is the geometric mean of the two endpoints' powers, so it
         // sits at the same instant the increment does.
-        weight.push((y[j].norm_sqr() * y[j + 1].norm_sqr()).sqrt());
+        weight.push((power(j) * power(j + 1)).sqrt());
     }
     let total: f64 = weight.iter().sum();
     if !total.is_finite() || total <= 0.0 {

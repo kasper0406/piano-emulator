@@ -26,7 +26,7 @@ use std::time::Instant;
 use rayon::prelude::*;
 
 use piano_tuner::estimate::decay::{DecayConfig, DecayCurve};
-use piano_tuner::estimate::directivity::{balance_drift, pan_spread_for_drift, DirectivityConfig};
+use piano_tuner::estimate::directivity::{balance_drift, DirectivityConfig};
 use piano_tuner::estimate::hammer::HammerConfig;
 use piano_tuner::estimate::noise::{
     fit_noise_screened, NoiseConfig, NoiseScreening, MAX_MECHANISM_LEVEL_DB,
@@ -66,8 +66,8 @@ the preset factory, in the order the stages run:
   fit <instrument.sfz> --preset <base.toml> [--out <f>] [--stage <name>]...
         stage 2, the per-note fits. Stages, in order, and the first five run
         when --stage is not given: false_beat, strike_direction, detune,
-        partial_gains, texture, colour (opt-in: only when named).
-        --stage partials is the seventh and runs alone: it is not
+        partial_gains, texture, colour, presence, ring, segments (from colour on
+        only when named). --stage partials runs alone: it is not
         re-entrant and is fitted from the survey base.
         Also: --key <n>, --draw-over-measured (motion stages);
         --keys <a,b,..>, --cache <dir> (partials).
@@ -95,13 +95,17 @@ the preset factory, in the order the stages run:
         against MAX_MECHANISM_LEVEL_DB, a group that fails it inheriting
         --base's table rather than writing one (DECISIONS.md 531). It has
         no render in it, is re-entrant, and may write in place.
+  retune <instrument.sfz> --preset <in.toml> --out <f>
+        last, on a measured preset: level, presence where its plan has it,
+        the board's body_mix and stereo_width, ring, level again, segments
+        and the strike's velocity law, then the gates of the test suite.
+        Writes --out only if every gate passes (DECISIONS.md 679-681)
   mics [data/salamander] [preset.toml] [--out <f>] [--stage <name>]...
         stage 2, the microphone pair: [voicing.mics]. --stage geometry
         inverts spacing_m and span_m from the recording's own interchannel
         delays; --stage profile prints the recording's sixth-octave
-        interchannel curve; --stage coherence closes width and
-        diffuse_coherence and --stage modal the board's mode-controlled
-        band, both on the engine's render against the same recordings.
+        interchannel curve; --stage coherence closes width
+        and --stage modal the board's mode-controlled band, both on the engine's render against the same recordings.
         All but profile run when --stage is not given. --no-holdout skips
         the held-out velocity check.
 
@@ -198,6 +202,7 @@ fn run(args: Vec<String>) -> Exit {
         Some("fit") => tools::fit::run(rest()),
         Some("sympathetic") => Ok(tools::sympathetic::run(rest())?),
         Some("level") => tools::level::run(rest()),
+        Some("retune") => tools::retune::run(rest()),
         Some("listen") => tools::listen::run(rest()),
         Some("tail") => tools::tail::run(rest()),
         Some("bench") => tools::bench::run(rest()),
@@ -224,7 +229,6 @@ fn run(args: Vec<String>) -> Exit {
 fn track(args: &[String]) -> Result<()> {
     let options = parse_options(args)?;
     let recording = audio::load_at(&options.input, SAMPLE_RATE)?;
-    let signal = recording.mono();
     println!(
         "{}: {:.2} s, {} channel(s), {} Hz",
         options.input,
@@ -236,7 +240,7 @@ fn track(args: &[String]) -> Result<()> {
     let seed = InharmonicModel::new(options.f0, options.b);
     let tracker = PartialTracker::new(options.tracker()?)?;
     let trajectories = tracker
-        .track(&signal, f64::from(SAMPLE_RATE), seed)
+        .track(&recording, f64::from(SAMPLE_RATE), seed)
         .with_source(options.input.clone());
 
     if let Some(path) = &options.out {
@@ -337,13 +341,12 @@ impl Options {
 fn estimate(args: &[String]) -> Result<()> {
     let options = parse_options(args)?;
     let recording = audio::load_at(&options.input, SAMPLE_RATE)?;
-    let signal = recording.mono();
     let config = NoteConfig {
         tracker: options.tracker()?,
         ..NoteConfig::default()
     };
     let analysis = analyze_note(
-        &signal,
+        &recording,
         f64::from(SAMPLE_RATE),
         InharmonicModel::new(options.f0, options.b),
         &config,
@@ -526,7 +529,7 @@ fn survey(args: &[String]) -> Result<()> {
 
     let spread_config = SpreadConfig::default();
     report_spread(&survey, &base, &spread_config);
-    let pan_spread = report_directivity(&library, &options.config);
+    report_directivity(&library, &options.config);
     let noise = report_mechanism(&library, &base);
 
     let hammers = report_hammer(&survey, &base, options.config.worker_count())?;
@@ -588,9 +591,6 @@ fn survey(args: &[String]) -> Result<()> {
     // engine warned about it on every load (item 324). The measurement is worth
     // printing: it is the recordings' own drift, and it is what
     // `tuner/tests/calibration.rs` still closes the construction against.
-    if let Some(pan_spread) = pan_spread.filter(|s| *s > 0.0) {
-        builder = builder.pan_spread(pan_spread as f32);
-    }
     if let Some((noise, _)) = noise {
         builder = builder.noise(noise);
     }
@@ -817,8 +817,8 @@ pub fn print_mechanism(
     );
 }
 
-/// How far each note's stereo balance travels while it decays, and the
-/// `voicing.polarization_pan_spread` that reproduces it.
+/// How far each note's stereo balance travels while it decays. Printed and not
+/// written: `voicing.polarization_pan_spread` is retired (`DECISIONS.md` 487).
 ///
 /// The loudest layer of every sampled key, in stereo — which is the one thing
 /// in the survey that cannot come from the trajectory cache, because the cache
@@ -826,7 +826,7 @@ pub fn print_mechanism(
 /// of how the instrument radiates, and `docs/history/TUNING_REPORT.md` §5 measured it on the
 /// loudest layer for the same reason (a soft note's high partials are in the
 /// floor by 2 s and the floor has a balance of its own).
-fn report_directivity(library: &piano_tuner::SampleLibrary, config: &SurveyConfig) -> Option<f64> {
+fn report_directivity(library: &piano_tuner::SampleLibrary, config: &SurveyConfig) {
     let directivity = DirectivityConfig::default();
     println!("\n key   partials   drift 0.3->2s");
     let mut drifts: Vec<f64> = Vec::new();
@@ -862,21 +862,11 @@ fn report_directivity(library: &piano_tuner::SampleLibrary, config: &SurveyConfi
         }
     }
     if drifts.is_empty() {
-        return None;
+        return;
     }
     drifts.sort_by(f64::total_cmp);
     let median = drifts[drifts.len() / 2];
-    let spread = pan_spread_for_drift(median);
-    println!(
-        "\nstereo drift: {median:.2} dB median over {} keys -> polarization_pan_spread {spread:.3}{}",
-        drifts.len(),
-        if spread >= piano_tuner::estimate::directivity::MAX_PAN_SPREAD {
-            " (the engine's ceiling; the instrument drifts further than it can reach)"
-        } else {
-            ""
-        }
-    );
-    Some(spread)
+    println!("\nstereo drift: {median:.2} dB median over {} keys", drifts.len());
 }
 
 /// The felt fit, note by note, each number with its standard error, which knows

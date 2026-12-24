@@ -157,7 +157,7 @@ fn reference_mono(sampler: &mut Sampler, key: u8) -> Result<Vec<f32>, piano_tune
         },
     )];
     let rendered = sampler.render(&events, RENDER_S + 0.3)?;
-    let mono = rendered.mono();
+    let mono = rendered.fold_down();
     let onset = piano_tuner::detect_onset(&mono, f64::from(SAMPLE_RATE));
     let skip = ((onset * f64::from(SAMPLE_RATE)).round() as usize).min(mono.len());
     Ok(mono[skip..].to_vec())

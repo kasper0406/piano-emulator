@@ -14,8 +14,8 @@
 //! 100 ms and compared with the same partial numbers on the two recordings
 //! that bracket it; the error is taken out of the row, damped; and the key's
 //! **level is put back** where it was before the stage ran, read the way the
-//! level stage reads it (A-weighted, the first 0.45 s of the mono fold-down,
-//! at the melody's velocity), so `notes.partial_gains`' per-key level
+//! level stage reads it (`estimate::level::head_level_db`, at the melody's
+//! velocity), so `notes.partial_gains`' per-key level
 //! (`DECISIONS.md` 457) is not this stage's to move. [`PASSES`] closures.
 //!
 //! **What it leaves alone.** Recorded keys: their rows are measurements of
@@ -55,16 +55,19 @@
 
 use rayon::prelude::*;
 
-use piano_emulator::render::{render_to_buffer, RenderEvent};
+use piano_emulator::render::RenderEvent;
 use piano_emulator::types::Event;
+use piano_tuner::audio::Signal;
 use piano_tuner::estimate::colour::{
     bracketing, corrected_row, group_errors, interpolated_target, partial_groups,
-    partial_shares_db, BANDS, DAMPING, LOWEST_CLOSED_KEY, PASSES, WINDOW_S,
+    partial_shares_db, BANDS, DAMPING, LOWEST_CLOSED_KEY, PASSES,
 };
-use piano_tuner::estimate::melody::a_weighted_db;
+use piano_tuner::estimate::level::{head_level_db, HEAD_S};
 use piano_tuner::estimate::shaping::MAX_ROW_CELLS;
 use piano_tuner::preset::{key_index, Preset, HIGHEST_KEY, MAX_PARTIAL_GAIN, MIN_PARTIAL_GAIN};
-use piano_tuner::{audio, detect_onset, SampleLibrary, SAMPLE_RATE};
+use piano_tuner::{audio, detect_onset, Audio, SampleLibrary, SAMPLE_RATE};
+
+use crate::tools::render;
 
 const SR: f64 = SAMPLE_RATE as f64;
 
@@ -72,10 +75,9 @@ const SR: f64 = SAMPLE_RATE as f64;
 /// per-key table of the preset was measured at.
 const COLOUR_VELOCITY: u8 = 90;
 
-/// The level stage's own velocity, window and fold-down, so that the level
-/// this stage pins is the number that stage wrote.
+/// The level stage's own velocity, so that the level this stage pins is read
+/// where that stage wrote it.
 const LEVEL_VELOCITY: u8 = piano_tuner::realism::ODE_MELODY_VEL;
-const LEVEL_HEAD_S: f64 = 0.45;
 
 /// Silence before the strike in every render; and how long a render for the
 /// colour is — the onset search plus the window, with room.
@@ -112,10 +114,9 @@ pub fn close_colour(preset: &mut Preset, library: &SampleLibrary, only: &[u8]) {
                 .layers(key)
                 .iter()
                 .find(|s| (s.lovel..=s.hivel).contains(&COLOUR_VELOCITY))?;
-            let mono = audio::load_at(&sample.path, SAMPLE_RATE).ok()?.mono();
-            let start = (detect_onset(&mono, SR) * SR).round() as usize;
+            let recording = audio::load_at(&sample.path, SAMPLE_RATE).ok()?;
             let (f0, partial_hz) = partials(preset, &engine, key)?;
-            let shares = partial_shares_db(mono.get(start..)?, &partial_hz, f0, SR);
+            let shares = shares_from_onset(&recording, &partial_hz, f0);
             (!shares.is_empty()).then_some((key, shares))
         })
         .collect();
@@ -174,8 +175,7 @@ pub fn close_colour(preset: &mut Preset, library: &SampleLibrary, only: &[u8]) {
         let errors: Vec<[Option<f64>; BANDS]> = closures
             .par_iter()
             .map(|c| {
-                let rendered = colour_render(&engine, c.key);
-                let shares = partial_shares_db(&rendered, &c.partial_hz, c.f0, SR);
+                let shares = colour_shares(&engine, c);
                 if shares.is_empty() {
                     [None; BANDS]
                 } else {
@@ -275,14 +275,13 @@ fn partials(
     Some((f64::from(preset.notes.f0_hz[index]), hz))
 }
 
-/// Mono fold-down of one strike at `PREROLL_S`, from `skip_s` into the render.
+/// One strike at `PREROLL_S`, the preroll included.
 fn strike(
     engine: &piano_emulator::preset::Preset,
     key: u8,
     vel: u8,
     seconds: f64,
-    skip_s: f64,
-) -> Vec<f32> {
+) -> Audio {
     let events = [RenderEvent::new(
         PREROLL_S as f32,
         Event::NoteOn {
@@ -290,37 +289,31 @@ fn strike(
             vel: u16::from(vel),
         },
     )];
-    let (left, right) = render_to_buffer(engine, &events, (PREROLL_S + seconds) as f32);
-    let skip = (skip_s * SR) as usize;
-    left.iter()
-        .zip(&right)
-        .skip(skip)
-        .map(|(&l, &r)| 0.5 * (l + r))
-        .collect()
+    render(engine, &events, (PREROLL_S + seconds) as f32)
 }
 
-/// The colour render, cut at its own onset the way the recording is. The
+/// The colour render's shares, cut at its own onset the way the recording is. The
 /// whole render, preroll included, goes to the detector: the renderer starts a
 /// note at the top of the block its event falls in, up to a block before
 /// `PREROLL_S`, and cutting at `PREROLL_S` first would cut off the attack this
 /// window is aligned on.
-fn colour_render(engine: &piano_emulator::preset::Preset, key: u8) -> Vec<f32> {
-    let mono = strike(engine, key, COLOUR_VELOCITY, COLOUR_RENDER_S, 0.0);
-    let start = (detect_onset(&mono, SR) * SR).round() as usize;
-    let mut cut = mono[start.min(mono.len())..].to_vec();
-    cut.truncate((WINDOW_S * SR) as usize + 1);
-    cut
+fn colour_shares(engine: &piano_emulator::preset::Preset, c: &Closure) -> Vec<f64> {
+    shares_from_onset(&strike(engine, c.key, COLOUR_VELOCITY, COLOUR_RENDER_S), &c.partial_hz, c.f0)
 }
 
-/// Each key's level as the level stage reads it.
+/// Each partial's share of a note's first 100 ms from its own onset.
+fn shares_from_onset(note: &Audio, partial_hz: &[f64], f0: f64) -> Vec<f64> {
+    let start = (detect_onset(note, SR) * SR).round() as usize;
+    partial_shares_db(&note.span(start, note.frames()), partial_hz, f0, SR)
+}
+
+/// Each key's level by the level stage's reader.
 fn levels_of(engine: &piano_emulator::preset::Preset, closures: &[Closure]) -> Vec<f64> {
     closures
         .par_iter()
         .map(|c| {
-            // The level tool's own convention: cut at `PREROLL_S`.
-            let mono = strike(engine, c.key, LEVEL_VELOCITY, LEVEL_HEAD_S + 0.05, PREROLL_S);
-            let n = ((LEVEL_HEAD_S * SR) as usize).min(mono.len());
-            a_weighted_db(&mono[..n], SR)
+            let take = strike(engine, c.key, LEVEL_VELOCITY, HEAD_S + 0.05);
+            head_level_db(&Signal::channels(&take), SR)
         })
         .collect()
 }

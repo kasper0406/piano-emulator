@@ -11,7 +11,6 @@ use piano_emulator::preset::Preset;
 use piano_emulator::render::{demo_sequence, render_to_buffer, RenderEvent, DEMO_DURATION_S};
 use piano_emulator::soundboard::LIMIT_THRESHOLD;
 use piano_emulator::types::{Event, PedalEvent, BLOCK, SAMPLE_RATE};
-use rustfft::{num_complex::Complex64, FftPlanner};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -424,8 +423,8 @@ fn generalization_presets_have_distinct_physical_signatures() {
     );
 }
 
-/// Every built-in preset under `presets/*.toml` must enable the clean-room 42.7 ms
-/// `open_plate_v1` spruce radiator (`board_mix == 1.0`), carry no legacy modal lobe,
+/// Every built-in preset under `presets/*.toml` must play through the clean-room 42.7 ms
+/// `open_plate_v1` spruce radiator (`board_mix == 1.0`), carry no modal lobe,
 /// serialize canonically, satisfy zero-latency onset across sub-block impulse offsets,
 /// obey the hard 2048-sample tail horizon, exhibit comb-free processed IR
 /// autocorrelation (`< 0.03` over 3-15 ms), and render without block-boundary clicks
@@ -585,12 +584,10 @@ fn all_builtin_presets_enable_open_plate_and_meet_radiator_invariants() {
             "{name} is not byte-for-byte canonical; re-emit with `piano-emulator preset`"
         );
 
-        let open_plate = preset.soundboard.open_plate.as_ref().unwrap_or_else(|| {
-            panic!("{name}: built-in preset must enable [soundboard.open_plate]")
-        });
+        let open_plate = &preset.soundboard.open_plate;
         assert_eq!(
             preset.soundboard.board_mix, 1.0,
-            "{name}: expected board_mix == 1.0 with [soundboard.open_plate]"
+            "{name}: a preset from a file plays with the whole board"
         );
         assert!(
             preset
@@ -599,7 +596,7 @@ fn all_builtin_presets_enable_open_plate_and_meet_radiator_invariants() {
                 .as_ref()
                 .and_then(|m| m.modal.as_ref())
                 .is_none(),
-            "{name}: built-in open_plate preset must not carry legacy [voicing.mics.modal]"
+            "{name}: built-in open_plate preset must not carry [voicing.mics.modal]"
         );
 
         // 1. Processed OpenPlateRadiator zero-latency onset across sub-block offsets,
@@ -810,196 +807,15 @@ fn all_builtin_presets_enable_open_plate_and_meet_radiator_invariants() {
     }
 }
 
-/// Built-in presets preserve mono-coherent bass (`r0(63-125 Hz) > 0.90`),
-/// physically ordered stereo width (open-lid stage/concert grands wider than
-/// parlour uprights and close felt), and distinct spectral brightness (`bright > default > felt`).
-#[test]
-fn all_builtin_presets_have_coherent_bass_and_distinct_stereo_profiles() {
-    let presets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../presets");
-    let probe: Vec<RenderEvent> = [
-        RenderEvent::new(0.0, Event::Pedal(PedalEvent::Sustain(1.0))),
-        RenderEvent::new(0.02, Event::NoteOn { key: 36, vel: 88 }),
-        RenderEvent::new(0.02, Event::NoteOn { key: 48, vel: 84 }),
-        RenderEvent::new(0.10, Event::NoteOn { key: 55, vel: 82 }),
-        RenderEvent::new(0.18, Event::NoteOn { key: 60, vel: 86 }),
-        RenderEvent::new(0.26, Event::NoteOn { key: 64, vel: 84 }),
-        RenderEvent::new(0.34, Event::NoteOn { key: 67, vel: 86 }),
-        RenderEvent::new(0.42, Event::NoteOn { key: 72, vel: 88 }),
-        RenderEvent::new(0.50, Event::NoteOn { key: 79, vel: 90 }),
-        RenderEvent::new(1.10, Event::Pedal(PedalEvent::Sustain(0.0))),
-    ]
-    .into_iter()
-    .collect();
-
-    const N: usize = 4096;
-    const HOP: usize = 2048;
-    let hann: Vec<f64> = (0..N)
-        .map(|i| 0.5 * (1.0 - (std::f64::consts::TAU * i as f64 / N as f64).cos()))
-        .collect();
-    let fft = FftPlanner::<f64>::new().plan_fft_forward(N);
-
-    // Hann-windowed Welch cross-power analysis using `rustfft`.
-    let analyze = |name: &str| -> (f64, f64, f64) {
-        let preset = Preset::load(&presets_dir.join(name)).expect("preset loads");
-        let (l, r) = render_to_buffer(&preset, &probe, 1.4);
-        let mut m_e = 0.0f64;
-        let mut s_e = 0.0f64;
-        for (&lv, &rv) in l.iter().zip(&r) {
-            let m = 0.5 * (f64::from(lv) + f64::from(rv));
-            let s = 0.5 * (f64::from(lv) - f64::from(rv));
-            m_e += m * m;
-            s_e += s * s;
-        }
-        let sm_db = 10.0 * (s_e / m_e.max(1.0e-30)).log10();
-
-        let (mut bass_ll, mut bass_rr, mut bass_lr) = (0.0f64, 0.0f64, 0.0f64);
-        let (mut mid_e, mut hi_e) = (0.0f64, 0.0f64);
-        let mut buf_l = vec![Complex64::new(0.0, 0.0); N];
-        let mut buf_r = vec![Complex64::new(0.0, 0.0); N];
-        let mut start = 0;
-        while start + N <= l.len() {
-            for i in 0..N {
-                buf_l[i] = Complex64::new(f64::from(l[start + i]) * hann[i], 0.0);
-                buf_r[i] = Complex64::new(f64::from(r[start + i]) * hann[i], 0.0);
-            }
-            fft.process(&mut buf_l);
-            fft.process(&mut buf_r);
-            for k in 1..N / 2 {
-                let f = k as f64 * f64::from(SAMPLE_RATE) / N as f64;
-                let pl = buf_l[k].norm_sqr();
-                let pr = buf_r[k].norm_sqr();
-                if (63.0..125.0).contains(&f) {
-                    bass_ll += pl;
-                    bass_rr += pr;
-                    bass_lr += (buf_l[k] * buf_r[k].conj()).re;
-                } else if (250.0..1000.0).contains(&f) {
-                    mid_e += 0.5 * (pl + pr);
-                } else if (2000.0..4000.0).contains(&f) {
-                    hi_e += 0.5 * (pl + pr);
-                }
-            }
-            start += HOP;
-        }
-        let bass_r0 = bass_lr / (bass_ll * bass_rr).sqrt().max(1.0e-30);
-        let hi_rel_db = 10.0 * (hi_e / mid_e.max(1.0e-30)).log10();
-        (sm_db, bass_r0, hi_rel_db)
-    };
-
-    let (sm_default, r0_default, hi_default) = analyze("default.toml");
-    let (_, r0_c5, _) = analyze("salamander-c5.toml");
-    let (sm_d, r0_d, _) = analyze("concert-grand-d.toml");
-    let (sm_bright, r0_bright, hi_bright) = analyze("bright-stage.toml");
-    let (sm_felt, r0_felt, hi_felt) = analyze("felt-intimate.toml");
-    let (sm_upright, r0_upright, _) = analyze("upright-parlour.toml");
-    let (sm_honky, r0_honky, _) = analyze("vintage-honkytonk.toml");
-
-    for (name, r0) in [
-        ("default.toml", r0_default),
-        ("salamander-c5.toml", r0_c5),
-        ("concert-grand-d.toml", r0_d),
-        ("bright-stage.toml", r0_bright),
-        ("felt-intimate.toml", r0_felt),
-        ("upright-parlour.toml", r0_upright),
-        ("vintage-honkytonk.toml", r0_honky),
-    ] {
-        assert!(
-            r0 > 0.90,
-            "{name}: 63-125 Hz bass correlation r0={r0:+.3} <= 0.90"
-        );
-    }
-
-    assert!(
-        sm_bright > sm_upright && sm_bright > sm_felt && sm_bright > sm_honky,
-        "bright-stage S/M ({sm_bright:+.2} dB) should be wider than uprights ({sm_upright:+.2}, {sm_honky:+.2}) and felt ({sm_felt:+.2})"
-    );
-    assert!(
-        sm_upright < sm_d && sm_honky < sm_d && sm_felt < sm_default,
-        "uprights ({sm_upright:+.2}, {sm_honky:+.2}) should be narrower than concert-grand-d ({sm_d:+.2}), and felt ({sm_felt:+.2}) narrower than default ({sm_default:+.2})"
-    );
-    assert!(
-        hi_bright > hi_default && hi_default > hi_felt,
-        "2-4 kHz relative brightness ordering broken: bright={hi_bright:+.2} dB, default={hi_default:+.2} dB, felt={hi_felt:+.2} dB"
-    );
-}
-
-#[test]
-fn salamander_sub_fundamental_hpf_cuts_mid_melody_63hz_thump() {
-    use rustfft::{num_complex::Complex, FftPlanner};
-
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../presets/salamander-c5.toml");
-    let shipped = Preset::load(&path).expect("salamander loads");
-    assert!(
-        shipped
-            .soundboard
-            .open_plate
-            .is_some_and(|op| op.sub_fundamental_hpf),
-        "salamander-c5.toml must enable open_plate.sub_fundamental_hpf"
-    );
-    let mut unfiltered = shipped.clone();
-    unfiltered
-        .soundboard
-        .open_plate
-        .as_mut()
-        .unwrap()
-        .sub_fundamental_hpf = false;
-
-    let notes = [60u8, 62, 64, 65, 67];
-    let mut events = Vec::new();
-    for (i, &key) in notes.iter().enumerate() {
-        let t = 0.05 + i as f32 * 0.5;
-        events.push(RenderEvent::new(t, Event::NoteOn { key, vel: 76 }));
-        events.push(RenderEvent::new(t + 0.45, Event::NoteOff { key, vel: 64 }));
-    }
-
-    let share_63_db = |preset: &Preset| -> f64 {
-        let (l, r) = render_to_buffer(preset, &events, 2.8);
-        let n = l.len().next_power_of_two();
-        let mut planner = FftPlanner::<f64>::new();
-        let fft = planner.plan_fft_forward(n);
-        let mut band = 0.0f64;
-        let mut total = 0.0f64;
-        let df = f64::from(SAMPLE_RATE) / n as f64;
-        for ch in [&l, &r] {
-            let mut buf = vec![Complex::new(0.0, 0.0); n];
-            let len = ch.len();
-            for i in 0..len {
-                let w = 0.5 * (1.0 - (std::f64::consts::TAU * i as f64 / len as f64).cos());
-                buf[i].re = f64::from(ch[i]) * w;
-            }
-            fft.process(&mut buf);
-            for k in 1..=n / 2 {
-                let f = k as f64 * df;
-                if !(20.0..=20_000.0).contains(&f) {
-                    continue;
-                }
-                let p = buf[k].norm_sqr();
-                total += p;
-                if (56.1..=70.7).contains(&f) {
-                    band += p;
-                }
-            }
-        }
-        10.0 * (band / total.max(1e-30)).log10()
-    };
-
-    let off_db = share_63_db(&unfiltered);
-    let on_db = share_63_db(&shipped);
-    let cut_db = off_db - on_db;
-    assert!(
-        cut_db > 12.0,
-        "sub_fundamental_hpf cut C4-G4 63 Hz band by only {cut_db:.2} dB (off {off_db:+.2}, on {on_db:+.2})"
-    );
-}
-
 #[test]
 fn salamander_sub_fundamental_hpf_preserves_c3_note_and_silent_press_bit_for_bit() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../presets/salamander-c5.toml");
     let mut on = Preset::load(&path).expect("salamander loads");
     on.voicing.resonance_coupling = 0.0;
-    on.soundboard.open_plate.as_mut().unwrap().sub_fundamental_hpf = true;
+    on.soundboard.open_plate.sub_fundamental_hpf = true;
 
     let mut off = on.clone();
-    off.soundboard.open_plate.as_mut().unwrap().sub_fundamental_hpf = false;
+    off.soundboard.open_plate.sub_fundamental_hpf = false;
 
     // Silent key press isolates damper-lift mechanism noise (calibrated via
     // anchor interpolation across MIDI 45..57) and must be bit-identical at C3.
@@ -1022,4 +838,85 @@ fn salamander_sub_fundamental_hpf_preserves_c3_note_and_silent_press_bit_for_bit
     let (nl1, nr1) = render_to_buffer(&on, &note, 0.25);
     assert_eq!(nl0, nl1, "C3 note-on/off left differs with sub_fundamental_hpf");
     assert_eq!(nr0, nr1, "C3 note-on/off right differs with sub_fundamental_hpf");
+}
+
+/// A shipped preset as the versions before `DECISIONS.md` 675 wrote it.
+fn as_written_before(text: &str) -> String {
+    let insert = |text: String, at: &str, before: &str, after: &str| {
+        assert_eq!(text.matches(at).count(), 1, "{at}");
+        text.replace(at, &format!("{before}{at}{after}"))
+    };
+    let mut old = insert(
+        text.into(),
+        "\n[soundboard]\n",
+        "",
+        "board_mix = 1.0\nboard_level = 1.44\nfdn_t60_lf = 0.45\nfdn_t60_hf = 0.12\n\
+         fdn_hf_hz = 8000.0\n",
+    );
+    old = insert(
+        old,
+        "[soundboard.open_plate]\n",
+        "[soundboard.early_reflections]\ndispersion = 0.6\nmix = 0.46\nhf_hz = 4400.0\n\
+         lid_scale = 1.0\n\n",
+        "",
+    );
+    old = insert(old, "[voicing.mics]\n", "", "diffuse_coherence = 2.0\n");
+    insert(old, "[voicing.strike_direction]\n", "", "share_tilt = 0.0\n")
+}
+
+/// Files and saved sessions from before the old soundboard went still open, as the
+/// instrument they were.
+#[test]
+fn a_preset_with_the_removed_soundboards_fields_plays_as_it_did() {
+    let note = [RenderEvent::new(0.0, Event::NoteOn { key: 60, vel: 90 })];
+    let presets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../presets");
+    let mut seen = 0;
+    for entry in std::fs::read_dir(presets).expect("the presets directory") {
+        let path = entry.expect("an entry").path();
+        if path.extension().is_none_or(|e| e != "toml") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("a preset");
+        let now = Preset::from_toml(&text).expect("a shipped preset loads");
+        let before = Preset::from_toml(&as_written_before(&text))
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert_eq!(before, now, "{}", path.display());
+        assert_eq!(before.to_toml(), text, "{}: saved again", path.display());
+        assert_eq!(
+            render_to_buffer(&before, &note, 0.3),
+            render_to_buffer(&now, &note, 0.3),
+            "{}",
+            path.display()
+        );
+        seen += 1;
+    }
+    assert_eq!(seen, 7);
+}
+
+#[test]
+fn what_only_the_removed_soundboard_could_play_is_refused() {
+    let before = as_written_before(&Preset::default().to_toml());
+    let plate = before.find("[soundboard.open_plate]").expect("a plate");
+    let end = plate + before[plate..].find("\n\n").expect("its end") + 2;
+    let without_plate = format!("{}{}", &before[..plate], &before[end..]);
+    for (text, says) in [
+        (without_plate, "old soundboard"),
+        (before.replace("board_mix = 1.0", "board_mix = 0.35"), "soundboard.board_mix"),
+        (before.replace("share_tilt = 0.0", "share_tilt = 0.1"), "strike_direction.share_tilt"),
+        (before.replace("fdn_hf_hz", "fdn_hz_hf"), "fdn_hz_hf"),
+        (before.replace("lid_scale", "lid_scael"), "lid_scael"),
+        (before.replace("diffuse_coherence", "diffuse_coherense"), "diffuse_coherense"),
+    ] {
+        assert_ne!(text, before);
+        let refusal = Preset::from_toml(&text).expect_err(says).to_string();
+        assert!(refusal.contains(says), "{refusal}");
+    }
+}
+
+/// `board_mix` is for measuring the strings alone and is not part of an instrument.
+#[test]
+fn a_dry_board_is_not_written_to_the_file() {
+    let mut dry = Preset::default();
+    dry.soundboard.board_mix = 0.0;
+    assert_eq!(dry.to_toml(), Preset::default().to_toml());
 }

@@ -38,7 +38,9 @@ instrument. MIT, free, open source; App Store via AUv3 planned
   `sympathetic` (`--only duplex` runs its first stage alone), `tail`, `noise`
   (`--stage mechanism` writes the four mechanism events through D531's
   plausibility gate; the default stage is the hammer's own balance),
-  `mics`, `radiation`, and the boards
+  `mics`, `level`, `retune` (the closing stages in order, then the gates in
+  `tuner/src/checks`, and a preset written only if they pass: D679-681),
+  `radiation`, and the boards
   `bench/compass/melody/chain` (each writes its own document into `renders/`),
   audits `score/brilliance/residuals/ab`. Fit loops are batched (rayon);
   reference renders and the calibration corpus are content-cached under

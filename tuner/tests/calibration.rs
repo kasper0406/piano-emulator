@@ -11,14 +11,13 @@
 //! # What is rendered
 //!
 //! Isolated notes across the compass at several velocities, through
-//! `presets/default.toml` with one change: the soundboard's **diffuse field is
-//! switched off** (`board_mix = 0`). The board's FDN is a dense comb filter with
-//! a 0.4 s reverberation time; it puts several decibels of frequency-dependent
-//! gain on every partial and rings for its own 0.4 s under each one. Inverting
+//! `presets/default.toml` with one change: the **soundboard is switched off**
+//! (`board_mix = 0`). It puts several decibels of frequency-dependent
+//! gain on every partial and rings on under each one. Inverting
 //! it is the job of stage 2's recording-chain absorber, not of any stage-1
 //! estimator, and leaving it in would make this a test of a deconvolution
 //! nobody has written. Everything else is the whole instrument: hammer,
-//! strings, unison group, dampers, sympathetic bus, body pan, output gain, DC
+//! strings, unison group, dampers, sympathetic bus, pan, output gain, DC
 //! blocker, master shelf and limiter.
 //!
 //! What survives of the master chain is measured, not assumed: it is a linear
@@ -74,9 +73,7 @@ use piano_emulator::render::{render_to_buffer, RenderEvent};
 use piano_emulator::soundboard::{pan_for_key, Soundboard};
 use piano_emulator::types::{db_to_amp, Event, BLOCK};
 
-use piano_tuner::estimate::directivity::{
-    balance_drift, pan_spread_for_drift, DirectivityConfig, DRIFT_AT_ZERO_DB, DRIFT_PER_SPREAD_DB,
-};
+use piano_tuner::estimate::directivity::{balance_drift, DirectivityConfig};
 use piano_tuner::estimate::duplex::{DuplexConfig, DUPLEX_LEVEL_OFFSET_DB};
 use piano_tuner::estimate::hammer::{
     fit_hammer, fit_velocity_map, ContactConfig, FeltParams, HammerConfig, LayerSpectrum,
@@ -136,6 +133,13 @@ fn gate_preset() -> EnginePreset {
     preset
 }
 
+/// `preset` as the engine reads it back from its file, with the board as it was.
+fn through_the_file(preset: &EnginePreset) -> EnginePreset {
+    let mut back = EnginePreset::from_toml(&preset.to_toml()).expect("a preset the engine accepts");
+    back.soundboard.board_mix = preset.soundboard.board_mix;
+    back
+}
+
 /// One isolated note, rendered through the engine and un-panned back to the
 /// mono signal the soundboard was fed. Equal-power panning splits the voice
 /// between the channels without changing what is in them, so summing the two
@@ -173,7 +177,7 @@ impl MasterChain {
     fn measure(preset: &EnginePreset) -> Self {
         assert_eq!(
             preset.soundboard.board_mix, 0.0,
-            "the chain is only a filter with the diffuse field off"
+            "the chain is only a filter with the board off"
         );
         let mut board = Soundboard::new(&preset.soundboard);
         let mut impulse = [0.0f32; BLOCK];
@@ -310,8 +314,9 @@ fn tracked(
     let mut fingerprint = corpus_base();
     fingerprint
         // The preset as the engine will read it, which is the only description
-        // of it both crates agree on.
+        // of it both crates agree on, and the one field that is not in it.
         .str(&preset.to_toml())
+        .f32(preset.soundboard.board_mix)
         .u64(u64::from(key))
         .u64(u64::from(vel))
         .f32(duration_s)
@@ -880,7 +885,7 @@ fn preset_with_b4(pairs: &[(u8, f32)]) -> EnginePreset {
     for &(key, b4) in pairs {
         preset.notes.inharmonicity_b4[key_index(key).expect("a key")] = b4;
     }
-    EnginePreset::from_toml(&preset.to_toml()).expect("a preset the engine accepts")
+    through_the_file(&preset)
 }
 
 #[test]
@@ -996,7 +1001,7 @@ fn the_bridge_splits_a_unisons_decay_rates_and_the_drift_measures_it() {
     let drift_at = |cents: f32| {
         let mut preset = gate_preset();
         preset.notes.detune_cents[index] = cents;
-        let engine = EnginePreset::from_toml(&preset.to_toml()).expect("a valid preset");
+        let engine = through_the_file(&preset);
         let analysis = analyze(&engine, KEY, 90, 10.0);
         note_spread(
             KEY,
@@ -1040,108 +1045,6 @@ fn the_bridge_splits_a_unisons_decay_rates_and_the_drift_measures_it() {
     );
 }
 
-/// The pan spread is the one parameter whose inversion is a measured constant
-/// rather than a model (`estimate::directivity`), so the constant is what this
-/// checks — on the engine, which is the instrument it was measured on.
-///
-/// Two claims, both about the finished chain rather than about the arithmetic:
-/// the drift a spread produces is a straight line through
-/// `DRIFT_AT_ZERO_DB + DRIFT_PER_SPREAD_DB * s`, and putting the measured drift
-/// back through [`pan_spread_for_drift`] returns the spread that was rendered.
-///
-/// **On the pan-pot instrument the constants were measured on, and only there.**
-/// `DECISIONS.md` 487 retired the field, no preset in this repository carries
-/// it, and the line does not transfer to the instrument they describe: through
-/// the microphone pair and the open plate of `presets/default.toml` a spread of
-/// 0.15 comes back as 0.028. So the pair, the plate and the strike direction,
-/// all newer than the constants, are taken out here (`DECISIONS.md` 604).
-#[test]
-#[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
-fn the_pan_spread_comes_back_from_the_drift_it_puts_in_the_image() {
-    // The keys `estimate::directivity`'s constants were measured over — all
-    // eight of them. This test used to drop A0 and A1 on the grounds that the
-    // spread has almost nowhere to move a note panned that far left, which is
-    // true and is exactly why they belong: they are in the line, they pull its
-    // slope down from 8.76 dB per unit to 8.00, and a gate that checks the
-    // constant on a different key set than the constant was taken on is off by
-    // that difference before anything is wrong (`DECISIONS.md` 279).
-    const KEYS: [u8; 8] = [21, 33, 45, 57, 60, 72, 84, 96];
-    let config = DirectivityConfig::default();
-    let survey = piano_tuner::survey::SurveyConfig::default();
-
-    let median_drift = |spread: f32| -> f64 {
-        // `gate_preset()` would be wrong here, and it is the whole reason this
-        // test spent two milestones passing by a thousandth: it renders at
-        // `board_mix = 0`, and the diffuse field is half of this mechanism.
-        // Measured with `forensics/src/bin/drift_line.rs`, the dry engine's drift
-        // runs 15.84 dB per unit of spread over the eight keys the constants
-        // were taken on and 12.21 over these six, against 8.00 and 8.76 with
-        // the board in the chain. Checking a constant measured on the
-        // finished chain against a chain with the board removed is checking it
-        // on a different instrument (`DECISIONS.md` 279).
-        let mut preset = EnginePreset::load(
-            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../presets/default.toml"),
-        )
-        .expect("presets/default.toml loads");
-        preset.voicing.mics = None;
-        preset.voicing.strike_direction = None;
-        preset.soundboard.open_plate = None;
-        preset.soundboard.board_mix = FDN_BOARD_MIX;
-        preset.voicing.polarization_pan_spread = spread;
-        let preset = EnginePreset::from_toml(&preset.to_toml()).expect("a valid preset");
-        let mut drifts: Vec<f64> = KEYS
-            .par_iter()
-            .filter_map(|&key| {
-                let events = [RenderEvent::new(0.0, Event::NoteOn { key, vel: 90 })];
-                let (left, right) = render_to_buffer(&preset, &events, 8.0);
-                let note_config = survey.note_config(equal_temperament(key)).ok()?;
-                balance_drift(
-                    &left,
-                    &right,
-                    equal_temperament(key),
-                    SAMPLE_RATE,
-                    &note_config,
-                    &config,
-                )
-                .ok()
-                .map(|d| d.drift_db)
-            })
-            .collect();
-        drifts.sort_by(f64::total_cmp);
-        drifts[drifts.len() / 2]
-    };
-
-    // The three spreads are independent lines of eight independent renders, so
-    // the whole 24-render grid goes to the pool at once.
-    let measured_at: Vec<f64> = [0.0f32, 0.15, 0.30]
-        .par_iter()
-        .map(|&spread| median_drift(spread))
-        .collect();
-    let zero = measured_at[0];
-    println!("drift at spread 0: {zero:.2} dB against DRIFT_AT_ZERO_DB {DRIFT_AT_ZERO_DB}");
-    assert!(
-        zero < DRIFT_AT_ZERO_DB + 1.5,
-        "an unspread instrument drifts {zero:.2} dB, which is not 'cannot move'"
-    );
-
-    for (truth, &measured) in [0.15f32, 0.30].iter().copied().zip(&measured_at[1..]) {
-        let predicted = DRIFT_AT_ZERO_DB + DRIFT_PER_SPREAD_DB * f64::from(truth);
-        let recovered = pan_spread_for_drift(measured);
-        println!(
-            "spread {truth}: drift {measured:.2} dB (line says {predicted:.2}), \
-             inverted back to {recovered:.3}"
-        );
-        assert!(
-            (measured - predicted).abs() < 1.5,
-            "the measured line has moved: {measured:.2} dB against {predicted:.2}"
-        );
-        assert!(
-            (recovered - f64::from(truth)).abs() < 0.08,
-            "a spread of {truth} came back as {recovered:.3}"
-        );
-    }
-}
-
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
 fn a_known_contact_width_comes_back_and_takes_the_felt_with_it() {
@@ -1154,7 +1057,7 @@ fn a_known_contact_width_comes_back_and_takes_the_felt_with_it() {
     const TRUTH: f32 = 0.03;
     let mut preset = gate_preset();
     preset.notes.contact_width[key_index(KEY).expect("a key")] = TRUTH;
-    let preset = EnginePreset::from_toml(&preset.to_toml()).expect("a valid preset");
+    let preset = through_the_file(&preset);
     let truth = Truth::of(&preset, KEY);
     let chain = MasterChain::measure(&preset);
     let velocities: [u8; 5] = [30, 55, 80, 100, 120];
@@ -1355,10 +1258,6 @@ fn halo_only(preset: &EnginePreset, key: u8, hold_s: f32, duration_s: f32) -> Ve
         .map(|((&l, &r), (&bl, &br))| 0.5 * ((l + r) - (bl + br)))
         .collect()
 }
-
-/// The diffuse-field mix the FDN board shipped at. The open plate ships at 1.0,
-/// which through the FDN would be a different instrument again.
-const FDN_BOARD_MIX: f32 = 0.35;
 
 /// Render length that ends half a second after a note held for one is released.
 const HALO_READ_S: f32 = 1.6;
@@ -1919,10 +1818,8 @@ fn a_known_bridge_tilt_is_the_tilt_the_engines_own_filter_realises() {
     assert!(bass < 1.5, "the treble tilt moved 200 Hz by {bass:.2} dB");
 }
 
-/// `notes.pan_spread` recovered per key from the drift it puts in the image —
-/// the per-key half of `the_pan_spread_comes_back_from_the_drift_it_puts_in_the_image`,
-/// and the reason the field exists: one global number cannot fit both ends of
-/// the compass.
+/// `notes.pan_spread` recovered per key from the drift it puts in the image. The
+/// field exists because one global number cannot fit both ends of the compass.
 ///
 /// **A known gap, and the estimator's.** `KeyDriftLine` is a line through two
 /// probes, and a key's drift is not a line in the spread any more: at C4 the
@@ -1952,11 +1849,9 @@ fn a_known_per_key_spread_comes_back_key_by_key() {
         let mut candidate = tuner_base.clone();
         candidate.voicing.polarization_pan_spread = global;
         candidate.notes.pan_spread = table.map(<[f32]>::to_vec).unwrap_or_default();
-        // Through the finished chain, board included: the diffuse field is
+        // Through the finished chain, board included: it is
         // half of this mechanism, and a two-point line measured with it removed
-        // is a line for a different instrument
-        // (`the_pan_spread_comes_back_from_the_drift_it_puts_in_the_image`,
-        // `DECISIONS.md` 279).
+        // is a line for a different instrument (`DECISIONS.md` 279).
         let engine = EnginePreset::from_toml(&candidate.to_toml()).ok()?;
         let (left, right) = render_to_buffer(
             &engine,
@@ -2031,12 +1926,6 @@ fn a_known_per_key_spread_comes_back_key_by_key() {
             "key {key}: a spread of {want} came back as {got:.3}"
         );
     }
-    // And the compass-wide inversion does not manage it: the whole point.
-    let global: Vec<f64> = measured
-        .iter()
-        .map(|&(_, d)| pan_spread_for_drift(d))
-        .collect();
-    println!("the compass-wide line would have said {global:?} against {truth:?}");
 }
 
 // ---------------------------------------- the per-partial and attack fits
@@ -2137,7 +2026,7 @@ mod per_partial {
         let truth = alternating(count, 3.0);
         preset.notes.partial_gains = vec![Vec::new(); NUM_KEYS];
         preset.notes.partial_gains[index] = truth.clone();
-        let preset = EnginePreset::from_toml(&preset.to_toml()).expect("a valid preset");
+        let preset = through_the_file(&preset);
 
         let analyses = layers(&preset, KEY, 26.0);
         let recovered = partial_gains(
@@ -2209,7 +2098,7 @@ mod per_partial {
         let measured_at = |floor: f32| -> ProbedFloor {
             let mut preset = gate_preset();
             preset.notes.comb_floor[index] = floor;
-            let preset = EnginePreset::from_toml(&preset.to_toml()).expect("a valid preset");
+            let preset = through_the_file(&preset);
             let spectra = spectra(&layers(&preset, KEY, 26.0));
             let deepest = measured_deepest(&spectra, &config)
                 .expect("a deepest partial")
@@ -2254,7 +2143,7 @@ mod per_partial {
         // pass over the identical preset.
         let mut preset = gate_preset();
         preset.notes.comb_floor[index] = TRUTH;
-        let preset = EnginePreset::from_toml(&preset.to_toml()).expect("a valid preset");
+        let preset = through_the_file(&preset);
         let measured = truth_spectra;
         let bare = EngineComb::new(
             f64::from(preset.notes.strike_position[index]),
@@ -2293,7 +2182,7 @@ mod per_partial {
         let truth: Vec<f32> = vec![1.6, 0.7, 1.0, 1.35, 0.75, 1.25, 1.0, 0.8];
         preset.notes.partial_sigma_scale = vec![Vec::new(); NUM_KEYS];
         preset.notes.partial_sigma_scale[index] = truth.clone();
-        let preset = EnginePreset::from_toml(&preset.to_toml()).expect("a valid preset");
+        let preset = through_the_file(&preset);
 
         let analyses = layers(&preset, KEY, 26.0);
         let reports: Vec<&DecayReport> = analyses.iter().map(|a| &a.decays).collect();
@@ -2375,7 +2264,7 @@ mod per_partial {
                 db: TRUTH_DB,
             }],
         };
-        let preset = EnginePreset::from_toml(&preset.to_toml()).expect("a valid preset");
+        let preset = through_the_file(&preset);
         let quiet = gate_preset();
         let config = AttackConfig::default();
 
@@ -2716,6 +2605,5 @@ fn strike_direction_of(swing_db: f64) -> piano_emulator::preset::StrikeDirection
     piano_emulator::preset::StrikeDirection {
         vh_db_at_pp: fitted.vh_db_at_pp,
         vh_db_at_ff: fitted.vh_db_at_ff,
-        share_tilt: fitted.share_tilt,
     }
 }

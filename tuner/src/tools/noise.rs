@@ -83,8 +83,9 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 
 use piano_emulator::preset::Preset;
-use piano_emulator::render::{render_to_buffer, RenderEvent};
+use piano_emulator::render::RenderEvent;
 use piano_emulator::types::Event;
+use piano_tuner::audio::Signal;
 use piano_tuner::cache;
 use piano_tuner::estimate::attack::{
     balance_reading, fit_balance, BalanceReading, BalanceVerdict,
@@ -145,53 +146,32 @@ fn with_sampler<T>(
     })
 }
 
-/// The three signals one render gives: the left channel, the right channel and
-/// the mono sum.
+/// What the balance is read on, in the order the table has it: each channel by
+/// itself, and both by their powers.
 ///
-/// **All three, because the balance is not a mono quantity** (`DECISIONS.md`
-/// 392-394). The mechanism's burst is added to the *mid* like every other
-/// source and reaches both capsules; the note's own fundamental goes through
-/// the mode-controlled lobe and does not. So the ratio of the one to the other
-/// — which is the whole of what this tool measures — is a **different number in
-/// each loudspeaker**, and the mono sum is the one place it cannot be seen.
-/// Measured on the instrument that shipped: over the soprano line's five
-/// pitches, engine minus recording read **−4.30 dB on the mono sum, +5.05 dB
-/// on the left and −2.60 on the right** — the mono reading asks for a *louder*
-/// event where the left channel asks for a much quieter one, and the listener
-/// heard the left channel.
-struct Take {
-    left: Vec<f32>,
-    right: Vec<f32>,
-    mono: Vec<f32>,
+/// **All three, because the balance is a different number in each loudspeaker**
+/// (`DECISIONS.md` 392-394). The mechanism's burst is added to the *mid* like
+/// every other source and reaches both capsules; the note's own fundamental
+/// goes through the mode-controlled lobe and does not. The level is fitted on
+/// both together, and the channels are printed beside it.
+fn views(audio: &Audio) -> [Vec<&[f32]>; 3] {
+    let c = audio.channels();
+    let (l, r) = (c[0], c[c.len() - 1]);
+    [vec![l], vec![r], c]
 }
 
-impl Take {
-    fn channel(&self, c: usize) -> &[f32] {
-        match c {
-            0 => &self.left,
-            1 => &self.right,
-            _ => &self.mono,
-        }
-    }
-
-    /// The sample-wise difference of two takes, channel by channel — which is
-    /// the event itself, through the board, the master gain and the microphone
-    /// pair. See the module header.
-    fn minus(&self, other: &Take) -> Take {
-        let sub = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(&x, &y)| x - y).collect();
-        Take {
-            left: sub(&self.left, &other.left),
-            right: sub(&self.right, &other.right),
-            mono: sub(&self.mono, &other.mono),
-        }
-    }
+/// The sample-wise difference of two takes, channel by channel — which is the
+/// event itself, through the board, the master gain and the microphone pair.
+/// See the module header.
+fn minus(a: &Audio, b: &Audio) -> Audio {
+    let sub = |(a, b): (&Vec<f32>, &Vec<f32>)| a.iter().zip(b).map(|(x, y)| x - y).collect();
+    let channels = a.channels.iter().zip(&b.channels).map(sub).collect();
+    Audio { sample_rate: a.sample_rate, channels }
 }
 
-/// The three channels the balance is read on, in the order [`Take::channel`]
-/// indexes them.
-const CHANNELS: [&str; 3] = ["L", "R", "mono"];
+const CHANNELS: [&str; 2] = ["L", "R"];
 
-fn render_engine(preset: &Preset, key: u8, vel: u8) -> Take {
+fn render_engine(preset: &Preset, key: u8, vel: u8) -> Audio {
     let events = [
         RenderEvent::new(PREROLL_S as f32, Event::NoteOn { key, vel: u16::from(vel) }),
         RenderEvent::new(
@@ -199,9 +179,7 @@ fn render_engine(preset: &Preset, key: u8, vel: u8) -> Take {
             Event::NoteOff { key, vel: 64 },
         ),
     ];
-    let (left, right) = render_to_buffer(preset, &events, RENDER_S as f32);
-    let mono = left.iter().zip(&right).map(|(&l, &r)| 0.5 * (l + r)).collect();
-    Take { left, right, mono }
+    super::render(preset, &events, RENDER_S as f32)
 }
 
 fn render_reference(
@@ -279,7 +257,7 @@ fn run_mechanism(
 /// `--stage law`: `[noise.strike] velocity_db`, fitted per channel on the
 /// register board's strike column (`DECISIONS.md` 583-585).
 ///
-/// The balance stage above reads attack *tonality* on the mono sum at five
+/// The balance stage above reads attack *tonality* on both channels at five
 /// velocities and fits a level and a slope together through 9.5 dB of scatter;
 /// its output is not spliced into the recipe. This stage moves the **slope
 /// alone**, about the nominal velocity, so the event's level at velocity 90,
@@ -293,22 +271,20 @@ fn run_mechanism(
 /// ([`piano_tuner::register::fit_law`] says why not a zero slope), found
 /// exactly by re-levelling the event (two renders per cell, as the balance
 /// stage does) rather than by a search over presets. It is re-entrant: over
-/// its own output it asks for nothing.
-fn run_law(
+/// its own output it asks for nothing. `None` where no law fits in reach.
+pub fn fit_velocity_law(
     data: &Path,
     sfz: &Path,
-    preset_path: &Path,
-    out: Option<&Path>,
-) -> Result<(), Box<dyn std::error::Error>> {
+    preset: &Preset,
+) -> Result<Option<Preset>, Box<dyn std::error::Error>> {
     use piano_tuner::register::{
         fit_law, law_cost, law_errors, law_slope, measure, measure_law, LAW_REGISTERS,
     };
     use piano_tuner::renders::EngineRenders;
-    let preset = Preset::load(preset_path)?;
     let velocities = piano_tuner::register::VELOCITIES;
     let engine_cache = EngineRenders::at_data_root(data);
-    let board = measure(&preset, sfz, &velocities, &engine_cache)?;
-    let cells = measure_law(&board, &preset, &engine_cache);
+    let board = measure(preset, sfz, &velocities, &engine_cache)?;
+    let cells = measure_law(&board, preset, &engine_cache);
     let names: Vec<&str> = LAW_REGISTERS.iter().map(|r| r.name()).collect();
     println!(
         "the strike's velocity law: {} cells over {} at velocities {:?}, engine on {}\n\
@@ -316,7 +292,7 @@ fn run_law(
         cells.len(),
         names.join(" and "),
         velocities,
-        preset_path.display(),
+        preset.name,
         preset.noise.strike.velocity_db,
         piano_emulator::preset::NOMINAL_STRIKE_VELOCITY,
     );
@@ -339,10 +315,10 @@ fn run_law(
         Ok(delta) => delta,
         Err(why) => {
             println!(
-                "\nno law fitted within ±{} dB of velocity_db ({why}): nothing written",
+                "\nno law fitted within ±{} dB of velocity_db ({why})",
                 piano_tuner::register::LAW_REACH_DB
             );
-            return Ok(());
+            return Ok(None);
         }
     };
     row("fitted", delta);
@@ -351,17 +327,10 @@ fn run_law(
         "\n  velocity_db  {:.3} -> {fitted:.3}  ({delta:+.3})",
         preset.noise.strike.velocity_db
     );
-    match out {
-        Some(path) => {
-            let mut written = preset.clone();
-            written.noise.strike.velocity_db = fitted as f32;
-            written.validate()?;
-            written.save(path)?;
-            println!("\nwrote {}", path.display());
-        }
-        None => println!("\n(no --out: nothing written)"),
-    }
-    Ok(())
+    let mut written = preset.clone();
+    written.noise.strike.velocity_db = fitted as f32;
+    written.validate()?;
+    Ok(Some(written))
 }
 
 /// Which of the three stages a run is.
@@ -462,7 +431,16 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         return run_mechanism(&sfz, &preset_path, &base, out.as_deref());
     }
     if law {
-        return run_law(&data, &sfz, &preset_path, out.as_deref());
+        let preset = Preset::load(&preset_path)?;
+        let law = fit_velocity_law(&data, &sfz, &preset)?;
+        match (law, out) {
+            (Some(written), Some(path)) => {
+                written.save(&path)?;
+                println!("\nwrote {}", path.display());
+            }
+            _ => println!("\n(nothing written)"),
+        }
+        return Ok(());
     }
     let preset = Preset::load(&preset_path)?;
     let quiet = without_strike(&preset);
@@ -517,16 +495,14 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .flat_map(|&key| VELOCITIES.iter().map(move |&vel| (key, vel)))
         .collect();
-    // Three readings per cell — left, right, mono — off **one** pair of
-    // renders. The worse of the two channels is the one that is fitted and the
-    // one that is printed; `mono` is carried beside it so the change of
-    // statistic is visible rather than asserted. See [`Take`].
+    // Three readings per cell — left, right, both — off **one** pair of
+    // renders. Both is what is fitted; see [`views`].
     let cell_readings: Vec<[BalanceReading; 3]> = cells
         .par_iter()
         .map(|&(key, vel)| -> Result<[BalanceReading; 3], piano_tuner::Error> {
             let engine = render_engine(&preset, key, vel);
             let tone = render_engine(&quiet, key, vel);
-            let burst = engine.minus(&tone);
+            let burst = minus(&engine, &tone);
             let mut cell_print = reference_key;
             cell_print.u64(u64::from(key)).u64(u64::from(vel));
             let path = reference_cache.join(format!(
@@ -536,28 +512,21 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             let reference = cache::audio(&path, || {
                 with_sampler(&sfz, |s| render_reference(s, key, vel))
             })?;
-            let reference_mono = reference.mono();
-            // The onsets are read on the mono sums of both sides, once, so
-            // that the three channels are compared over **the same window**:
-            // a per-channel onset search would move the window as well as the
-            // signal and the columns would no longer be a difference.
-            let reference_onset = note_onset(&reference_mono, SR, PREROLL_S);
-            let engine_onset = note_onset(&engine.mono, SR, PREROLL_S);
-            let reference_channel = |c: usize| -> Vec<f32> {
-                match (c, reference.channel_count()) {
-                    (_, 0..=1) => reference_mono.clone(),
-                    (2, _) => reference_mono.clone(),
-                    (c, _) => reference.channels[c].clone(),
-                }
-            };
+            // The onset of each side is found once, so that the three readings
+            // are over **the same window**: a per-channel onset search would
+            // move the window as well as the signal and the columns would no
+            // longer be a difference.
+            let reference_onset = note_onset(&reference, SR, PREROLL_S);
+            let engine_onset = note_onset(&engine, SR, PREROLL_S);
+            let (reference, tone, burst) = (views(&reference), views(&tone), views(&burst));
             Ok(std::array::from_fn(|c| {
                 balance_reading(
                     key,
                     vel,
-                    &reference_channel(c),
+                    &reference[c],
                     reference_onset,
-                    tone.channel(c),
-                    burst.channel(c),
+                    &tone[c],
+                    &burst[c],
                     engine_onset,
                     SR,
                 )
@@ -579,15 +548,11 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // **The correction is fitted on the mono sum, and the channels are
-    // reported beside it.** The event is added to the *mid* like every other
-    // source, so how loud it is, is a mono quantity and a level fitted to one
-    // loudspeaker would put the fold-down wrong by the same amount. What the
-    // channels are for is the *spread*: if the two disagree, the number the
-    // level is fitted to is not the number a listener hears, and the repair is
-    // upstream in `soundboard::MIC_MODAL_DIFFUSION` rather than here
-    // (`DECISIONS.md` 393). This tool's job is to make that visible on every
-    // run, which is what it could not do while it folded down first.
+    // The correction is fitted on both channels together and the channels are
+    // reported beside it. What they are for is the *spread*: if the two
+    // disagree, the number the level is fitted to is not the number a listener
+    // hears, and the repair is upstream in `soundboard::MIC_MODAL_DIFFUSION`
+    // rather than here (`DECISIONS.md` 393).
     let readings: Vec<BalanceReading> = cell_readings.iter().map(|c| c[2]).collect();
 
     println!(
@@ -631,17 +596,13 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let (imbalance, imbalance_abs) = column(&|r| r.engine_db - r.reference_db);
     let (tone_only, tone_only_abs) = column(&|r| r.tone_db - r.reference_db);
     println!(
-        "\nengine minus reference on the mono sum: median {imbalance:+.2} dB, mean |·| \
+        "\nengine minus reference, both channels: median {imbalance:+.2} dB, mean |·| \
          {imbalance_abs:.2} dB over {} notes",
         readings.len()
     );
     {
-        // The spread the fold-down hides: per cell, how far the worse
-        // loudspeaker is from the recording, and how far the two are from each
-        // other. On the instrument `DECISIONS.md` 392 opened on, the mono sum
-        // read -4.30 dB over the soprano line's pitches while the left channel
-        // read +5.05 and the right -2.60 — the fold-down asked for a *louder*
-        // event where the left channel asked for a much quieter one.
+        // The spread one number per note hides: how far the worse loudspeaker is
+        // from the recording, and how far the two are from each other.
         let column = |pick: &dyn Fn(&[BalanceReading; 3]) -> f64| -> (f64, f64) {
             let mut v: Vec<f64> = cell_readings.iter().map(pick).filter(|x| x.is_finite()).collect();
             v.sort_by(f64::total_cmp);
@@ -666,7 +627,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         println!(
             "  and how far the two loudspeakers are from *each other*: engine median \
              {split_median:.2} dB, worst {split_max:.2}; the recording's own {ref_split_median:.2} \
-             and {ref_split_max:.2} — this is the number the mono sum cannot carry, and the \
+             and {ref_split_max:.2} — the \
              engine's must sit inside the recording's"
         );
     }

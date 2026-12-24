@@ -25,6 +25,7 @@
 //! has needed it, and it would cost half again the only expensive step in the
 //! pipeline.
 
+use crate::audio::Signal;
 use crate::error::{Error, Result};
 use crate::estimate::decay::{fit_decays, DecayConfig, DecayReport};
 use crate::estimate::inharmonic::{fit_inharmonic, InharmonicConfig, InharmonicFit};
@@ -99,9 +100,9 @@ impl NoteAnalysis {
     }
 }
 
-/// Runs the whole per-note analysis on one mono signal.
+/// Runs the whole per-note analysis on one signal.
 pub fn analyze_note(
-    signal: &[f32],
+    signal: &(impl Signal + ?Sized),
     sample_rate: f64,
     seed: InharmonicModel,
     config: &NoteConfig,
@@ -144,7 +145,7 @@ pub fn analyze_trajectories(
 
 /// Tracks the note, refining the seed from the partials it finds.
 pub fn track_refined(
-    signal: &[f32],
+    signal: &(impl Signal + ?Sized),
     sample_rate: f64,
     seed: InharmonicModel,
     config: &NoteConfig,

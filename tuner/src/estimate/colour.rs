@@ -51,6 +51,8 @@
 
 use rustfft::{num_complex::Complex64, FftPlanner};
 
+use crate::audio::Signal;
+
 /// The octaves a key's partials are grouped into, in hertz: 1-2, 2-4, 4-8 and
 /// 8-16 kHz. The three upper ones are where the error was found and the lowest
 /// is where the correction has to stop moving energy *to*; nothing below 1 kHz
@@ -117,31 +119,30 @@ pub fn partial_groups(partial_hz: &[f64]) -> [Vec<usize>; BANDS] {
 /// under [`TOTAL_FLOOR_HZ`], so every share is a part of the total it is read
 /// against.
 pub fn partial_shares_db(
-    signal: &[f32],
+    signal: &(impl Signal + ?Sized),
     partial_hz: &[f64],
     f0: f64,
     sample_rate: f64,
 ) -> Vec<f64> {
     let n = ((WINDOW_S * sample_rate) as usize).min(FFT_LEN);
-    if f0 <= 0.0 || signal.len() < n || n < 2 {
+    if f0 <= 0.0 || signal.frames() < n || n < 2 {
         return Vec::new();
     }
-    let mut buf: Vec<Complex64> = (0..FFT_LEN)
-        .map(|i| {
-            if i < n {
-                let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (n - 1) as f64).cos();
-                Complex64::new(w * f64::from(signal[i]), 0.0)
-            } else {
-                Complex64::new(0.0, 0.0)
-            }
-        })
-        .collect();
-    FftPlanner::<f64>::new()
-        .plan_fft_forward(FFT_LEN)
-        .process(&mut buf);
-    let bin_hz = sample_rate / FFT_LEN as f64;
+    let fft = FftPlanner::<f64>::new().plan_fft_forward(FFT_LEN);
     let half = FFT_LEN / 2;
-    let power: Vec<f64> = buf[..=half].iter().map(Complex64::norm_sqr).collect();
+    let mut power = vec![0.0f64; half + 1];
+    for channel in signal.channels() {
+        let mut buf = vec![Complex64::new(0.0, 0.0); FFT_LEN];
+        for (i, (slot, &x)) in buf.iter_mut().zip(&channel[..n]).enumerate() {
+            let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (n - 1) as f64).cos();
+            slot.re = w * f64::from(x);
+        }
+        fft.process(&mut buf);
+        for (p, bin) in power.iter_mut().zip(&buf) {
+            *p += bin.norm_sqr();
+        }
+    }
+    let bin_hz = sample_rate / FFT_LEN as f64;
     let floor_bin = (TOTAL_FLOOR_HZ / bin_hz).ceil() as usize;
     let total: f64 = power[floor_bin.min(half)..].iter().sum();
     if total <= 0.0 || !total.is_finite() {

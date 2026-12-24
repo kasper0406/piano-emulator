@@ -1,6 +1,6 @@
 //! The sounding path, pinned on any platform.
 //!
-//! Two eight-second renders are held to a committed description of themselves:
+//! An eight-second render is held to a committed description of itself:
 //! octave-band levels over time for left, right and their difference, and a few
 //! short excerpts of the samples. A hash of the samples cannot do this job: the
 //! construction evaluates `exp`, `sin` and `powf` through the platform's libm,
@@ -8,7 +8,7 @@
 //! hash is only ever right on the machine it was taken on (`DECISIONS.md` 601).
 //!
 //! **A failure means a change reached the sound.** Decide whether it was meant.
-//! If it was, regenerate both files in the same commit and say what moved:
+//! If it was, regenerate the file in the same commit and say what moved:
 //!
 //! ```sh
 //! PIANO_REGENERATE_REFERENCE=1 cargo test --release -p piano-emulator --test render_reference
@@ -244,34 +244,6 @@ fn the_sounding_path_is_what_it_was() {
     check("sounding.txt", &describe(&Preset::default()));
 }
 
-/// Clearing `[soundboard.open_plate]` selects the FDN, body-mode and
-/// early-reflection chain, which must go on rendering what it did at `0f86fc5`,
-/// with that commit's damper anchors.
-#[test]
-fn the_legacy_soundboard_path_is_what_it_was() {
-    let mut legacy = Preset::default();
-    legacy.soundboard.open_plate = None;
-    legacy.soundboard.board_mix = 0.35;
-    let anchors = [
-        (0.0f32, 0.82f32),
-        ((60.0 - 21.0) / 87.0, 0.52),
-        ((84.0 - 21.0) / 87.0, 0.36),
-        (1.0, 0.26),
-    ];
-    for (idx, slot) in legacy.notes.damper_sigma.iter_mut().enumerate() {
-        let p = idx as f32 / 87.0;
-        let t60 = anchors
-            .windows(2)
-            .find_map(|w| {
-                let ((x0, y0), (x1, y1)) = (w[0], w[1]);
-                (p >= x0 && p <= x1).then(|| y0 + (p - x0) / (x1 - x0) * (y1 - y0))
-            })
-            .unwrap_or(0.26);
-        *slot = 6.91 / t60;
-    }
-    check("legacy.txt", &describe(&legacy));
-}
-
 /// ... and the description is fine enough to see changes nobody would hear.
 #[test]
 fn a_small_change_to_the_instrument_does_not_match_the_reference() {
@@ -289,7 +261,7 @@ fn a_small_change_to_the_instrument_does_not_match_the_reference() {
         ("10 % of felt hysteresis", changed(&|p| p.hammer.felt_hysteresis *= 1.1)),
         (
             "2 % of stereo width",
-            changed(&|p| p.soundboard.open_plate.as_mut().unwrap().stereo_width *= 1.02),
+            changed(&|p| p.soundboard.open_plate.stereo_width *= 1.02),
         ),
     ] {
         let differences = now.differences(&reference);

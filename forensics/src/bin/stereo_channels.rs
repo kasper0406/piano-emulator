@@ -28,7 +28,6 @@ use rustfft::FftPlanner;
 const SFZ: &str = "data/salamander/SalamanderGrandPiano-V3+20200602.sfz";
 const DATA: &str = "data/salamander";
 const SPEED_OF_SOUND: f64 = 343.0;
-const MIC_DIFFUSE_POLE_K: f64 = 0.426_63;
 /// `soundboard::MIC_MODAL_HIGH_Q` and `MIC_MODAL_LOW_Q`, copied because they
 /// are private to the engine. Eighth-order Butterworth highpass as four
 /// sections, fourth-order lowpass as two: the twelve poles of the lobe.
@@ -136,12 +135,9 @@ fn analytic(preset: &Preset) {
     };
     println!("== 1. the pair's per-channel transfer function, from the code ==\n");
     println!(
-        "spacing {:.4} m  height {:.3} m  span {:.2} m  width {:.4}  diffuse {:.4}",
-        mics.spacing_m, mics.height_m, mics.span_m, mics.width, mics.diffuse_coherence
+        "spacing {:.4} m  height {:.3} m  span {:.2} m  width {:.4}",
+        mics.spacing_m, mics.height_m, mics.span_m, mics.width
     );
-    let pole = MIC_DIFFUSE_POLE_K * SPEED_OF_SOUND / f64::from(mics.spacing_m)
-        * f64::from(mics.diffuse_coherence);
-    println!("board-field diffuse corner {pole:.0} Hz");
     if let Some(m) = mics.modal {
         // Scanned rather than read off `lift`, because `B` is complex: the
         // deepest a channel goes is where `|B|` is closest to **one** and
@@ -295,7 +291,7 @@ fn reference_key(key: u8) -> Result<Audio, Box<dyn std::error::Error>> {
             },
         )];
         let rendered = sampler.render(&events, RENDER_S + 0.2)?;
-        let mono = rendered.mono();
+        let mono = rendered.fold_down();
         let onset = piano_tuner::detect_onset(&mono, f64::from(SAMPLE_RATE));
         let skip = (onset * f64::from(SAMPLE_RATE)).round() as usize;
         let frames = (RENDER_S * f64::from(SAMPLE_RATE)) as usize;
@@ -649,7 +645,7 @@ fn phrase(preset: &Preset) -> Result<(), Box<dyn std::error::Error>> {
     );
     let mut brightness: Vec<(&str, f64, f64, f64, f64)> = Vec::new();
     for (name, audio) in &takes {
-        let pm = power_spectrum(&audio.mono());
+        let pm = power_spectrum(&audio.fold_down());
         let anchor = band_db(&pm, 20.0, 20000.0);
         let mut chan_powers: Vec<Vec<f64>> = Vec::new();
         for (chan, i) in [("L", 0usize), ("R", 1usize)] {
@@ -779,7 +775,7 @@ fn noise(preset: &Preset) -> Result<(), Box<dyn std::error::Error>> {
         let ntt = |s: &[f32]| {
             piano_tuner::estimate::attack::noise_to_tone_db(s, 0.0, f64::from(SAMPLE_RATE))
         };
-        let rm = reference.mono();
+        let rm = reference.fold_down();
         println!(
             "{:<5} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2}",
             melody::note_name(key),
@@ -825,7 +821,7 @@ fn strike_on_the_line(preset: &Preset) -> Result<(), Box<dyn std::error::Error>>
         let mut out = [0.0f64; 3];
         for (i, chan) in [0usize, 1, 2].iter().enumerate() {
             let (sa, sb): (Vec<f32>, Vec<f32>) = if *chan == 2 {
-                (a.mono(), b.mono())
+                (a.fold_down(), b.fold_down())
             } else {
                 (a.channels[*chan].clone(), b.channels[*chan].clone())
             };
@@ -858,7 +854,7 @@ fn strike_on_the_line(preset: &Preset) -> Result<(), Box<dyn std::error::Error>>
         let mut tone_ch = vec![vec![0.0f64; 0]; 3];
         for chan in 0..3usize {
             let (sa, sb): (Vec<f32>, Vec<f32>) = if chan == 2 {
-                (a.mono(), b.mono())
+                (a.fold_down(), b.fold_down())
             } else {
                 (a.channels[chan].clone(), b.channels[chan].clone())
             };
@@ -1077,14 +1073,14 @@ fn line_levels(preset: &Preset) -> Result<(), Box<dyn std::error::Error>> {
                 let signal: Vec<f32> = match chan {
                     "L" => audio.channels[0].clone(),
                     "R" => audio.channels[1].clone(),
-                    "mono" => audio.mono(),
+                    "mono" => audio.fold_down(),
                     _ => audio.channels[0]
                         .iter()
                         .zip(&audio.channels[1])
                         .map(|(a, b)| (a * a + b * b).sqrt())
                         .collect(),
                 };
-                let detect = audio.mono();
+                let detect = audio.fold_down();
                 let mut per: Vec<(u8, Vec<f64>)> = Vec::new();
                 for note in notes.iter().filter(|n| n.measurable()) {
                     let strike = melody::note_onset(&detect, sr, note.onset_s);
@@ -1233,12 +1229,12 @@ fn melody_channels(preset: &Preset) -> Result<(), Box<dyn std::error::Error>> {
         let takes: Vec<(&str, Vec<NoteTexture>)> = vec![
             ("ref L", per(&reference.channels[0])),
             ("ref R", per(&reference.channels[1])),
-            ("ref mono", per(&reference.mono())),
+            ("ref mono", per(&reference.fold_down())),
             ("eng L", per(&engine.channels[0])),
             ("eng R", per(&engine.channels[1])),
-            ("eng mono", per(&engine.mono())),
+            ("eng mono", per(&engine.fold_down())),
             ("pan L", per(&pan.channels[0])),
-            ("pan mono", per(&pan.mono())),
+            ("pan mono", per(&pan.fold_down())),
         ];
         println!("--- {} window ---", window.name());
         println!("per-key medians, and each key's DEPARTURE from the line's own trend");

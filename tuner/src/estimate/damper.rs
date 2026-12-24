@@ -45,7 +45,9 @@
 //! and a high band of the same recording — so the decision is taken from data
 //! rather than by default; the per-key table carries the compass either way.
 
+use crate::audio::Signal;
 use crate::numeric::weighted_least_squares;
+use crate::tracker::rms_envelope;
 
 /// Decibels the tail is followed over. Twenty is what `DECISIONS.md` 183
 /// measured on both sides, and it is as far as a release recording reliably goes
@@ -91,18 +93,18 @@ impl Default for DamperConfig {
 /// `None` where it never gets there — a recording shorter than its own tail has
 /// not measured one, and reading the end of the file as the answer would make
 /// every long release look identical.
-pub fn tail_decay_s(signal: &[f32], sample_rate: f64, config: &DamperConfig) -> Option<f64> {
-    if signal.is_empty() || sample_rate <= 0.0 {
+pub fn tail_decay_s(
+    signal: &(impl Signal + ?Sized),
+    sample_rate: f64,
+    config: &DamperConfig,
+) -> Option<f64> {
+    let frames = signal.frames();
+    if frames == 0 || sample_rate <= 0.0 {
         return None;
     }
     let block = ((config.block_s * sample_rate) as usize).max(1);
-    let skip = ((config.skip_s.max(0.0) * sample_rate) as usize).min(signal.len());
-    let envelope: Vec<f64> = signal[skip..]
-        .chunks(block)
-        .map(|chunk| (chunk.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>()
-            / chunk.len() as f64)
-            .sqrt())
-        .collect();
+    let skip = ((config.skip_s.max(0.0) * sample_rate) as usize).min(frames);
+    let envelope = rms_envelope(&signal.span(skip, frames), block);
     let (peak_block, &peak) = envelope
         .iter()
         .enumerate()
@@ -123,17 +125,19 @@ pub fn tail_decay_s(signal: &[f32], sample_rate: f64, config: &DamperConfig) -> 
 /// harder than a high one, so a tail whose high band outlasts its low band by
 /// more than the anchors say is a tail asking for them to move.
 pub fn band_release(
-    signal: &[f32],
+    signal: &(impl Signal + ?Sized),
     sample_rate: f64,
     f0_hz: f64,
     config: &DamperConfig,
 ) -> Option<(f64, f64)> {
     let split = (f0_hz * config.band_split).clamp(20.0, 0.45 * sample_rate);
-    let low = one_pole(signal, sample_rate, split, false);
-    let high = one_pole(signal, sample_rate, split, true);
+    let band = |high: bool| -> Vec<Vec<f32>> {
+        let channels = signal.channels();
+        channels.iter().map(|c| one_pole(c, sample_rate, split, high)).collect()
+    };
     Some((
-        tail_decay_s(&low, sample_rate, config)?,
-        tail_decay_s(&high, sample_rate, config)?,
+        tail_decay_s(&band(false), sample_rate, config)?,
+        tail_decay_s(&band(true), sample_rate, config)?,
     ))
 }
 

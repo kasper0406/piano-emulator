@@ -50,6 +50,7 @@
 //! to call a dead top octave an eternal one. A partial inside its own floor
 //! measures **nothing** here, and nothing is what is written for it.
 
+use crate::audio::Signal;
 use crate::estimate::brilliance::{HF1, HF2};
 use crate::estimate::texture::LogLine;
 use crate::stft::{Stft, StftConfig};
@@ -163,7 +164,7 @@ pub fn window_for(f0_hz: f64, sample_rate: f64) -> usize {
 /// part of the signal; [`fit_tail_to`] only ever measures differences and a floor,
 /// both of which are blind to that offset.
 pub fn partial_envelopes(
-    mono: &[f32],
+    signal: &(impl Signal + ?Sized),
     partial_hz: &[f64],
     f0_hz: f64,
     sample_rate: f64,
@@ -186,7 +187,7 @@ pub fn partial_envelopes(
         })
         .collect();
     let mut out: Vec<Vec<f64>> = vec![Vec::new(); partial_hz.len()];
-    stft.for_each_frame(mono, sample_rate, |_, magnitude| {
+    stft.for_each_frame(signal, sample_rate, |_, magnitude| {
         for (slot, bin) in out.iter_mut().zip(&index) {
             let Some(bin) = *bin else { continue };
             slot.push(20.0 * f64::from(magnitude[bin]).max(1e-30).log10());

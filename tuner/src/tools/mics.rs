@@ -20,10 +20,10 @@
 //! |---|---|---|---|
 //! | `geometry` | `spacing_m`, `span_m` (`height_m` held) | the recording's own two channels | a TDOA inversion — [`estimate::mics`] |
 //! | `profile` | none — it prints | the recording's own two channels | the sixth-octave interchannel curve, engine beside recording beside the recording's second take |
-//! | `coherence` | `width`, `diffuse_coherence` | engine renders against the same recordings | a two-parameter search on `realism::stereo_columns` |
+//! | `coherence` | `width` | engine renders against the same recordings | a one-parameter search on `realism::stereo_columns` |
 //! | `modal` | `[voicing.mics.modal]`'s two edges and its lift | the same | a coarse grid then the same search |
-//! | `band` | the two edges, the lift, `width` and `diffuse_coherence` | the same | `modal`'s grid and search over all five at once |
-//! | `place` | `spacing_m`, `span_m`, `width`, `diffuse_coherence` | the same | the geometry again, after the band is settled, under the constrained objective (`DECISIONS.md` 459) |
+//! | `band` | the two edges, the lift and `width` | the same | `modal`'s grid and search over all four at once |
+//! | `place` | `spacing_m`, `span_m`, `width` | the same | the geometry again, after the band is settled, under the constrained objective (`DECISIONS.md` 459) |
 //! | `unison` | `[voicing.mics.unison_field]`'s `depth`, `tilt` and `lo_hz` | the recorded keys' **drifting** per-partial side (`realism::partial_drift`) | a coarse grid then Nelder-Mead, with the melody board's image columns and the recording's per-partial level-difference spread as hard constraints; **only run when named** (`DECISIONS.md` 548) |
 //!
 //! `band` is what to run: since `DECISIONS.md` 379 the mode-controlled term is
@@ -43,15 +43,14 @@
 //!
 //! The split is the model's, not a convenience. The geometry is **when** the
 //! two capsules hear a source and nothing else: move the pair and every
-//! interchannel delay moves with it, whatever the board is doing. `width` and
-//! `diffuse_coherence` are **how much** of the resulting difference reaches the
-//! output — a gain on the direct difference and a corner frequency on the
-//! board's — and neither moves a delay. So the first stage can be inverted from
-//! the recording alone, in closed physical terms, with no engine in the loop at
-//! all; and the second cannot, because how coherent the engine's two channels
-//! end up is a property of the whole chain (how much of the sound arrives
-//! through the diffuse path, what the polarization spread is doing, where the
-//! duplex sits) and this crate would have to mirror all of it to predict.
+//! interchannel delay moves with it, whatever the board is doing. `width` is
+//! **how much** of the resulting difference reaches the output, and moves no
+//! delay. So the first stage can be inverted from the recording alone, in closed
+//! physical terms, with no engine in the loop at all; and the second cannot,
+//! because how coherent the engine's two channels end up is a property of the
+//! whole chain (how much of the sound arrives through the diffuse path, what the
+//! polarization spread is doing, where the duplex sits) and this crate would
+//! have to mirror all of it to predict.
 //! `estimate::directivity`'s header makes the same argument about the same
 //! boundary, and this tool is where it is acted on twice.
 //!
@@ -149,9 +148,9 @@ const SEARCH_STEP: f64 = 0.5;
 /// instrument rather than anything about the recording, and a search with no
 /// such floor walks a flat direction to whichever bound it is pointed at —
 /// which is exactly what the first run of this fit did with
-/// `diffuse_coherence`, riding it from 5.0 to the ceiling for a total gain of
-/// 0.08 bars spread over twenty accepted steps. A fitted preset should not
-/// carry a number at its rail unless the rail is what the material asked for.
+/// `diffuse_coherence` (removed since, `DECISIONS.md` 675), riding it from 5.0
+/// to the ceiling for a total gain of 0.08 bars spread over twenty accepted
+/// steps. A fitted preset should not carry a number at its rail unless the rail is what the material asked for.
 const SEARCH_EPSILON: f64 = 0.02;
 
 /// Fraction of a band's bar the objective stops pushing at.
@@ -285,9 +284,8 @@ fn render_engine(preset: &Preset, key: u8, velocity: u8) -> Audio {
 }
 
 /// The recording of one key at one velocity, trimmed to its own onset and
-/// cached exactly as `tuner/tests/stereo.rs` caches it — same fingerprint, so
-/// the tool and the gate share one set of files on disk and can never be
-/// measuring two different trims of the same take.
+/// cached. The onset is found on both channels; `tuner/tests/stereo.rs` finds
+/// it on their mean, up to 3 ms from here, and keeps its own files.
 fn render_reference(
     data: &std::path::Path,
     sfz: &std::path::Path,
@@ -296,7 +294,7 @@ fn render_reference(
 ) -> Result<Audio, piano_tuner::Error> {
     let mut print = cache::Fingerprint::new();
     print
-        .str("tests/stereo/reference")
+        .str("stereo/reference/rms-onset")
         .u64(u64::from(SAMPLER_VERSION))
         .file(sfz)?
         .u64(u64::from(SAMPLE_RATE))
@@ -314,8 +312,7 @@ fn render_reference(
             SamplerEvent::NoteOn { key, vel: velocity },
         )];
         let rendered = sampler.render(&events, RENDER_S + 0.2)?;
-        let mono = rendered.mono();
-        let onset = piano_tuner::detect_onset(&mono, f64::from(SAMPLE_RATE));
+        let onset = piano_tuner::detect_onset(&rendered, f64::from(SAMPLE_RATE));
         let skip = (onset * f64::from(SAMPLE_RATE)).round() as usize;
         let frames = (RENDER_S * f64::from(SAMPLE_RATE)) as usize;
         let channels: Vec<Vec<f32>> = rendered
@@ -391,12 +388,47 @@ struct Row {
 // The driver
 // ---------------------------------------------------------------------------
 
+/// The microphone pair `--set` names, a point source.
+///
+/// Five, six, eight and nine numbers are what it took while the fifth was
+/// `diffuse_coherence` (`DECISIONS.md` 675). They are refused rather than read as
+/// something else, which is why the source extent has an option of its own.
+fn voicing_from(text: &str) -> Result<MicVoicing, Box<dyn std::error::Error>> {
+    let n = text
+        .split(',')
+        .map(|f| f.trim().parse::<f32>())
+        .collect::<Result<Vec<f32>, _>>()?;
+    let (&[spacing_m, height_m, span_m, width], modal) = match n.len() {
+        4 | 7 => (n[..4].try_into().expect("four numbers"), &n[4..]),
+        _ => {
+            return Err("--set takes spacing,height,span,width and optionally modal \
+                        lo_hz,hi_hz,lift; the source extent is --set-extent"
+                .into())
+        }
+    };
+    Ok(MicVoicing {
+        spacing_m,
+        height_m,
+        span_m,
+        width,
+        source_extent_m: 0.0,
+        position_coloration: 0.0,
+        modal: (!modal.is_empty()).then(|| ModalBand {
+            lo_hz: modal[0],
+            hi_hz: modal[1],
+            lift: modal[2],
+        }),
+        unison_field: None,
+    })
+}
+
 pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut positional: Vec<String> = Vec::new();
     let mut out: Option<PathBuf> = None;
     let mut stages: Vec<String> = Vec::new();
     let mut holdout = true;
     let mut set: Option<MicVoicing> = None;
+    let mut extent: Option<f32> = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -404,42 +436,16 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             "--stage" => stages.push(args.next().ok_or("--stage needs a name")?),
             "--no-holdout" => holdout = false,
             "--set" => {
-                let text = args.next().ok_or("--set needs five comma-separated numbers")?;
-                let n: Vec<f32> = text
-                    .split(',')
-                    .map(|f| f.trim().parse::<f32>())
-                    .collect::<Result<Vec<f32>, _>>()?;
-                // Five is the geometry and the two trims; six adds the source
-                // extent (`DECISIONS.md` 468); either may be followed by the
-                // band's three numbers.
-                let (head, extent) = match n.len() {
-                    5 | 8 => (5, 0.0),
-                    6 | 9 => (6, n[5]),
-                    _ => {
-                        return Err("--set takes spacing,height,span,width,coherence, \
-                                    optionally source_extent_m, and optionally modal \
-                                    lo_hz,hi_hz,lift"
-                            .into())
-                    }
-                };
-                set = Some(MicVoicing {
-                    spacing_m: n[0],
-                    height_m: n[1],
-                    span_m: n[2],
-                    width: n[3],
-                    diffuse_coherence: n[4],
-                    source_extent_m: extent,
-                    position_coloration: 0.0,
-                    modal: (n.len() > head).then(|| ModalBand {
-                        lo_hz: n[head],
-                        hi_hz: n[head + 1],
-                        lift: n[head + 2],
-                    }),
-                    unison_field: None,
-                });
+                set = Some(voicing_from(&args.next().ok_or("--set needs a list of numbers")?)?);
+            }
+            "--set-extent" => {
+                extent = Some(args.next().ok_or("--set-extent needs metres")?.parse::<f32>()?);
             }
             _ => positional.push(arg),
         }
+    }
+    if let Some(metres) = extent {
+        set.as_mut().ok_or("--set-extent goes with --set")?.source_extent_m = metres;
     }
     let data = PathBuf::from(
         positional
@@ -729,8 +735,8 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     // ---- stage 2: how much of the difference reaches the output -----------
     //
     // Two searches, and the pair of them is the report. `coherence` holds the
-    // geometry at the delays the recording measured and moves only the two
-    // trims; `image` lets the geometry move as well, on the render score
+    // geometry at the delays the recording measured and moves only the
+    // trim; `image` lets the geometry move as well, on the render score
     // alone. What separates them is `DECISIONS.md` 357 in numbers: how much of
     // the recording's band-by-band coherence a pair placed where the delays
     // say it is can reproduce, against how much a pair placed anywhere can.
@@ -739,7 +745,6 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         height_m: geometry.height_m as f32,
         span_m: geometry.span_m as f32,
         width: base.voicing.mics.map_or(1.0, |m| m.width),
-        diffuse_coherence: base.voicing.mics.map_or(1.0, |m| m.diffuse_coherence),
         source_extent_m: base.voicing.mics.map_or(0.0, |m| m.source_extent_m),
         position_coloration: base.voicing.mics.map_or(0.0, |m| m.position_coloration),
         modal: base.voicing.mics.and_then(|m| m.modal),
@@ -754,7 +759,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut trimmed = None;
     if wants("coherence") {
-        println!("\ncoherence: width and diffuse_coherence, geometry held at the measured delays");
+        println!("\ncoherence: width, geometry held at the measured delays");
         let fit = search(
             &base,
             &rows,
@@ -769,7 +774,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         voicing = fit;
     }
     if wants("image") {
-        println!("\nimage: all four, on the render score alone");
+        println!("\nimage: spacing, span and width, on the render score alone");
         let from_measured = search(
             &base,
             &rows,
@@ -871,7 +876,7 @@ from the shipped values: {value:.3}"
         let knobs = if joint { BAND_KNOBS } else { MODAL_KNOBS };
         if joint {
             println!(
-                "\nband: the board's mode-controlled band and the two trims together, \
+                "\nband: the board's mode-controlled band and the width together, \
 geometry held"
             );
         } else {
@@ -976,13 +981,13 @@ rather than at its own optimum {:.1}-{:.1} Hz x{:.3})",
         let scored = batch(&[voicing, placed], &objective);
         println!(
             "  as the band stage left it: spacing {:.4} span {:.4} width {:.4} \
-coherence {:.4} -> {:.3} bars out",
-            voicing.spacing_m, voicing.span_m, voicing.width, voicing.diffuse_coherence, scored[0]
+-> {:.3} bars out",
+            voicing.spacing_m, voicing.span_m, voicing.width, scored[0]
         );
         println!(
             "  after moving the pair:     spacing {:.4} span {:.4} width {:.4} \
-coherence {:.4} -> {:.3} bars out",
-            placed.spacing_m, placed.span_m, placed.width, placed.diffuse_coherence, scored[1]
+-> {:.3} bars out",
+            placed.spacing_m, placed.span_m, placed.width, scored[1]
         );
         if scored[1] < scored[0] {
             voicing = placed;
@@ -1093,7 +1098,6 @@ geometry held, {free:.3} with it free"
     println!("  height_m          {:.4}   (held: readme.txt)", voicing.height_m);
     println!("  span_m            {:.4}", voicing.span_m);
     println!("  width             {:.4}", voicing.width);
-    println!("  diffuse_coherence {:.4}", voicing.diffuse_coherence);
     println!(
         "  source_extent_m   {:.4}{}",
         voicing.source_extent_m,
@@ -1104,7 +1108,7 @@ geometry held, {free:.3} with it free"
         }
     );
     match voicing.modal {
-        None => println!("  [modal]           absent — the diffuse coherence alone"),
+        None => println!("  [modal]           absent"),
         Some(b) => println!(
             "  [modal] lo_hz {:.1}  hi_hz {:.1}  lift {:.4}",
             b.lo_hz, b.hi_hz, b.lift
@@ -1654,7 +1658,7 @@ fn unison_report(
 /// One field of `[voicing.mics]`, with the engine's own bounds on it.
 ///
 /// The bounds are `soundboard::MAX_MIC_SPACING_M`, `MIC_HEIGHT_M`, `MIC_SPAN_M`,
-/// `MIC_WIDTH` and `MIC_DIFFUSE_COHERENCE`, pulled in a hair so that a fitted
+/// and `MIC_WIDTH`, pulled in a hair so that a fitted
 /// preset is strictly inside what `Preset::validate` accepts rather than on its
 /// edge — a value written at the rail reads as a fit that wanted to keep going,
 /// and this way it is one.
@@ -1663,7 +1667,6 @@ enum Knob {
     Spacing,
     Span,
     Width,
-    Coherence,
     /// The mode-controlled band's bottom edge, `[voicing.mics.modal].lo_hz`.
     ModalLo,
     /// Its top edge.
@@ -1674,11 +1677,11 @@ enum Knob {
     SourceExtent,
 }
 
-/// The trims: what a pair does with its difference, not where it is.
-const TRIM_KNOBS: &[Knob] = &[Knob::Width, Knob::Coherence];
+/// The trim: what a pair does with its difference, not where it is.
+const TRIM_KNOBS: &[Knob] = &[Knob::Width];
 
 /// Everything but the height, which `data/salamander/readme.txt` states.
-const IMAGE_KNOBS: &[Knob] = &[Knob::Spacing, Knob::Span, Knob::Width, Knob::Coherence];
+const IMAGE_KNOBS: &[Knob] = &[Knob::Spacing, Knob::Span, Knob::Width];
 
 /// Where the extent stage starts when the preset it is given describes a point
 /// source, metres.
@@ -1713,7 +1716,7 @@ const EXTENT_KNOBS: &[Knob] = &[Knob::SourceExtent];
 /// four-parameter coherence fit did when it walked the spacing to 0.66 m.
 const MODAL_KNOBS: &[Knob] = &[Knob::ModalLo, Knob::ModalHi, Knob::ModalLift];
 
-/// The band **and** the two trims, moved together.
+/// The band **and** the trim, moved together.
 ///
 /// The `coherence` and `modal` stages were separable while the lobe was a gain
 /// on the board's *difference*: `width` scaled the direct difference, the
@@ -1731,7 +1734,6 @@ const MODAL_KNOBS: &[Knob] = &[Knob::ModalLo, Knob::ModalHi, Knob::ModalLift];
 /// nothing else.
 const BAND_KNOBS: &[Knob] = &[
     Knob::Width,
-    Knob::Coherence,
     Knob::ModalLo,
     Knob::ModalHi,
     Knob::ModalLift,
@@ -1750,7 +1752,6 @@ impl Knob {
             // printed point. Nothing here clamps: a candidate above it would be
             // a preset `Preset::validate` refuses.
             Knob::Width => (0.05, 0.3),
-            Knob::Coherence => (0.26, 7.9),
             // The engine bounds the edges at 40 Hz and 2 kHz; the search is
             // held inside the range the profile actually resolves — above the
             // lowest recorded fundamental and below the band where every
@@ -1832,7 +1833,6 @@ impl Knob {
             Knob::Spacing => v.spacing_m,
             Knob::Span => v.span_m,
             Knob::Width => v.width,
-            Knob::Coherence => v.diffuse_coherence,
             Knob::ModalLo => v.modal.map_or(f32::NAN, |b| b.lo_hz),
             Knob::ModalHi => v.modal.map_or(f32::NAN, |b| b.hi_hz),
             Knob::ModalLift => v.modal.map_or(f32::NAN, |b| b.lift),
@@ -1847,7 +1847,6 @@ impl Knob {
             Knob::Spacing => v.spacing_m = value,
             Knob::Span => v.span_m = value,
             Knob::Width => v.width = value,
-            Knob::Coherence => v.diffuse_coherence = value,
             Knob::ModalLo => {
                 if let Some(b) = &mut v.modal {
                     // The engine rejects a crossed band, so the search may not
@@ -2040,7 +2039,7 @@ impl Feasible {
 }
 
 /// A total order on a candidate, used only to break ties deterministically.
-fn key_of(v: MicVoicing) -> [f32; 8] {
+fn key_of(v: MicVoicing) -> [f32; 7] {
     let b = v.modal.unwrap_or(ModalBand {
         lo_hz: 0.0,
         hi_hz: 0.0,
@@ -2051,7 +2050,6 @@ fn key_of(v: MicVoicing) -> [f32; 8] {
         v.height_m,
         v.span_m,
         v.width,
-        v.diffuse_coherence,
         b.lo_hz,
         b.hi_hz,
         b.lift,
@@ -2133,9 +2131,9 @@ fn modal_channel_band(c: &ChannelColumn) -> bool {
 /// approached.
 ///
 /// So it is evaluated, on **the same constrained objective** the banded point
-/// was chosen with, and with its own two trims refitted first: `width` and
-/// `diffuse_coherence` are fitted *together* with the band since item 379
-/// (`BAND_KNOBS` says why), so holding the banded point's trims on a bandless
+/// was chosen with, and with its own trim refitted first: `width` is fitted
+/// *together* with the band since item 379 (`BAND_KNOBS` says why), so holding
+/// the banded point's trim on a bandless
 /// pair would be scoring an instrument nobody would ship. Whichever of the two
 /// scores lower is what this stage returns, and both scores are printed, which
 /// is the frontier this comparison is worth quoting from.
@@ -2166,9 +2164,8 @@ fn choose_band_or_none(
     let (with, without) = (scored[0], scored[1]);
     let describe = |v: MicVoicing, score: f64| {
         format!(
-            "width {:.4} x coherence {:.4}, {} -> {score:.3} bars out",
+            "width {:.4}, {} -> {score:.3} bars out",
             v.width,
-            v.diffuse_coherence,
             v.modal.map_or_else(
                 || "no [modal] band".to_string(),
                 |b| format!("{:.1}-{:.1} Hz x{:.4}", b.lo_hz, b.hi_hz, b.lift)
@@ -2311,18 +2308,10 @@ fn search(
     // point a whole third of a semitone away — 205-245 Hz x3.80 — scores
     // **20.37** and takes the notes' gate from one red to none. A fit that
     // leaves a better point that close to the one it reports has not finished.
-    // `diffuse_coherence` only drives the legacy FDN taps; omit it when the
-    // preset renders through the open-plate radiator so the search never
-    // spends evaluations on an inactive axis.
-    let active_free: Vec<Knob> = free
-        .iter()
-        .copied()
-        .filter(|&k| !(preset.soundboard.open_plate.is_some() && k == Knob::Coherence))
-        .collect();
     for round in 0..SEARCH_ROUNDS {
         let before = score;
-        compass(&objective, &mut best, &mut score, &active_free);
-        polish(&objective, &mut best, &mut score, &active_free);
+        compass(&objective, &mut best, &mut score, free);
+        polish(&objective, &mut best, &mut score, free);
         println!("  round {}: {score:.3} bars out", round + 1);
         if before - score <= SEARCH_EPSILON {
             break;
@@ -2375,12 +2364,11 @@ fn compass(
             step *= 0.5;
         }
         println!(
-            "  step {step:.4}: spacing {:.3} span {:.3} width {:.3} coherence {:.3} \
+            "  step {step:.4}: spacing {:.3} span {:.3} width {:.3} \
 extent {:.3} modal {} -> {score:.3} bars out ({evaluations} sets rendered)",
             best.spacing_m,
             best.span_m,
             best.width,
-            best.diffuse_coherence,
             best.source_extent_m,
             best.modal.map_or_else(
                 || "absent".to_string(),
@@ -2425,12 +2413,11 @@ fn polish(
     let polished = voicing_at(&minimum.point);
     let value = objective(polished);
     println!(
-        "  polish: spacing {:.3} span {:.3} width {:.3} coherence {:.3} modal {} \
+        "  polish: spacing {:.3} span {:.3} width {:.3} modal {} \
 -> {value:.3} bars out ({} more sets rendered)",
         polished.spacing_m,
         polished.span_m,
         polished.width,
-        polished.diffuse_coherence,
         polished.modal.map_or_else(
             || "absent".to_string(),
             |b| format!("{:.0}-{:.0} Hz x{:.3}", b.lo_hz, b.hi_hz, b.lift)
@@ -2995,4 +2982,25 @@ fn held_out_rows(
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_refuses_the_lists_that_had_a_coherence() {
+        let bare = voicing_from("0.36, 0.24, 1.45, 0.28").unwrap();
+        assert_eq!((bare.spacing_m, bare.width, bare.modal), (0.36, 0.28, None));
+        let band = voicing_from("0.36,0.24,1.45,0.28,190,330,0.9").unwrap().modal.unwrap();
+        assert_eq!((band.lo_hz, band.hi_hz, band.lift), (190.0, 330.0, 0.9));
+        for old in [
+            "0.36,0.24,1.45,0.28,2.0",
+            "0.36,0.24,1.45,0.28,2.0,0.2",
+            "0.36,0.24,1.45,0.28,2.0,190,330,0.9",
+            "0.36,0.24,1.45,0.28,2.0,0.2,190,330,0.9",
+        ] {
+            assert!(voicing_from(old).is_err(), "{old}");
+        }
+    }
 }

@@ -43,7 +43,7 @@ A plugin must run at the host's rate. AUv3, CLAP and VST3 all *let* you refuse o
 **(a) Runtime-parameterized rate.** `SAMPLE_RATE` appears in ~50 places across six DSP modules. Almost all of them are coefficient computation at construction time or in the damper update, so the hot loops do not change; but the work is not mechanical:
 
 - `MAX_PARTIAL_RATIO * SAMPLE_RATE` decides how many partials a string gets. At 96 kHz every note above ~C6 gains partials above 21.6 kHz — inaudible, costly, and a change in bridge force and therefore in level. The cap would have to become an absolute frequency (~20 kHz) at every rate, which is a voicing change at 48 kHz too unless it is set exactly where 0.45·48000 already puts it.
-- `soundboard::FDN_DELAYS` is eight mutually prime *sample* counts; they would have to be re-primed per rate, and `BOARD_LEVEL` (decision 43) re-measured, and the FDN T60 test re-derived.
+- The soundboard's impulse response is synthesized at 48 kHz (`open_plate.rs`) and its partition sizes are *sample* counts; its length, delays, loudness normalisation and tests would all have to be re-derived per rate.
 - The hammer integrates its contact ODE at `1/(SAMPLE_RATE * 8)` against an agraffe reflection quantised to that grid, with a passivity guarantee asserted over the whole key × velocity plane (decision 29). `MAX_PULSE_SAMPLES = 960` is 20 ms at 48 kHz and 10 ms at 96 kHz.
 - Every calibrated constant — `OUTPUT_GAIN`, `CULL_AMPLITUDE`, `bridge_gain_for`, the master shelf — was measured at 48 kHz, and the whole acceptance suite asserts numbers measured there. The tuner's self-calibration gate (decision 83) renders through the engine and would need the same treatment.
 

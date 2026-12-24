@@ -81,7 +81,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     for &key in &keys {
         let hz = partial_hz(&base, key);
-        let engine = Row::of(&render(&base, key).mono(), &hz);
+        let engine = Row::of(&render(&base, key).fold_down(), &hz);
         let reference = match reference_mono(&mut sampler, key) {
             Ok(mono) => Some(Row::of(&mono, &hz)),
             Err(e) => {
@@ -167,7 +167,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for (name, edit) in &ablations {
             let mut preset = base.clone();
             edit(&mut preset);
-            let mono = render(&preset, key).mono();
+            let mono = render(&preset, key).fold_down();
             let row = Row::of(&mono, &hz);
             println!(
                 "  {:<18} {:>7.2} {:>7.2} {:>+7.2} | {}",
@@ -342,7 +342,7 @@ fn reference_mono(sampler: &mut Sampler, key: u8) -> Result<Vec<f32>, piano_tune
         },
     )];
     let rendered = sampler.render(&events, RENDER_S + 0.3)?;
-    let mono = rendered.mono();
+    let mono = rendered.fold_down();
     let onset = piano_tuner::detect_onset(&mono, f64::from(SAMPLE_RATE));
     let skip = ((onset * f64::from(SAMPLE_RATE)).round() as usize).min(mono.len());
     Ok(mono[skip..].to_vec())

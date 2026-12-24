@@ -38,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (label, path) in [("engine", &engine), ("reference", &reference)] {
         let audio = audio::load(path)?;
         let sr = f64::from(audio.sample_rate);
-        let mono = audio.mono();
+        let mono = audio.fold_down();
         println!("\n{label}  {path}   ({:.2} s)", audio.duration_s());
         println!(
             "  #  key   grid s |{}",
@@ -76,7 +76,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (label, path) in [("engine", &engine), ("reference", &reference)] {
         let audio = audio::load(path)?;
         let sr = f64::from(audio.sample_rate);
-        let mono = audio.mono();
+        let mono = audio.fold_down();
         let mut keys: Vec<u8> = notes.iter().filter(|n| n.measurable()).map(|n| n.key).collect();
         keys.sort_unstable();
         keys.dedup();

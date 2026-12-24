@@ -49,9 +49,8 @@ fn a_single_note_sounds_at_a_sane_level_and_decays() {
     ];
     let (l, _r) = render_to_buffer(&preset(), &events, 3.0);
 
-    // One channel of a centre-panned note through the L1-normalised passive
-    // dispersion + early-reflection stage, ~5-6 dB below the mono peak the
-    // gain staging in `types::OUTPUT_GAIN` is calibrated against.
+    // One channel of a centre-panned note through the soundboard, ~5-6 dB below
+    // the mono peak the gain staging in `types::OUTPUT_GAIN` is calibrated against.
     let attack = peak(window(&l, 0.0, 0.5));
     assert!(
         (0.018..=1.0).contains(&attack),
@@ -206,8 +205,7 @@ fn partial_level_db(signal: &[f32], f: f32, from_s: f32, to_s: f32) -> f32 {
 #[test]
 fn spreading_the_polarizations_makes_a_held_notes_balance_drift() {
     // Measured on the fundamental: it is the partial with the most left of it
-    // two seconds in, so the board's own diffuse field — which is decorrelated
-    // between the channels and drifts a little by itself — is furthest down.
+    // two seconds in, so what the board adds of its own is furthest down.
     let drift = |key: u8, spread: f32| -> f32 {
         let mut preset = Preset::default();
         preset.voicing.mics = None;

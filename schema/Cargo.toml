@@ -7,3 +7,4 @@ description = "Shared preset wire schema types, defaults, and scalar bounds for 
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+toml = "0.8"

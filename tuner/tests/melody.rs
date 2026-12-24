@@ -74,19 +74,16 @@
 //! the same way `tests/reference_cache.rs` does.
 
 use std::f64::consts::PI;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use piano_emulator::preset::Preset;
-use piano_emulator::render::{render_to_buffer, RenderEvent};
-use piano_tuner::audio::Audio;
-use piano_tuner::cache;
+use piano_tuner::checks::melody::{render_reference, score};
 use piano_tuner::estimate::melody::{
-    self, Column, LineNote, NoteTexture, Window, SPREAD_BEFORE_D487, WIDTH_BEFORE_D485,
+    self, Column, LineNote, Window, SPREAD_BEFORE_D487, WIDTH_BEFORE_D485,
 };
 use piano_tuner::estimate::shaping::ShapingConfig;
 use piano_tuner::realism::{Phrase, RecordedKeys, VelocityLayers};
-use piano_tuner::sampler::{engine_events, Sampler, SAMPLER_VERSION};
 use piano_tuner::{SampleLibrary, SAMPLE_RATE};
 
 fn repo() -> PathBuf {
@@ -147,7 +144,7 @@ fn with_the_mechanism_before_the_refit(mut preset: Preset) -> Preset {
 ///
 /// The three numbers are `melody::M17_MODAL_BAND`, kept beside the metric they
 /// convict rather than hand-written into a fixture file, exactly as
-/// `STRIKE_REFIT_LEVEL_DB` is. The geometry, `width` and `diffuse_coherence`
+/// `STRIKE_REFIT_LEVEL_DB` is. The geometry and `width`
 /// are the shipping preset's, so a column that moves here moves for one reason.
 fn with_the_lobe_before_the_refit(mut preset: Preset) -> Preset {
     let mics = preset
@@ -219,115 +216,6 @@ fn with_recorded_normaliser_shift(mut preset: Preset, scale_low: bool, scale_hig
         preset.notes.partial_sigma_scale[i] = shifted;
     }
     preset
-}
-
-fn render_engine(preset: &Preset, phrase: &Phrase) -> Audio {
-    let events: Vec<RenderEvent> = engine_events::to_render_events(&phrase.events);
-    let (left, right) = render_to_buffer(preset, &events, phrase.duration_s as f32);
-    Audio::new(SAMPLE_RATE, vec![left, right]).expect("the engine renders stereo")
-}
-
-/// The recordings playing the same line, cached to disk the way every other
-/// reference render in this repository is: it is a function of the sampler, the
-/// library and the phrase, none of which move when the engine does.
-fn render_reference(
-    sfz: &Path,
-    phrase: &Phrase,
-    name: &str,
-    events: &[piano_tuner::TimedEvent],
-) -> Audio {
-    let mut key = cache::Fingerprint::new();
-    key.str("tests/melody/reference")
-        .u64(u64::from(SAMPLER_VERSION))
-        .file(sfz)
-        .expect("the sfz is readable")
-        .u64(u64::from(SAMPLE_RATE))
-        .str(phrase.name)
-        .str(name)
-        .f64(phrase.duration_s);
-    let dir = cache::reference_dir(&repo().join("data/salamander"));
-    let path = dir.join(format!("melody-{}-{name}-{}.wav", phrase.name, key.hex()));
-    let rendered = cache::audio(&path, || {
-        let mut sampler = Sampler::new(sfz)?;
-        sampler.render(events, phrase.duration_s)
-    })
-    .expect("the reference line renders");
-    melody::align_reference(&rendered, phrase.events[0].time_s)
-}
-
-/// One phrase measured through all three players, in one window.
-fn measure_phrase(
-    preset: &Preset,
-    sfz: &Path,
-    layers: &VelocityLayers,
-    phrase: &Phrase,
-    notes: &[LineNote],
-    window: Window,
-) -> (melody::Lines, Vec<NoteTexture>, Vec<NoteTexture>) {
-    let sr = f64::from(SAMPLE_RATE);
-    let partial_hz = |key: u8| -> Vec<f64> {
-        let params = preset.string_params(key);
-        (1..=piano_tuner::series::PARTIALS)
-            .map(|k| f64::from(params.partial_freq(k)))
-            .collect()
-    };
-    let engine = render_engine(preset, phrase);
-    let reference = render_reference(sfz, phrase, "reference", &phrase.events);
-    let alt = render_reference(sfz, phrase, "alt-layer", &layers.shift(&phrase.events));
-    let engine_notes = melody::measure_line(&engine, sr, notes, &partial_hz, window);
-    let reference_notes = melody::measure_line(&reference, sr, notes, &partial_hz, window);
-    let layer_notes = melody::measure_line(&alt, sr, notes, &partial_hz, window);
-    (
-        melody::Lines::new(
-            melody::per_key(&engine_notes),
-            melody::per_key(&reference_notes),
-            melody::per_key(&layer_notes),
-        ),
-        engine_notes,
-        reference_notes,
-    )
-}
-
-/// Every column of the gate for one preset: three evenness metrics in two windows,
-/// and the two balances — `strike` and `channel` — in the window that contains
-/// them.
-fn score(preset: &Preset, sfz: &Path) -> (Vec<Column>, Vec<NoteTexture>, Vec<NoteTexture>) {
-    let library = SampleLibrary::from_sfz(sfz).expect("the library reads");
-    let layers = VelocityLayers::from_library(&library).expect("the library has velocity layers");
-    let recorded = RecordedKeys::from_library(&library).expect("the library records keys");
-    let ladder_keys = melody::ladder_keys(&recorded, &melody::line_keys());
-
-    let mut columns = Vec::new();
-    let mut head_engine = Vec::new();
-    let mut head_reference = Vec::new();
-    for window in [Window::Head, Window::Tail] {
-        let line_phrase = melody::line_for(window);
-        let line_notes = melody::line_notes_for(window);
-        let ladder_phrase = melody::ladder(&ladder_keys, window);
-        let ladder_notes = melody::ladder_notes(&ladder_keys, window);
-        let (line, engine_notes, reference_notes) = measure_phrase(
-            preset,
-            sfz,
-            &layers,
-            &line_phrase,
-            &line_notes,
-            window,
-        );
-        let (population, _, _) = measure_phrase(
-            preset,
-            sfz,
-            &layers,
-            &ladder_phrase,
-            &ladder_notes,
-            window,
-        );
-        columns.extend(melody::compare(window, &line, &population, &recorded));
-        if window == Window::Head {
-            head_engine = engine_notes;
-            head_reference = reference_notes;
-        }
-    }
-    (columns, head_engine, head_reference)
 }
 
 // ---------------------------------------------------------------------------
@@ -663,8 +551,8 @@ fn no_note_of_the_line_arrives_from_two_places_at_once() {
 ///
 /// A gate nobody has seen fail is not a gate. The material is whatever preset
 /// ships with `[voicing.mics.modal]` replaced by `melody::M17_MODAL_BAND` and
-/// **nothing else moved** — same geometry, same `width`, same
-/// `diffuse_coherence` — so a column that moves here has moved for one reason.
+/// **nothing else moved** — same geometry, same
+/// `width` — so a column that moves here has moved for one reason.
 /// It asserts the **sign** as well as the size, because which loudspeaker the
 /// tune walks into is the whole attribution: the lobe is `L = m(1 + B)`,
 /// `R = m(1 − B)`, and over 174-456 Hz `Re B > 0`, so it is not a widener but a
@@ -957,42 +845,10 @@ fn the_comb_gate_fails_on_an_instrument_whose_polarization_spread_alternates_in_
     // renders, which is what item 467 measured.
     let with = column(&columns, "comb", Window::Head);
     let without = column(&flat_columns, "comb", Window::Head);
-    // **Two stereo-path checks at the shipped `mics.width <= 0.3` rail**:
-    // 1. On the matched pre-`open_plate_v1` legacy stereo path (`open_plate = None`,
-    //    `board_mix = 0.35`, `shelf_gain_db = -4.0`), item 485's width rail alone
-    //    kept the retired spread inside `comb`'s bars — preserving the historical
-    //    finding on the stereo path it was measured on.
-    // 2. On the shipped `open_plate` radiator (holding the plate fixed at the
-    //    shipped `mics.width = 0.3`), restoring alternating polarization pan spread
-    //    actively breaks `comb` (`!op_with_spread.pass`) and worsens both slope
-    //    error and swing relative to the shipped flat instrument, showing item
-    //    487's retirement of alternating pan spread is load-bearing on OpenPlate.
-    let legacy_with_spread = {
-        let mut p = shipped_preset();
-        p.soundboard.open_plate = None;
-        p.soundboard.board_mix = 0.35;
-        p.soundboard.shelf_gain_db = -4.0;
-        p.voicing.polarization_pan_spread = SPREAD_BEFORE_D487;
-        p.notes.pan_spread.clear();
-        p.validate()
-            .expect("the legacy stereo fixture with retired spread is legal");
-        let (c, _, _) = score(&p, &sfz);
-        column(&c, "comb", Window::Head).clone()
-    };
-    println!(
-        "legacy stereo path at width rail with retired spread: slope error {:.3} of {:.3}, \
-         swing {:.2} of {:.2} — {}",
-        legacy_with_spread.slope_error,
-        legacy_with_spread.slope_bar,
-        legacy_with_spread.swing,
-        legacy_with_spread.swing_bar,
-        if legacy_with_spread.pass { "inside" } else { "outside" },
-    );
-    assert!(
-        legacy_with_spread.pass,
-        "on the matched legacy stereo path, the width rail of item 485 does not suppress \
-         the spread's own image after all"
-    );
+    // **And at the shipped `mics.width <= 0.3` rail**: with the pair the preset ships,
+    // restoring the alternating polarization pan spread breaks `comb`
+    // (`!op_with_spread.pass`) and worsens both slope error and swing relative to the
+    // shipped flat instrument, so item 487's retirement of it is load-bearing.
     let op_flat = shipped()
         .map(|cs| column(cs, "comb", Window::Head).clone())
         .expect("shipped melody board scored");

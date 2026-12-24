@@ -24,7 +24,7 @@
 //!                          |
 //!                          +-- Burst x2: the sustain pedal's tray, centred
 //!                          |
-//!                          +-- Soundboard: pan, body, FDN, master -> stereo
+//!                          +-- Soundboard: pan, open plate, body, master -> stereo
 //! ```
 //!
 //! Every tuning number the instrument uses comes from a [`Preset`], loaded from

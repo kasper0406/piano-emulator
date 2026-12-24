@@ -253,7 +253,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 let reference_audio =
                     cache::audio(&path, || with_sampler(&sfz, |s| render_reference(s, key)))?;
                 let (reference, reference_spectrum) =
-                    Metrics::measure(&reference_audio.mono(), &partial_hz, None);
+                    Metrics::measure(&reference_audio.fold_down(), &partial_hz, None);
                 // `match` is the one metric of the seven that scores the engine
                 // against *the recording of this key*, and two keys in three have
                 // no recording of their own: what the player answers with there is
@@ -263,7 +263,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 // `transposed — unscored` (`DECISIONS.md` 328).
                 let recorded = sampled.contains(&key);
                 let (mut engine, _) = Metrics::measure(
-                    &engine_audio.mono(),
+                    &engine_audio.fold_down(),
                     &partial_hz,
                     recorded.then_some(&reference_spectrum),
                 );
@@ -410,7 +410,7 @@ fn render_reference(sampler: &mut Sampler, key: u8) -> Result<Audio, piano_tuner
         SamplerEvent::NoteOn { key, vel: VELOCITY },
     )];
     let rendered = sampler.render(&events, RENDER_S + 0.2)?;
-    let mono = rendered.mono();
+    let mono = rendered.fold_down();
     let onset = piano_tuner::detect_onset(&mono, f64::from(SAMPLE_RATE));
     let skip = (onset * f64::from(SAMPLE_RATE)).round() as usize;
     let frames = (RENDER_S * f64::from(SAMPLE_RATE)) as usize;
@@ -729,8 +729,8 @@ fn detail_report(
     let sr = f64::from(SAMPLE_RATE);
     let lo = (SPECTRUM_WINDOW.0 * sr) as usize;
     let hi = (SPECTRUM_WINDOW.1 * sr) as usize;
-    let e_mono = engine.mono();
-    let r_mono = reference.mono();
+    let e_mono = engine.fold_down();
+    let r_mono = reference.fold_down();
     let e_spec = Series::measure(&e_mono[lo..hi.min(e_mono.len())], partial_hz, sr);
     let r_spec = Series::measure(&r_mono[lo..hi.min(r_mono.len())], partial_hz, sr);
     let (e_lev, r_lev) = (&e_spec.levels_db, &r_spec.levels_db);

@@ -318,7 +318,7 @@ fn measure_key(
     for (label, file, caption) in RUNGS {
         let path = dir.join(format!("{file}.wav"));
         let clip = audio::load_wav(&path)?;
-        let mono: Vec<f64> = clip.mono().iter().map(|&x| f64::from(x)).collect();
+        let mono: Vec<f64> = clip.fold_down().iter().map(|&x| f64::from(x)).collect();
         rungs.push(measure_rung(
             label,
             caption,

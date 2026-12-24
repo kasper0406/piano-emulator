@@ -1,4 +1,4 @@
-//! Where each note sits between the ears, over the compass of every shipped preset.
+//! Where each note sits between the ears, over the compass of a preset.
 //!
 //! Three cues are read where the ear uses them: the lag of the fine structure at
 //! 300-1400 Hz, the lag of the envelope at 2-8 kHz, and level. The yardsticks are
@@ -6,17 +6,20 @@
 //! (`DECISIONS.md` 620).
 
 use piano_emulator::render::{render_to_buffer, RenderEvent};
-use piano_emulator::types::{Event, SAMPLE_RATE};
+use piano_emulator::types::{Event, PedalEvent, SAMPLE_RATE};
 use piano_emulator::Preset;
 use rustfft::{num_complex::Complex64, FftPlanner};
-use std::path::PathBuf;
 
 /// The first half second of each note is read, zero-padded.
-const READ: usize = SAMPLE_RATE as usize / 2;
+pub const READ: usize = SAMPLE_RATE as usize / 2;
 const N: usize = 65_536;
 /// Longest lag looked for, frames (1 ms).
 const REACH: usize = 48;
 const FIRST_KEY: u8 = 28;
+/// How far side over mid may step between keys, dB: the recordings' own.
+const SIDE_STEP_DB: f64 = 7.3;
+/// The keys it is read on.
+pub const SIDE_KEYS: std::ops::RangeInclusive<u8> = 52..=108;
 /// Sixth-octave bands from 300 Hz, where the phase between the ears is read.
 const PHASE_BANDS: usize = 13;
 
@@ -103,21 +106,26 @@ fn read(l: &[f32], r: &[f32]) -> Note {
         fft(&mut x, true);
         band(x.iter().take(READ).map(|v| v.norm()), 20.0, 400.0)
     });
+    Note {
+        lag_us: lag_us(&fine_l, &fine_r),
+        envelope_lag_us: lag_us(&env_l, &env_r),
+        side_db: side_db(l, r),
+        fine_side: side_over_mid(&fine_l, &fine_r),
+        treble_side,
+        treble_ild_db,
+        cross: cross(&fine_l, &fine_r),
+    }
+}
+
+/// Side over mid of the whole of a note's first half second.
+pub fn side_db(l: &[f32], r: &[f32]) -> f64 {
     let sum = |sign: f32| -> f64 {
         l.iter()
             .zip(r)
             .map(|(a, b)| f64::from(a + sign * b).powi(2))
             .sum()
     };
-    Note {
-        lag_us: lag_us(&fine_l, &fine_r),
-        envelope_lag_us: lag_us(&env_l, &env_r),
-        side_db: 10.0 * (sum(-1.0) / sum(1.0)).log10(),
-        fine_side: side_over_mid(&fine_l, &fine_r),
-        treble_side,
-        treble_ild_db,
-        cross: cross(&fine_l, &fine_r),
-    }
+    10.0 * (sum(-1.0) / sum(1.0)).log10()
 }
 
 /// Every key from E1 to C8 on its own, one second apart.
@@ -174,89 +182,75 @@ fn trend(vals: &[f64]) -> f64 {
     12.0 * xy / xx
 }
 
-#[test]
-fn neither_ear_leads_over_the_compass_on_any_shipped_preset() {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../presets");
-    let mut paths: Vec<_> = std::fs::read_dir(dir)
-        .expect("presets directory")
-        .map(|e| e.expect("directory entry").path())
-        .filter(|p| p.extension().is_some_and(|x| x == "toml"))
-        .collect();
-    paths.sort();
-    assert_eq!(paths.len(), 7, "shipped preset count changed");
-
-    let faults: Vec<String> = std::thread::scope(|scope| {
-        let jobs: Vec<_> = paths
-            .iter()
-            .map(|path| scope.spawn(|| faults(path)))
-            .collect();
-        jobs.into_iter().flat_map(|j| j.join().unwrap()).collect()
-    });
-    assert!(faults.is_empty(), "{}", faults.join("\n"));
-}
-
-/// A melody stays in one place: a minor third moves the balance of the ears by no more than
-/// 2 dB rms and 6 dB, G3 to C6. The three presets it was agreed on are read together; each
-/// one's own figure is printed (`DECISIONS.md` 485, 620).
-#[test]
-fn a_tune_does_not_move_between_the_ears() {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../presets");
-    let rms = |x: &[f64]| (x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64).sqrt();
-    let steps: Vec<f64> = ["default", "salamander-c5", "concert-grand-d"]
+/// The balance of the ears over a tune's keys and what a minor third moves it by,
+/// dB, G3 to C6.
+pub fn tune_steps_db(preset: &Preset) -> Vec<f64> {
+    let level: Vec<f64> = line(preset, 55..=84, 70)
         .iter()
-        .flat_map(|name| {
-            let preset = Preset::load(&dir.join(format!("{name}.toml"))).expect("shipped preset");
-            let level: Vec<f64> = line(&preset, 55..=84, 70)
-                .iter()
-                .map(|ears| {
-                    let [l, r] = ears
-                        .each_ref()
-                        .map(|x| x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>());
-                    10.0 * (l / r).log10()
-                })
-                .collect();
-            let steps: Vec<f64> = level.windows(4).map(|w| w[3] - w[0]).collect();
-            println!("{name:18} {:.2} dB rms", rms(&steps));
-            steps
+        .map(|ears| {
+            let [l, r] = ears
+                .each_ref()
+                .map(|x| x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>());
+            10.0 * (l / r).log10()
         })
         .collect();
-    let rms = rms(&steps);
-    let worst = steps.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-    println!("a minor third moves the balance by {rms:.2} dB rms, {worst:.1} at most");
-    assert!(rms <= 2.0, "{rms:.2} dB rms");
-    assert!(worst <= 6.0, "{worst:.1} dB");
+    level.windows(4).map(|w| w[3] - w[0]).collect()
 }
 
-fn faults(path: &std::path::Path) -> Vec<String> {
-    let preset = Preset::load(path).expect("shipped preset loads");
-    let notes = compass(&preset);
+/// The three presets a tune's steps were agreed on, read together.
+pub const TUNE_TRIO: [&str; 3] = ["default", "salamander-c5", "concert-grand-d"];
+
+/// A melody stays in one place: a minor third moves the balance of the ears by no more than
+/// 2 dB rms and 6 dB (`DECISIONS.md` 485, 620). `steps` are [`TUNE_TRIO`]'s, together.
+pub fn tune_faults(steps: &[f64]) -> Vec<String> {
+    let rms = rms(steps);
+    let worst = steps.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let mut faults = Vec::new();
+    if !(rms <= 2.0) {
+        faults.push(format!("a minor third moves the balance by {rms:.2} dB rms, bar 2.0"));
+    }
+    if !(worst <= 6.0) {
+        faults.push(format!("a minor third moves the balance by {worst:.1} dB, bar 6.0"));
+    }
+    faults
+}
+
+pub fn rms(x: &[f64]) -> f64 {
+    (x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64).sqrt()
+}
+
+/// Side over mid of every key from E3 to C8, dB, in key order.
+pub fn sides_db(preset: &Preset) -> Vec<f64> {
+    line(preset, SIDE_KEYS, 80).iter().map(|[l, r]| side_db(l, r)).collect()
+}
+
+/// Side over mid steps by no more than the bar over a minor third and over a semitone.
+pub fn side_step_faults(sides_db: &[f64]) -> Vec<String> {
+    [(3, "a minor third"), (1, "a semitone")]
+        .into_iter()
+        .map(|(semitones, what)| (step(sides_db, semitones), what))
+        .filter(|(db, _)| !(*db <= SIDE_STEP_DB))
+        .map(|(db, what)| format!("side over mid steps {db:.1} dB over {what}, bar {SIDE_STEP_DB}"))
+        .collect()
+}
+
+pub fn faults(name: &str, preset: &Preset) -> Vec<String> {
+    let notes = compass(preset);
     // The same instrument with no side in the plate: the pair and the pan law alone.
     let mut narrow = preset.clone();
-    narrow
-        .soundboard
-        .open_plate
-        .as_mut()
-        .expect("open plate")
-        .stereo_width = 0.0;
+    narrow.soundboard.open_plate.stereo_width = 0.0;
     let narrow = compass(&narrow);
 
     let from = |key: u8| usize::from(key - FIRST_KEY);
     // Above E6 no partial is left in the band the lag is read in.
     let lags: Vec<f64> = notes[..=from(88)].iter().map(|n| n.lag_us).collect();
-    let widths: Vec<f64> = notes[from(52)..].iter().map(|n| n.side_db).collect();
+    let widths: Vec<f64> = notes[from(*SIDE_KEYS.start())..].iter().map(|n| n.side_db).collect();
     let treble = from(72)..;
     let envelope = percentile(notes[treble.clone()].iter().map(|n| n.envelope_lag_us), 50);
     let ild = |notes: &[Note]| percentile(notes.iter().map(|n| n.treble_ild_db), 50).abs();
     let past_the_pan = (ild(&notes[treble.clone()]) - ild(&narrow[treble])).max(0.0);
     // The side the plate itself adds, as a share of what its `stereo_width` stands for.
-    let width = f64::from(
-        preset
-            .soundboard
-            .open_plate
-            .as_ref()
-            .expect("open plate")
-            .stereo_width,
-    );
+    let width = f64::from(preset.soundboard.open_plate.stereo_width);
     let added = |keys: std::ops::RangeInclusive<usize>, side: fn(&Note) -> f64| {
         let median = |notes: &[Note]| percentile(notes[keys.clone()].iter().map(side), 50);
         (median(&notes) - median(&narrow)) / width.powi(2)
@@ -271,11 +265,10 @@ fn faults(path: &std::path::Path) -> Vec<String> {
         .collect();
     let most = |sign: f64| phases.iter().map(|p| sign * p).fold(f64::MIN, f64::max);
 
-    let name = path.file_stem().unwrap().to_string_lossy();
     let mut faults = Vec::new();
     let mut check = |what: &str, value: f64, bar: f64| {
         println!("{name:18} {what:50} {value:+7.2} (bar {bar})");
-        if value.abs() > bar {
+        if !(value.abs() <= bar) {
             faults.push(format!("{name}: {what} {value:+.2}, bar {bar}"));
         }
     };
@@ -295,16 +288,15 @@ fn faults(path: &std::path::Path) -> Vec<String> {
         past_the_pan,
         0.5,
     );
-    // The recordings: 7.3.
     check(
         "side-over-mid step over a minor third, dB",
         step(&widths, 3),
-        7.3,
+        SIDE_STEP_DB,
     );
     check(
         "side-over-mid step over a semitone, dB",
         step(&widths, 1),
-        7.3,
+        SIDE_STEP_DB,
     );
     // Taking the side away centres every key too. The old plate added 0.6-0.9 and
     // 0.9-1.0; its one-signed side, cut until the median lag passes, falls short.
@@ -328,5 +320,123 @@ fn faults(path: &std::path::Path) -> Vec<String> {
         );
     }
     println!("{name:18} phase by band, deg {phases:.0?}");
+    faults
+}
+
+/// Which preset is to read wider than which.
+pub const WIDER: [(&str, &str); 6] = [
+    ("bright-stage", "upright-parlour"),
+    ("bright-stage", "felt-intimate"),
+    ("bright-stage", "vintage-honkytonk"),
+    ("concert-grand-d", "upright-parlour"),
+    ("concert-grand-d", "vintage-honkytonk"),
+    ("default", "felt-intimate"),
+];
+
+/// What a pedalled chord reads: how wide it is, how coherent its bass, how bright.
+#[derive(Clone, Copy)]
+pub struct Chord {
+    pub side_db: f64,
+    bass_r0: f64,
+    bright_db: f64,
+}
+
+/// Hann-windowed Welch cross-power analysis of the chord.
+pub fn chord(preset: &Preset) -> Chord {
+    let probe: Vec<RenderEvent> = [
+        RenderEvent::new(0.0, Event::Pedal(PedalEvent::Sustain(1.0))),
+        RenderEvent::new(0.02, Event::NoteOn { key: 36, vel: 88 }),
+        RenderEvent::new(0.02, Event::NoteOn { key: 48, vel: 84 }),
+        RenderEvent::new(0.10, Event::NoteOn { key: 55, vel: 82 }),
+        RenderEvent::new(0.18, Event::NoteOn { key: 60, vel: 86 }),
+        RenderEvent::new(0.26, Event::NoteOn { key: 64, vel: 84 }),
+        RenderEvent::new(0.34, Event::NoteOn { key: 67, vel: 86 }),
+        RenderEvent::new(0.42, Event::NoteOn { key: 72, vel: 88 }),
+        RenderEvent::new(0.50, Event::NoteOn { key: 79, vel: 90 }),
+        RenderEvent::new(1.10, Event::Pedal(PedalEvent::Sustain(0.0))),
+    ]
+    .into_iter()
+    .collect();
+
+    const N: usize = 4096;
+    const HOP: usize = 2048;
+    let hann: Vec<f64> = (0..N)
+        .map(|i| 0.5 * (1.0 - (std::f64::consts::TAU * i as f64 / N as f64).cos()))
+        .collect();
+    let fft = FftPlanner::<f64>::new().plan_fft_forward(N);
+
+    let (l, r) = render_to_buffer(preset, &probe, 1.4);
+    let mut m_e = 0.0f64;
+    let mut s_e = 0.0f64;
+    for (&lv, &rv) in l.iter().zip(&r) {
+        let m = 0.5 * (f64::from(lv) + f64::from(rv));
+        let s = 0.5 * (f64::from(lv) - f64::from(rv));
+        m_e += m * m;
+        s_e += s * s;
+    }
+    let sm_db = 10.0 * (s_e / m_e.max(1.0e-30)).log10();
+
+    let (mut bass_ll, mut bass_rr, mut bass_lr) = (0.0f64, 0.0f64, 0.0f64);
+    let (mut mid_e, mut hi_e) = (0.0f64, 0.0f64);
+    let mut buf_l = vec![Complex64::new(0.0, 0.0); N];
+    let mut buf_r = vec![Complex64::new(0.0, 0.0); N];
+    let mut start = 0;
+    while start + N <= l.len() {
+        for i in 0..N {
+            buf_l[i] = Complex64::new(f64::from(l[start + i]) * hann[i], 0.0);
+            buf_r[i] = Complex64::new(f64::from(r[start + i]) * hann[i], 0.0);
+        }
+        fft.process(&mut buf_l);
+        fft.process(&mut buf_r);
+        for k in 1..N / 2 {
+            let f = k as f64 * f64::from(SAMPLE_RATE) / N as f64;
+            let pl = buf_l[k].norm_sqr();
+            let pr = buf_r[k].norm_sqr();
+            if (63.0..125.0).contains(&f) {
+                bass_ll += pl;
+                bass_rr += pr;
+                bass_lr += (buf_l[k] * buf_r[k].conj()).re;
+            } else if (250.0..1000.0).contains(&f) {
+                mid_e += 0.5 * (pl + pr);
+            } else if (2000.0..4000.0).contains(&f) {
+                hi_e += 0.5 * (pl + pr);
+            }
+        }
+        start += HOP;
+    }
+    let bass_r0 = bass_lr / (bass_ll * bass_rr).sqrt().max(1.0e-30);
+    let hi_rel_db = 10.0 * (hi_e / mid_e.max(1.0e-30)).log10();
+    Chord { side_db: sm_db, bass_r0, bright_db: hi_rel_db }
+}
+
+/// Built-in presets preserve mono-coherent bass (`r0(63-125 Hz) > 0.90`),
+/// physically ordered stereo width (open-lid stage/concert grands wider than
+/// parlour uprights and close felt), and distinct spectral brightness (`bright > default > felt`).
+pub fn order_faults(chord_of: impl Fn(&str) -> Chord) -> Vec<String> {
+    let mut faults = Vec::new();
+    let of = super::SHIPPED.map(|name| (name, chord_of(name)));
+    for (name, chord) in of {
+        let r0 = chord.bass_r0;
+        if !(r0 > 0.90) {
+            faults.push(format!("{name}: 63-125 Hz bass correlation r0={r0:+.3} <= 0.90"));
+        }
+    }
+    let at = |name: &str| of.iter().find(|c| c.0 == name).expect("a shipped preset").1;
+    for (wide, narrow) in WIDER {
+        let (a, b) = (at(wide).side_db, at(narrow).side_db);
+        if !(a > b) {
+            faults.push(format!(
+                "{wide} ({a:+.2} dB side over mid) should be wider than {narrow} ({b:+.2})"
+            ));
+        }
+    }
+    for (bright, dull) in [("bright-stage", "default"), ("default", "felt-intimate")] {
+        let (a, b) = (at(bright).bright_db, at(dull).bright_db);
+        if !(a > b) {
+            faults.push(format!(
+                "{bright} ({a:+.2} dB at 2-4 kHz) should be brighter than {dull} ({b:+.2})"
+            ));
+        }
+    }
     faults
 }

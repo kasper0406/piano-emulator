@@ -181,9 +181,9 @@ fn the_halo_reader_finds_nothing_when_the_sympathetic_path_is_silenced() {
 ///
 /// A tenth of the coupling is 20 dB less drive on the bus, and the column has
 /// to move with it or it is not a function of the mechanism it is named after.
-/// It moves about half a decibel per decibel of drive rather than one, for the
-/// reason `calibration::the_halo_level_follows_the_coupling_the_fit_inverts_it_on`
-/// records: a louder halo wakes voices that were culled.
+/// On C5 it moves 17.6 dB of the 20. It is read there and not on C6, where it was
+/// read before `DECISIONS.md` 672: C6's halo stands at -79 dB, on what the
+/// instrument leaves with hardly any coupling at all, and moves 3.9.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
 fn the_halo_column_rises_with_the_coupling_it_is_a_function_of() {
@@ -191,14 +191,14 @@ fn the_halo_column_rises_with_the_coupling_it_is_a_function_of() {
     let level = |coupling: f32| -> f64 {
         let mut preset = base.clone();
         preset.voicing.resonance_coupling = coupling;
-        halo::engine_halo_level(&preset, 84, HALO_VELOCITY, HALO_HOLD_S)
+        halo::engine_halo_level(&preset, 72, HALO_VELOCITY, HALO_HOLD_S)
             .map_or(f64::NAN, |l| l.peak_db)
     };
     let quiet = level(0.001);
     let loud = level(base.voicing.resonance_coupling);
-    println!("C6 halo at coupling 0.001: {quiet:.1} dB; at the shipped one: {loud:.1} dB");
+    println!("C5 halo at coupling 0.001: {quiet:.1} dB; at the shipped one: {loud:.1} dB");
     assert!(
-        loud - quiet > 5.0,
+        loud - quiet > 12.0,
         "ten times the coupling moved the column {:+.1} dB",
         loud - quiet
     );

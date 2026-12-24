@@ -15,8 +15,8 @@ A physically modeled (simulated) grand piano — no samples. Every note is synth
 - **The action** — the piano's own noises, at the levels they were measured at on a real instrument: the key-off thump on every release (scaled by how fast the key is let go), the damper lifting under a silently pressed key, and the pedal tray going down and coming up, scaled by how many dampers actually move. Panned per key, band-limited like the structure-borne path it travels, and deterministic — the same performance renders the same samples. The levels are ratios to a strike of the same key as a microphone hears it, so the strike they are quoted against is measured through the finished chain when the instrument is built: a preset that voices the piano more quietly takes its action down with it.
 - **Touch** — a key pressed too gently to reach escapement lifts its damper and strikes nothing, which is how a pianist prepares sympathetic resonance without the pedal; release velocity sets how fast the damper falls.
 - **Sympathetic resonance** — undamped strings pick up energy from everything else that rings; strike-and-release with the pedal down leaves the halo behind. A preset can give the bridge its measured admittance — a mean mobility curve with the board's discrete modes on it — and the halo is then coloured by the board the strings actually share instead of being spectrally flat, while a partial that sits on one of those modes loses energy into the board faster than the smooth fitted decay law says (`radiated_share`: T60 11.3 s against 14.6 s with a flat bridge). `render out.wav halo` is a phrase written to show it. Measured honestly the treble aftersound is still 21 dB short of the instrument it was fitted to — and that gap is on the board's late field rather than on this coupling, which has 0.1 dB of authority over it even at the largest value the stability contract will certify (`DECISIONS.md` 182–184).
-- **Duplex and aliquot segments** — the lengths of string beyond the bridge and the agraffe, which have no dampers at all. A preset can give a key up to six of them, at measured frequencies rather than harmonic ratios; they are driven by that key's own bridge force and by the rest of the instrument through the bridge, and neither the key, nor the sustain pedal, nor sostenuto, nor una corda can stop them. Play a treble note staccato and the shimmer stays behind — at the top of the schema's range. At the level the *measured* table currently ships them they are 148 dB below the note and nobody can hear them; the mechanism is right and the drive is wrong — a segment is normalised to answer a **steady** drive at its own frequency, receives only an **impulsive** one, and the factor between those is `1 − r`, a part in ten thousand. Measured at the schema's own ceiling: both segments at +6 dB leave a halo 81.7 dB under their strike, which is under the level the modal culling zeroes, so *no* legal `gain_db` makes one audible. Fixing it re-decides what the field means and is a milestone of its own (`DECISIONS.md` 162, 163, 170, 260, `PHYSICS.md` §3).
-- **Soundboard** — body resonances plus a short diffuse-field reverberator, per-key stereo placement, and a master chain with a safety limiter. The two polarizations of a key can be panned apart, so a note's stereo image *moves* as the fast plane dies; a preset may set that spread per key, because one number for the whole compass overshoots the treble by three decibels and undershoots the bass by five. A preset may also state `[voicing.mics]`, a pair of virtual capsules over the string band (`PHYSICS.md` §8): each source reaches each capsule with its own delay and gain from where it sits along the bass-treble axis, and the board's diffuse field is shared between them at low frequency and orthogonal at high, which is what a spaced pair does and what a pan-pot cannot. Under it, `[voicing.mics.modal]` is the band over which the board is **mode-controlled** — where the plate's own modes put a nodal line between two capsules 12 cm apart, so that both hear the same field with opposite signs and the pair sees more *difference* than sum. It is built as an anti-phase copy of the pair's own sum, on the direct path as well as the board's, so it is there from a note's first sample rather than once the diffuse field has built (`DECISIONS.md` 379), and its `lift` is that difference-over-sum amplitude read straight off the recording. It is the one part of the image a spaced pair cannot produce at any spacing, it is what takes the recording's 125-500 Hz from +0.95 to negative across a single octave, and it is measured off the recording's own sixth-octave interchannel curve rather than asserted. Under it too, `[voicing.mics.unison_field]` is how differently the two capsules hear the **strings of one unison** (`DECISIONS.md` 547-549): each string of a two- or three-string key reaches the pair through its own small departure from the unison's common transfer, so the side of a partial is the strings' *disagreement* and moves as they beat against each other — which is what the recording's per-partial side does and what one transfer per key cannot, however it is set. It is read off the part of the recording's side that drifts over the note, it adds nothing to the mono sum below the master limiter (each coupled mode of the unison carries its own side weight, read from the same state the sum is), single-strung keys carry none, and a bass edge keeps it small below about 140 Hz, where the recording's side does not drift. The whole section is written as mid plus side and replaces only the side, so the mono fold-down is unchanged to `f32` rounding and every mono board stays comparable; absent, the pan-pot renders bit for bit what it always did. `renders/stereo/STEREO.md` is the A/B: the same two pieces of music through the pan-pot, the pair, the shipped preset and the recording, the three engine takes sharing one gain because they share a mono sum.
+- **Duplex and aliquot segments** — the lengths of string beyond the bridge and the agraffe, which have no dampers at all. A preset can give a key up to six of them, at measured frequencies rather than harmonic ratios; they are driven by that key's own bridge force and by the rest of the instrument through the bridge, and neither the key, nor the sustain pedal, nor sostenuto, nor una corda can stop them. Play a treble note staccato and the shimmer stays behind — at the top of the schema's range. The hammer's own knock across the bridge sets them ringing (`DECISIONS.md` 481), and in the measured presets each is no louder in a held note than the recording of that key has it (672).
+- **Soundboard** — the impulse response of a ribbed spruce plate, computed from the preset's `[soundboard.open_plate]` and convolved with every note, with the lowest body resonances ringing on beside it; per-key stereo placement, and a master chain with a safety limiter. The two polarizations of a key can be panned apart, so a note's stereo image *moves* as the fast plane dies; a preset may set that spread per key, because one number for the whole compass overshoots the treble by three decibels and undershoots the bass by five. A preset may also state `[voicing.mics]`, a pair of virtual capsules over the string band (`PHYSICS.md` §8): each source reaches each capsule with its own delay and gain from where it sits along the bass-treble axis, so the two channels agree at low frequency and drift apart at high, which is what a spaced pair does and what a pan-pot cannot; the plate then adds a difference of its own above `stereo_corner_hz`. Under it, `[voicing.mics.modal]` is the band over which the board is **mode-controlled** — where the plate's own modes put a nodal line between two capsules 12 cm apart, so that both hear the same field with opposite signs and the pair sees more *difference* than sum. It is built as an anti-phase copy of the pair's own sum, on the direct path as well as the board's, so it is there from a note's first sample (`DECISIONS.md` 379), and its `lift` is that difference-over-sum amplitude read straight off the recording. It is the one part of the image a spaced pair cannot produce at any spacing, it is what takes the recording's 125-500 Hz from +0.95 to negative across a single octave, and it is measured off the recording's own sixth-octave interchannel curve rather than asserted. Under it too, `[voicing.mics.unison_field]` is how differently the two capsules hear the **strings of one unison** (`DECISIONS.md` 547-549): each string of a two- or three-string key reaches the pair through its own small departure from the unison's common transfer, so the side of a partial is the strings' *disagreement* and moves as they beat against each other — which is what the recording's per-partial side does and what one transfer per key cannot, however it is set. It is read off the part of the recording's side that drifts over the note, it adds nothing to the mono sum below the master limiter (each coupled mode of the unison carries its own side weight, read from the same state the sum is), single-strung keys carry none, and a bass edge keeps it small below about 140 Hz, where the recording's side does not drift. The whole section is written as mid plus side and replaces only the side, so the mono fold-down is unchanged to `f32` rounding and every mono board stays comparable (except where `position_coloration` asks for a colour of its own); absent, the pan-pot renders bit for bit what it always did. `renders/stereo/STEREO.md` is the A/B: the same two pieces of music through the pan-pot, the pair, the shipped preset and the recording, the three engine takes sharing one gain because they share a mono sum.
 
 Full 88-key polyphony with the sustain pedal down runs at roughly a third of one performance core on an M4 Pro (41.6 % on the measured preset, whose duplex segments are never damped). The engine's offline renderer and the live audio path are the same code, so everything measurable in a rendered WAV is what you hear live.
 
@@ -85,8 +85,8 @@ recording's two channels against the engine's and found the largest single
 difference in it sitting where no column of any board could see it — every
 metric on every board is a mono sum. The recording is **+0.95 correlated below
 125 Hz** and near zero above, which is a spaced pair of microphones; the engine
-was **−0.58 in the bass and +0.91 at 6-12 kHz**, which is a soundboard FDN with
-anti-phase taps under a pan-pot. All six bands failed. Then `PHYSICS.md` §8 —
+was **−0.58 in the bass and +0.91 at 6-12 kHz**, which is anti-phase taps on
+the soundboard of the time (removed since, `DECISIONS.md` 675) under a pan-pot. All six bands failed. Then `PHYSICS.md` §8 —
 `[voicing.mics]`, two virtual capsules over the string band with a per-source
 delay and gain and a frequency-dependent coherence on the board's diffuse field
 (`DECISIONS.md` 351-358), with its five numbers **fitted off the recording**
@@ -277,41 +277,93 @@ Every number that voices the instrument — the per-note tables (tuning, inharmo
 
 The `f0` table is the tuning, so a stretch-tuned (Railsback) instrument is a preset like any other. The default table is equal temperament.
 
-`presets/salamander-c5.toml` is the first preset *measured* rather than tuned by hand: the tuning, inharmonicity (including the signed fourth-order term the wound bass needs), damping, unison detuning, per-string decay spread, stereo directivity and action noise of the Yamaha C5 recorded as the [Salamander Grand Piano](https://freepats.zenvoid.org/Piano/acoustic-grand-piano.html) (Alexander Holm, CC-BY 3.0), estimated from 480 recordings by the tuner. It also carries what only a *second* stage can measure, because it depends on the whole instrument at once rather than on one note: the bridge admittance, the sympathetic coupling, a per-key stereo spread, and 79 duplex segments over 17 keys taken from the library's release-resonance recordings at their measured frequencies — a median of 36 cents off the nearest partial of their own note, which is the scatter that makes a duplex sound like one. (Only where the note's own partials are far enough apart for the ±25 cent guard to be a *cut* rather than the whole band: below that the release recording's content in the segment band is the rest of the instrument ringing sympathetically, which the resonance bus already models — `DECISIONS.md` 482.) Everything the recordings cannot identify — strike position, hammer contact width, felt, soundboard, dampers — is inherited from the default. To reproduce it:
+`presets/salamander-c5.toml` is the first preset *measured* rather than tuned by hand: the tuning, inharmonicity (including the signed fourth-order term the wound bass needs), damping, unison detuning, per-string decay spread, stereo directivity and action noise of the Yamaha C5 recorded as the [Salamander Grand Piano](https://freepats.zenvoid.org/Piano/acoustic-grand-piano.html) (Alexander Holm, CC-BY 3.0), estimated from 480 recordings by the tuner. It also carries what only a *second* stage can measure, because it depends on the whole instrument at once rather than on one note: the bridge admittance, the sympathetic coupling, a per-key stereo spread, and the duplex segments of 17 keys, taken from the library's release-resonance recordings at their measured frequencies — a median of 36 cents off the nearest partial of their own note, which is the scatter that makes a duplex sound like one. (Only where the note's own partials are far enough apart for the ±25 cent guard to be a *cut* rather than the whole band: below that the release recording's content in the segment band is the rest of the instrument ringing sympathetically, which the resonance bus already models — `DECISIONS.md` 482. A held note contains far less at those frequencies than a released one suggests, so each is then brought down to what the struck recording has there, and 23 of 79 are left — 672.) Everything the recordings cannot identify — strike position, hammer contact width, felt, soundboard, dampers — is inherited from the default. To reproduce it:
 
 ```sh
 data/fetch_salamander.sh                       # 707 MiB, checksummed, into the gitignored data/
 cargo run --release -p piano-tuner -- survey \
     data/salamander/SalamanderGrandPiano-V3+20200602.sfz \
     --preset presets/default.toml --cache data/cache/salamander \
-    --name salamander-c5 --out presets/salamander-c5.toml \
+    --name salamander-c5 --out /tmp/survey.toml \
     --credit 'Salamander Grand Piano V3 (Yamaha C5) by Alexander Holm, CC-BY 3.0'
+# here, by hand: the voicing of "Set by hand" below, `sub_fundamental_hpf = true` with it, into /tmp/survey.toml
+cargo run --release -p piano-tuner -- fit --stage partials \
+    data/salamander/SalamanderGrandPiano-V3+20200602.sfz \
+    --preset /tmp/survey.toml --cache data/cache/salamander \
+    --out /tmp/salamander-c5.toml   # from the survey's file only: the comb, the dampers and the strike's noise
 cargo run --release -p piano-tuner -- sympathetic \
     data/salamander/SalamanderGrandPiano-V3+20200602.sfz \
-    --preset presets/salamander-c5.toml --out presets/salamander-c5.toml
+    --preset /tmp/salamander-c5.toml --out /tmp/salamander-c5.toml
 cargo run --release -p piano-tuner -- fit \
     data/salamander/SalamanderGrandPiano-V3+20200602.sfz \
-    --preset presets/salamander-c5.toml --out presets/salamander-c5.toml
+    --preset /tmp/salamander-c5.toml --out /tmp/salamander-c5.toml
 cargo run --release -p piano-tuner -- tail \
-    data/salamander presets/salamander-c5.toml \
-    --passes 8 --out presets/salamander-c5.toml
+    data/salamander /tmp/salamander-c5.toml \
+    --passes 8 --out /tmp/salamander-c5.toml
 cargo run --release -p piano-tuner -- noise \
-    data/salamander presets/salamander-c5.toml --out /tmp/balanced.toml
+    data/salamander /tmp/salamander-c5.toml   # a check: what it asks for is not in the recipe
 cargo run --release -p piano-tuner -- mics \
-    data/salamander presets/salamander-c5.toml --out presets/salamander-c5.toml
+    data/salamander /tmp/salamander-c5.toml --out /tmp/salamander-c5.toml
+cargo run --release -p piano-tuner -- mics \
+    data/salamander /tmp/salamander-c5.toml --stage unison --out /tmp/salamander-c5.toml   # only when named
 cargo run --release -p piano-tuner -- level \
-    data/salamander presets/salamander-c5.toml \
-    --passes 3 --out presets/salamander-c5.toml   # `fit` re-pins what it writes
+    data/salamander /tmp/salamander-c5.toml \
+    --passes 3 --out /tmp/salamander-c5.toml   # `fit` re-pins what it writes
 cargo run --release -p piano-tuner -- fit \
     data/salamander/SalamanderGrandPiano-V3+20200602.sfz --stage presence \
-    --preset presets/salamander-c5.toml --out presets/salamander-c5.toml   # opt-in, per channel, pins each key's level
-cargo run --release -p piano-tuner -- noise \
-    data/salamander presets/salamander-c5.toml --stage law \
-    --out presets/salamander-c5.toml   # last: the strike's velocity law, read on the presence-closed colour
+    --preset /tmp/salamander-c5.toml --out /tmp/salamander-c5.toml   # opt-in, per channel, pins each key's level
+cargo run --release -p piano-tuner -- retune \
+    data/salamander/SalamanderGrandPiano-V3+20200602.sfz \
+    --preset /tmp/salamander-c5.toml --out presets/salamander-c5.toml   # last: the closing stages, and the gates
 cargo run --release -p piano-tuner -- ab      # A/B renders into renders/
 cargo run --release -p piano-tuner -- stereo  # the stereo A/B into renders/stereo/
 cargo run --release -p forensics --bin verify_milestone_b -- [old-preset.toml]
 ```
+
+**`piano-tuner retune` closes a measured preset**, after the fits above or after any change to the engine's sound.
+It sets each key's level, runs `fit --stage presence` where the preset wants it again, sets `soundboard.body_mix`
+and `open_plate.stereo_width`, runs `fit --stage ring`, reads the ringing segments off the release recordings again
+and caps them, and fits the strike's velocity law where the library allows, in the one order that is right. Then it
+reads the test suite's own gates on level, held notes, segments, image, body, pitch, presence and, on Salamander,
+the melody board, and writes `--out` only if every one passes; if not it says which failed and by how much, and
+leaves the file that was there. It takes about a quarter of an hour. Run the whole suite once the preset is saved:
+the upper-band, halo and stereo boards are not in it. The order and the reasons are in `tuner/src/tools/retune.rs`
+(`DECISIONS.md` 679-681).
+
+**Running it twice does not settle everywhere.** `presence` goes on closing where it is run again, so on
+`upright-parlour` every run moves about an eighth of the partials' gains by over 1 dB and lets the plate go wider
+(0.40, 0.51, 0.60), without a held note coming closer to its recording. `concert-grand-d` and `salamander-c5`
+barely move the second time. Every result passes the gates, so run it once per change, and listen to it.
+
+### Set by hand
+
+These are for voicing by ear. The ranges are what the shipped presets span.
+
+| setting | what it does | range |
+|---|---|---|
+| `soundboard.shelf_gain_db`, above `shelf_hz` | the whole instrument's brightness | -6 to 3 dB, from 2.3 to 4.5 kHz |
+| `soundboard.open_plate.air_shelf_db`, above `air_shelf_hz` | the very top: air, hiss | -8.5 to -1.5 dB, from 5.5 to 6.5 kHz |
+| `soundboard.open_plate.presence_db`, around `presence_hz` | how far forward the middle is | 0 to 2.5 dB, at 0.6 to 1.8 kHz |
+| `soundboard.open_plate.body_trim_db` | warmth, around 160 Hz | -1 to 0.5 dB |
+| `soundboard.open_plate.lid_mix` | the lid, closed to open | 0.08 to 0.5 |
+| `soundboard.open_plate.sub_fundamental_hpf` | takes the thump under a middle note away | on in `salamander-c5`, where a gate asks for it |
+| `voicing.longitudinal_gain` | the metal in a loud bass note | 0.06 to 0.22 |
+| `hammer.una_corda_stiffness` | the soft pedal; lower is softer | 0.58 to 0.78 |
+| `[noise.key_off]`, every `db` by the same amount | the key coming back up | 6 dB either way |
+
+No stage writes them but the last: `noise --stage mechanism` does on Salamander, 8 dB under what it
+measures. On a measured preset run `retune` afterwards: these move how loud a key is.
+
+What the recordings cannot say is inherited from the base preset and stays through a refit: strike position,
+hammer, string impedance, the rest of the board. It is the instrument's physics, not its voicing: change it and
+everything fitted on it has to be fitted again. So the recipe above, which starts from `default`, is a fresh fit of the
+same piano and not the shipped file again: that one carries other inherited values (its `plate_mix`, `lf_radiation_hz` and
+`felt_hysteresis`, among others).
+
+Everything else is measured or fitted, and a value put in by hand is lost at the next fit: tuning, decay and
+unisons by `survey`; the duplex, the halo and the pan by `sympathetic`; the partials' gains and beats by
+`fit`, their decay by `tail` and `retune`; the action by `noise`; the microphones by `mics`; the level of each key,
+`body_mix` and `stereo_width` by `retune`. A preset without recordings has only its hand-set values.
 
 ### Another piano: the library adapter
 
@@ -343,7 +395,7 @@ data/fetch_bitklavier.sh                      # 2.59 GiB, md5+sha1+sha256 checke
 data/fetch_vcsl_knight_upright.sh             # 625 MiB, sha256 pinned at first fetch
 ```
 
-Then the same seven stages, pointed at the new tree — the boards' bars come
+Then the same stages, pointed at the new tree — the boards' bars come
 from **that library's own** take-to-take floors, because each preset is scored
 against its own recordings and never against another piano's:
 
@@ -356,7 +408,7 @@ piano-tuner fit          data/bitklavier-piano-bar/bitklavier-piano-bar.sfz ...
 piano-tuner tail         data/bitklavier-piano-bar presets/concert-grand-d.toml ...
 piano-tuner noise        data/bitklavier-piano-bar presets/concert-grand-d.toml ...
 piano-tuner mics         data/bitklavier-piano-bar presets/concert-grand-d.toml ...
-piano-tuner level        data/bitklavier-piano-bar presets/concert-grand-d.toml ...
+piano-tuner retune       data/bitklavier-piano-bar/bitklavier-piano-bar.sfz ...   # presence and ring too, by its plan
 piano-tuner bench        data/bitklavier-piano-bar renders/realism-grand presets/concert-grand-d.toml
 piano-tuner compass      data/bitklavier-piano-bar renders/compass-grand presets/concert-grand-d.toml
 piano-tuner listen       data/bitklavier-piano-bar presets/concert-grand-d.toml
@@ -374,14 +426,14 @@ halo isolated by subtraction, render health, neutrality, cost, and what the
 between-partial statistic is actually made of. Given the preset as it stood
 before a change it prints both columns.
 
-`noise` is last on purpose and writes to a scratch file rather than in place:
-it measures the hammer's loudness **against the note**, so it has to run on a
+`noise`, with no `--stage`, writes to a scratch file rather than in place: it
+measures the hammer's loudness **against the note**, so it has to run on a
 finished instrument, and its correction is inverted on the engine's own render
 rather than predicted — which makes it re-entrant, and a second pass over its own
 output asks for −0.00 dB. Splice its `[noise.strike]` into the preset and run it
 again to see that (`DECISIONS.md` 340).
 
-Being last has a price, and it is written down rather than left to be
+Running after `tail` has a price, and it is written down rather than left to be
 rediscovered: `tail` fits its decay correction **on the engine's own render**,
 and `noise` then changes that render. Both stages are idempotent on their own —
 re-running `tail` against the hammer it was fitted to reproduces the preset with
@@ -433,11 +485,11 @@ from +14.3 to +11.7, the top octave's decay, which no stage fits yet. A key the 
 this stage writes one for is added to `notes.synthesized_texture`, because the texture stage clears
 that list before it draws. `DECISIONS.md` 543-546.
 
-Its seventh stage, `--stage presence`, opt-in and run last in place of `colour` on salamander-c5,
+Its seventh stage, `--stage presence`, opt-in and run in place of `colour` on salamander-c5,
 exists because every stage before it read the recordings on the **mono fold-down**, and the spaced
 pair Salamander was recorded with cancels partials there — C5's fundamental by 12 dB, F#3's by 18 —
 so the rows put those holes into the source: C5's partials 2-4 stood 15-22 dB too strong against
-its fundamental per channel. The stage renders every key from A1 up at velocities 40-100, reads
+its fundamental per channel. The stage renders every key from A1 up at velocities 35, 55, 75 and 95, reads
 **each channel's** power over 0-100 ms, 200-1000 ms and 1-2 s, and closes each partial's gain on the
 strike and its decay rate on what is left later, against the key's own recording (or its recorded
 neighbours, by partial number), holding each key's level where the level stage put it. What one gain

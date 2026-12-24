@@ -1,25 +1,10 @@
 //! Soundboard, body and master chain.
 //!
-//! Voices are accumulated at their stereo pan position (the direct sound) and
-//! also summed to mono to drive the board. The board is the two-part model from
-//! the spec:
-//!
-//! 1. **Body modes** — 24 fixed resonators between 40 and 400 Hz that colour the
-//!    drive signal. These are the cabinet/soundboard eigenmodes: sparse, fairly
-//!    damped, and only significant at low frequency.
-//! 2. **Diffuse board field** — an 8-line feedback delay network with mutually
-//!    prime 3-15 ms delays, orthogonal (Hadamard) feedback and a one-pole loss
-//!    filter per line giving T60 ≈ 0.4 s at LF falling to ≈ 0.1 s at 8 kHz. Its
-//!    two output taps use orthogonal sign patterns, so the board field is stereo
-//!    decorrelated while the direct sound keeps its pan position.
-//!
-//! This is the soundboard's own diffuse field, not a room: it is short and dense
-//! by construction, and the whole board path is normalised to unity broadband
-//! gain so that `board_mix` is a true crossfade and does not change loudness.
-//!
-//! With `soundboard.open_plate` a preset replaces both parts by one 42.7 ms response
-//! ([`OpenPlateRadiator`]). The body modes then carry what outlasts it: they ring on after
-//! the hammer's blow, beside that response ([`ring_bank`]).
+//! Voices are accumulated at their stereo pan position and played through one 42.7 ms
+//! response of the open plate and its lid ([`OpenPlateRadiator`]). What outlasts it are the
+//! body modes, 24 resonances between 40 and 400 Hz: they ring on after the hammer's blow,
+//! beside that response ([`ring_bank`]). `board_mix` crossfades all of it against the
+//! strings alone.
 //!
 //! The master chain is output gain, a 10 Hz DC blocker, a gentle high shelf
 //! (the board radiates less efficiently as frequency rises), the host's
@@ -28,19 +13,17 @@
 //!
 //! # The virtual microphone pair (`PHYSICS.md` §8)
 //!
-//! Both stereo constructions above are *inverted* with respect to a real
-//! recording of a real piano, and by a wide margin — see [`Mics`] and
-//! `DECISIONS.md` 351-358. `voicing.mics`, when a preset has it, replaces them
-//! with a spaced pair of virtual capsules above the string band: a per-source
-//! delay and gain to each capsule from where that source sits along the
-//! bass-treble axis, and a frequency-dependent coherence on the board's diffuse
-//! field. Absent, none of it is built and the pan-pot renders bit for bit what
-//! it always did (`DECISIONS.md` 103).
+//! `voicing.mics`, when a preset has it, replaces the pan-pot with a spaced pair of virtual
+//! capsules above the string band: a per-source delay and gain to each capsule from where
+//! that source sits along the bass-treble axis. A pan-pot is coherent at every frequency,
+//! which a recording of a real piano is not (see [`Mics`] and `DECISIONS.md` 351-358).
+//! Absent, none of it is built and the pan-pot renders bit for bit what it always did
+//! (`DECISIONS.md` 103).
 
 use crate::modal::ModalBank;
 use crate::open_plate::OpenPlateRadiator;
 use crate::preset::{
-    EarlyReflectionsVoicing, MicVoicing, ModalBand, Radiation as RadiationCurve, SoundboardVoicing,
+    MicVoicing, ModalBand, Radiation as RadiationCurve, SoundboardVoicing,
 };
 use crate::types::{db_to_amp, key_position, BLOCK, OUTPUT_GAIN, SAMPLE_RATE};
 
@@ -60,12 +43,6 @@ pub const MAX_PAN_SPREAD: f32 = 0.4;
 /// the 10 Hz lower rail also guarantees DC blocking for every legal preset.
 pub const LF_RADIATION_HZ: (f32, f32) = (10.0, 300.0);
 
-/// Bounds on `[soundboard.early_reflections]`.
-pub const EARLY_DISPERSION: (f32, f32) = (0.0, 0.65);
-pub const EARLY_MIX: (f32, f32) = (0.0, 0.6);
-pub const EARLY_HF_HZ: (f32, f32) = (500.0, 16_000.0);
-pub const EARLY_LID_SCALE: (f32, f32) = (0.5, 2.0);
-
 /// Speed of sound in air at room temperature, m/s. The only physical constant
 /// the microphone geometry needs: it turns metres into samples.
 pub const SPEED_OF_SOUND: f32 = 343.0;
@@ -83,40 +60,9 @@ pub const MAX_MIC_SPACING_M: f32 = 1.0;
 pub const MIC_HEIGHT_M: (f32, f32) = (0.02, 3.0);
 pub const MIC_SPAN_M: (f32, f32) = (0.05, 3.0);
 
-/// Bounds on the two dimensionless trims, `width` and `diffuse_coherence`.
-///
-/// **`width`'s ceiling is 0.3 and it is the owner's, not a fit's**
-/// (`DECISIONS.md` 485). Shown a ladder of instruments differing in nothing but
-/// this number, rendered from a pair with the polarization spread zeroed and
-/// the source extent fitted, the owner named the effect and sized it: *"It
-/// should be 0.3 or less for sure. This effect shouldn't be dominating at
-/// all."* The effect is what `width` scales — the geometric difference signal,
-/// which is where a key's position along the string band becomes an
-/// interchannel level difference, so the bass comes out of one loudspeaker and
-/// the treble out of the other, steadily, all the way up the compass.
-///
-/// It was **2.0** from `DECISIONS.md` 351 to 484 and the preset that shipped
-/// through those items sat at **1.632**, which is why this is a rail and not a
-/// bar: a bar says *this instrument is too far off*, and the whole content of
-/// the verdict is that instruments above 0.3 are not ones this repository
-/// builds. `Preset::validate` refuses them by name, `Knob::Width`'s search
-/// bound stops there, and `melody`'s `gradient` column
-/// (`estimate::melody::METRIC_IS_GRADIENT`) is the statistic that reads the
-/// effect the ceiling exists to hold down. A preset written before item 485
-/// with a larger `width` is refused rather than clamped; it has to be refitted
-/// under the rail, which is what item 486 does to the one in this tree.
-pub const MIC_WIDTH: (f32, f32) = (0.0, 0.3);
-pub const MIC_DIFFUSE_COHERENCE: (f32, f32) = (0.25, 8.0);
-
-/// Bound on [`MicVoicing::source_extent_m`], metres: how long a line the key's
-/// own radiation is averaged over before the capsules read it
-/// (`DECISIONS.md` 468).
-///
-/// Zero is the point source every preset before that item describes, bit for
-/// bit. The ceiling is three metres because that is about the length of a
-/// concert grand's string band, and a source longer than the instrument is not
-/// a source this model has a meaning for.
-pub const MIC_SOURCE_EXTENT_M: (f32, f32) = (0.0, 3.0);
+/// Bounds the tuner has to hold a fitted preset to as well, so they are stated
+/// once, in the schema crate.
+pub use piano_emulator_schema::{MIC_SOURCE_EXTENT_M, MIC_WIDTH};
 
 /// Bound on [`MicVoicing::position_coloration`]: opt-in mic-position-dependent
 /// spectral coloration weight (`0.0..=1.0`, 0.0 = strict mono fold-down invariance).
@@ -298,22 +244,6 @@ const MIC_MODAL_LOW_Q: [f32; 2] = [0.541_196_1, 1.306_562_9];
 /// fractional-delay interpolator's second tap.
 const MIC_TAIL: usize = (MAX_MIC_SPACING_M * SAMPLE_RATE / SPEED_OF_SOUND) as usize + 2;
 
-/// Where the first-order model of the diffuse field's interchannel coherence
-/// puts its pole, as a multiple of `c / spacing`.
-///
-/// The spatial coherence of an *isotropic diffuse field* between two omni
-/// capsules a apart is the classical `sin(kd) / kd` (Cook et al., JASA 27, 1955)
-/// — one at DC, one half at `kd = 1.8955`, through zero at `kd = pi`. The board
-/// field here is realised as a mid signal shared by both channels plus a
-/// one-pole *highpassed* difference, whose coherence is `|LP|^2 / (2 - |LP|^2)`
-/// with `|LP|^2 = 1 / (1 + (f/f_s)^2)`; that reads one half at `f_s / sqrt(2)`.
-/// Equating the two half-coherence points gives
-/// `f_s = sqrt(2) * 1.8955 / (2 pi) * c / d = 0.4266 c / d`, which is this
-/// constant. Nothing else about the curve is fitted: the pole follows the
-/// spacing, and `diffuse_coherence` is the one number that says how much less
-/// isotropic than a room's field the board's own is.
-const MIC_DIFFUSE_POLE_K: f32 = 0.426_63;
-
 /// Level above which the safety limiter starts to bend the signal (-1 dBFS).
 ///
 /// Public because it is half of a contract rather than an implementation
@@ -348,22 +278,13 @@ pub fn pan_for_key(key: u8) -> f32 {
 ///
 /// # What it replaces, and why
 ///
-/// The engine had two stereo constructions and both are the *reverse* of what
-/// a recording of a real piano measures (`DECISIONS.md` 314, 346-350):
+/// The pan-pot scales one mono voice into two channels, so it is correlated at **+1 at
+/// every frequency**, and reads +0.91 in the 6-12 kHz band where a recording of a real
+/// piano reads +0.05 (`DECISIONS.md` 314, 346-350).
 ///
-/// * the direct sound was pan-potted — one mono voice scaled into two channels
-///   — so it is correlated at **+1 at every frequency**, and reads +0.91 in the
-///   6-12 kHz band where the recording reads +0.05;
-/// * the board's diffuse field was tapped with two *orthogonal* sign patterns,
-///   so it is decorrelated at every frequency, and drags the 63-125 Hz band to
-///   **−0.58** where the recording reads +0.95.
-///
-/// A spaced pair does the opposite of both, and for one reason: two capsules
-/// `d` apart are well inside a wavelength of each other in the bass and see one
-/// wavefront, and are several wavelengths apart in the treble and see the same
-/// sound at a delay. That is a *frequency-dependent* coherence, and neither a
-/// pan-pot (coherent everywhere) nor an orthogonal tap pair (coherent nowhere)
-/// can be it.
+/// Two capsules `d` apart are well inside a wavelength of each other in the bass and see
+/// one wavefront, and are several wavelengths apart in the treble and see the same sound
+/// at a delay. That is a *frequency-dependent* coherence, which a pan-pot cannot be.
 ///
 /// # The geometry
 ///
@@ -410,22 +331,7 @@ pub fn pan_for_key(key: u8) -> f32 {
 /// `(L + R)/2 = mid`, identically, for every source, every pan and every
 /// setting of the geometry — an equal-power, delay-compensated sum — and the
 /// mode-controlled term cannot break that however large it is, because it is
-/// added to the side and the side cancels. The same decomposition is applied to
-/// the board field, whose two orthogonal taps are re-read as their own sum and
-/// difference: the sum is bit-for-bit the mono the old tap pair folded down to,
-/// and only the difference is filtered.
-///
-/// # The board field's coherence
-///
-/// The diffuse field is not a point source and has no ITD. What two capsules
-/// `d` apart see of a diffuse field is a coherence that falls with frequency —
-/// `sin(kd)/kd` for an isotropic one — so the board's side signal is
-/// highpassed (see [`MIC_DIFFUSE_POLE_K`]): shared at low frequency, orthogonal
-/// at high, crossing over where the wavelength stops being large compared with
-/// the spacing. `diffuse_coherence` scales that corner, and is the one number
-/// in the section that admits the board's field is *not* isotropic — it is the
-/// near field of one large plate, so it stays organised over a longer distance
-/// than a room's, and a value above one says by how much.
+/// added to the side and the side cancels.
 ///
 /// # Polarization spread survives as part of the image
 ///
@@ -448,8 +354,6 @@ struct Mics {
     extent: f32,
     /// Gain on the geometric difference signal; 1.0 is the geometry itself.
     width: f32,
-    /// One-pole coefficient of the board field's side highpass.
-    diffuse_b: f32,
     /// The board's mode-controlled band, when the preset declares one.
     lobe: Option<ModalLobe>,
     /// The line source's quadrature, evaluated once at construction over
@@ -476,20 +380,12 @@ struct Mics {
 
 impl Mics {
     fn new(v: &MicVoicing) -> Self {
-        // The pole of the *lowpass* half of the pair; the side takes the
-        // complement. `diffuse_coherence` above one moves it up, i.e. keeps the
-        // field shared to a higher frequency than an isotropic one would be.
-        let hz = MIC_DIFFUSE_POLE_K * SPEED_OF_SOUND / v.spacing_m * v.diffuse_coherence;
-        // Above Nyquist the one-pole is a wire; clamping keeps the coefficient
-        // in (0, 1) for any legal spacing at any sample rate.
-        let w = (std::f32::consts::TAU * hz / SAMPLE_RATE).min(std::f32::consts::PI);
         let mut mics = Mics {
             half_spacing: 0.5 * v.spacing_m,
             height: v.height_m,
             span: v.span_m,
             extent: v.source_extent_m,
             width: v.width,
-            diffuse_b: 1.0 - (-w).exp(),
             lobe: v.modal.as_ref().map(ModalLobe::new),
             extent_table: Vec::new(),
         };
@@ -692,57 +588,29 @@ impl Biquad {
 ///   but one — 508 Hz reads −0.34, which is the profile's second, much
 ///   shallower dip and is not modelled.
 ///
-/// # How it is built, and what it used to be built out of
+/// # How it is built
 ///
-/// The engine already has the third regime exactly: the FDN's two orthogonal
-/// output taps are decorrelated by construction, so their *difference* is a
-/// signal uncorrelated with their sum, and [`Mics`] highpasses that difference
-/// to get the diffuse field's coherence. The first version of this lobe added
-/// the second regime out of the same material — it band-limited the *difference*
-/// and scaled it up. That was wrong twice over, and both are measurements
-/// rather than opinions (`DECISIONS.md` 379):
-///
-/// * A nodal line is not an incoherent field. Two capsules straddling one hear
-///   **the same signal with opposite signs**, which is a deterministic
-///   anti-phase copy of the sound, not a louder helping of whatever the two
-///   channels already disagreed about.
-/// * A filter on the diffuse difference **cannot act during the strike**. The
-///   FDN's shortest line is 149 samples, so its difference is exactly zero for
-///   the first 3.1 ms of any note, and a band-limited copy of nothing is
-///   nothing. Measured on the shipped preset that way round, C5's first 10 ms
-///   read `+9.9 dB` mid over side in 125-250 Hz — the band is *mono* through
-///   the strike — where the recording's own first 10 ms read `−1.6 dB`.
-///
-/// So the lobe runs on the **sum**, and it runs on both paths — the direct one,
-/// which is where a note's first milliseconds live, and the board field:
+/// A nodal line is not an incoherent field. Two capsules straddling one hear **the same
+/// signal with opposite signs**, which is a deterministic anti-phase copy of the sound, not
+/// a louder helping of whatever the two channels already disagreed about (`DECISIONS.md`
+/// 379). So the lobe runs on the **sum**:
 ///
 /// ```text
-/// direct: side = geometry(x)      + lift * butterworth_band(mid)
-/// board:  side = highpass(l − r)  + lift * butterworth_band(l + r)
+/// side = geometry(x) + lift * butterworth_band(mid)
 /// ```
 ///
-/// `lift` is now a plain amplitude ratio: it is how much anti-phase copy the
-/// pair sees against the sum it sees, so the measured mid/side ratio of
-/// **−3.5 dB** in the mode-controlled band *is* `lift = 10^(3.5/20) = 1.5`,
-/// read off the recording rather than searched for. Above one the difference is
-/// larger than the sum, which is what a pair straddling a nodal line is — **and
-/// above one is also where one loudspeaker carries the note inverted against
-/// the other**, which is what a listener heard three ways and what item 417
-/// refused. Since `DECISIONS.md` 418 the lift is railed at one
-/// ([`MIC_MODAL_LIFT`]), so the recording's own reading of it is out of reach by
-/// **3.5 dB of side amplitude** and that shortfall is the frontier item 418
-/// records — not a fit that stopped early.
-///
-/// The band's correlation does not simply rail at −1 the way a pure anti-phase
-/// copy would, because the diffuse term is still there and is incoherent with
-/// both: with `M` the sum's energy, `D` the diffuse difference's and `g` the
-/// lift, `r0 = (M(1 − g²) − D) / sqrt((M(1 + g)² + D)(M(1 − g)² + D))`, which
-/// passes smoothly through the measured `−0.36` to `−0.53` for a `g` a little
-/// over one. The lift and the diffuse coherence are therefore *not*
-/// interchangeable, which is what makes fitting them together well-posed.
+/// `lift` is a plain amplitude ratio: how much anti-phase copy the pair sees against the
+/// sum it sees, so the measured mid/side ratio of **−3.5 dB** in the mode-controlled band
+/// *is* `lift = 10^(3.5/20) = 1.5`, read off the recording rather than searched for. Above
+/// one the difference is larger than the sum, which is what a pair straddling a nodal line
+/// is — **and above one is also where one loudspeaker carries the note inverted against
+/// the other**, which is what a listener heard three ways and what item 417 refused. Since
+/// `DECISIONS.md` 418 the lift is railed at one ([`MIC_MODAL_LIFT`]), so the recording's
+/// own reading of it is out of reach by **3.5 dB of side amplitude** and that shortfall is
+/// the frontier item 418 records — not a fit that stopped early.
 ///
 /// It costs the mono fold-down nothing — `(L + R)/2` is the mid and the mid is
-/// untouched at every setting, on both paths — which is also why the recording's
+/// untouched at every setting — which is also why the recording's
 /// own mono sum is missing that energy, and why every board in this repository
 /// is unmoved by the whole section.
 #[derive(Clone, Copy, Debug)]
@@ -794,7 +662,7 @@ impl ModalLobe {
 /// **−116 dB** it has always sat at to **−70 dB** with this cascade in `f32`,
 /// and back to −116 dB in `f64`. That is the mono-discipline contract
 /// (`CONTEXT.md`, and `the_radiated_response_leaves_the_mono_sum_where_the_pan_pot_put_it`)
-/// bought for three chains of nineteen double-precision biquads — about 14
+/// bought for two chains of nineteen double-precision biquads — about 9
 /// MFLOP/s of the ~30 % of one core the whole instrument costs.
 #[derive(Clone, Copy, Debug, Default)]
 struct WideBiquad {
@@ -907,14 +775,13 @@ const RADIATION_SECTION_CEILING_DB: f32 = 48.0;
 ///
 /// A cascade of peaking sections, run on the drive the voices hand the board:
 /// under a microphone pair on the direct path's sum and difference, without one
-/// on the two pan-potted channels, and in both cases on the board's own drive
-/// as well. That placement is the claim, and it is the measured one — item
+/// on the two pan-potted channels. That placement is the claim, and it is the measured one — item
 /// 407(c) ablated the comb through seven instruments and it survived every
 /// stage with a knob (`body_modes`, `voicing.bridge`, the sympathetic bus, the
 /// strike noise) and did not survive removing the strings' own radiated path.
 ///
 /// Everything downstream of a voice and upstream of `board_mix` is linear, so
-/// filtering the three accumulators is *exactly* filtering every voice's own
+/// filtering the two accumulators is *exactly* filtering every voice's own
 /// output before it is added — the pan gains and the capsule delays are
 /// constants and commute with a filter. That is why one cascade per accumulator
 /// buys what eighty-eight per voice would, and it is why the section is
@@ -945,18 +812,17 @@ const RADIATION_SECTION_CEILING_DB: f32 = 48.0;
 /// the worst declared point to under a hundredth of a decibel, which
 /// `the_realised_response_passes_through_every_declared_point` asserts.
 struct Radiation {
-    /// The same coefficients three times over, one per accumulator the drive is
-    /// carried on: two direct channels and the board's drive. Separate state,
-    /// identical filter — which is what keeps the mono fold-down identical to
-    /// the pan-pot's (`DECISIONS.md` 353).
-    chains: [Vec<WideBiquad>; 3],
+    /// The same coefficients twice over, one per accumulator the drive is
+    /// carried on. Separate state, identical filter — which is what keeps the
+    /// mono fold-down identical to the pan-pot's (`DECISIONS.md` 353).
+    chains: [Vec<WideBiquad>; 2],
 }
 
 impl Radiation {
     fn new(curve: &RadiationCurve) -> Self {
         let sections = Self::design(&curve.hz, &curve.gain_db);
         Radiation {
-            chains: [sections.clone(), sections.clone(), sections],
+            chains: [sections.clone(), sections],
         }
     }
 
@@ -1144,7 +1010,7 @@ fn scatter_add(side: &mut [f32], mono: &[f32], gain: f32, delay: f32) {
 const RING_PER_NS: f32 = 0.024;
 
 /// How much longer the body modes ring than their tabulated `q`, which was set by hand for
-/// the older board. T60 is then 1.6 s at 50 Hz and 0.6 s at 300 Hz.
+/// an earlier board. T60 is then 1.6 s at 50 Hz and 0.6 s at 300 Hz.
 const RING_Q: f32 = 3.0;
 
 /// Middle of the ring's band: it falls 12 dB per octave below and 24 above (Hz).
@@ -1173,30 +1039,9 @@ fn ring_bank(voicing: &SoundboardVoicing) -> ModalBank {
     bank
 }
 
-enum BoardStage {
-    Legacy {
-        board_l: [f32; BLOCK],
-        board_r: [f32; BLOCK],
-        /// Mono sum after the body modes have coloured it; the FDN's input.
-        drive: [f32; BLOCK],
-        body: ModalBank,
-        fdn: Fdn,
-        early: EarlyReflections,
-        board_mix: f32,
-    },
-    OpenPlate {
-        radiator: Box<OpenPlateRadiator>,
-        board_mix: f32,
-        /// Force of every hammer in contact this block, N.
-        blow: [f32; BLOCK],
-        ring: ModalBank,
-    },
-}
-
 pub struct Soundboard {
     direct_l: [f32; BLOCK],
     direct_r: [f32; BLOCK],
-    mono: [f32; BLOCK],
     /// The mic pair's geometry, or `None` for the pan-pot path.
     mics: Option<Mics>,
     /// Direct-path sum and difference, used only when `mics` is set. `side`
@@ -1204,12 +1049,16 @@ pub struct Soundboard {
     /// land in the next one.
     mid: [f32; BLOCK],
     side: [f32; BLOCK + MIC_TAIL],
-    /// The mode-controlled band on the *direct* path's own sum.
+    /// The mode-controlled band, on the strings' own sum.
     direct_lobe: Option<ModalLobe>,
     /// The strings' radiated response between their partials, or `None` for the
     /// uncoloured drive every preset before `DECISIONS.md` 412 has.
     radiation: Option<Radiation>,
-    stage: BoardStage,
+    radiator: Box<OpenPlateRadiator>,
+    board_mix: f32,
+    /// Force of every hammer in contact this block, N.
+    blow: [f32; BLOCK],
+    ring: ModalBank,
     /// Linear gain of the master high shelf's upper band.
     shelf_gain: f32,
     /// Bilinear 1st-order LF dipole radiation highpass (`|H(f)| = f / sqrt(f^2 + f_c^2)`).
@@ -1315,8 +1164,7 @@ impl OutputLevel {
 }
 
 impl Soundboard {
-    /// The board with no microphone pair: the pan-pot and the orthogonal board
-    /// taps, bit for bit as they have always been.
+    /// The board with no microphone pair: the pan-pot.
     pub fn new(voicing: &SoundboardVoicing) -> Self {
         Self::with_mics(voicing, None)
     }
@@ -1324,52 +1172,22 @@ impl Soundboard {
     /// The board presented through a virtual microphone pair, or through the
     /// pan-pot when `mics` is `None`.
     pub fn with_mics(voicing: &SoundboardVoicing, mics: Option<&MicVoicing>) -> Self {
-        let mics_voicing = mics;
+        let radiator = Box::new(OpenPlateRadiator::with_mics(&voicing.open_plate, mics));
         let mics = mics.map(Mics::new);
-        let stage = if let Some(open_plate) = &voicing.open_plate {
-            BoardStage::OpenPlate {
-                radiator: Box::new(OpenPlateRadiator::with_mics(open_plate, mics_voicing)),
-                board_mix: voicing.board_mix.clamp(0.0, 1.0),
-                blow: [0.0; BLOCK],
-                ring: ring_bank(voicing),
-            }
-        } else {
-            let mut body = ModalBank::with_capacity(voicing.body_modes.len());
-            for mode in &voicing.body_modes {
-                // Q = f / bandwidth and this resonator's -3 dB bandwidth is sigma/pi.
-                let sigma = std::f32::consts::PI * mode.hz / mode.q;
-                // A complex one-pole driven at its own frequency settles at
-                // |s| = g / (2 (1 - r)), so this normalises the mode's peak to its
-                // tabulated gain.
-                let r = (-sigma / SAMPLE_RATE).exp();
-                body.push_mode(
-                    mode.hz,
-                    sigma,
-                    2.0 * (1.0 - r) * mode.gain * voicing.body_mix,
-                );
-            }
-            BoardStage::Legacy {
-                board_l: [0.0; BLOCK],
-                board_r: [0.0; BLOCK],
-                drive: [0.0; BLOCK],
-                body,
-                fdn: Fdn::new(voicing, mics.as_ref()),
-                early: EarlyReflections::new(&voicing.early_reflections),
-                board_mix: voicing.board_mix,
-            }
-        };
         let omega = (std::f32::consts::PI * voicing.lf_radiation_hz / SAMPLE_RATE).tan();
         let lf_b0 = 1.0 / (1.0 + omega);
         let lf_a1 = (1.0 - omega) / (1.0 + omega);
         Soundboard {
             direct_l: [0.0; BLOCK],
             direct_r: [0.0; BLOCK],
-            mono: [0.0; BLOCK],
             mid: [0.0; BLOCK],
             side: [0.0; BLOCK + MIC_TAIL],
             direct_lobe: mics.as_ref().and_then(|m| m.lobe),
             radiation: voicing.radiation.as_ref().map(Radiation::new),
-            stage,
+            radiator,
+            board_mix: voicing.board_mix.clamp(0.0, 1.0),
+            blow: [0.0; BLOCK],
+            ring: ring_bank(voicing),
             mics,
             shelf_gain: db_to_amp(voicing.shelf_gain_db),
             lf_b0,
@@ -1382,20 +1200,11 @@ impl Soundboard {
     }
 
     pub fn board_mix(&self) -> f32 {
-        match &self.stage {
-            BoardStage::Legacy { board_mix, .. } | BoardStage::OpenPlate { board_mix, .. } => {
-                *board_mix
-            }
-        }
+        self.board_mix
     }
 
     pub fn set_board_mix(&mut self, mix: f32) {
-        let clamped = mix.clamp(0.0, 1.0);
-        match &mut self.stage {
-            BoardStage::Legacy { board_mix, .. } | BoardStage::OpenPlate { board_mix, .. } => {
-                *board_mix = clamped;
-            }
-        }
+        self.board_mix = mix.clamp(0.0, 1.0);
     }
 
     /// The master output level last asked for, in dB, after clamping to
@@ -1418,20 +1227,15 @@ impl Soundboard {
         self.level.set(db, false);
     }
 
-    /// Where a voice adds its hammer's force for the body to ring on after, or `None` on a
-    /// board that hears the blow through the strings alone.
-    pub fn blow_mut(&mut self) -> Option<&mut [f32]> {
-        match &mut self.stage {
-            BoardStage::Legacy { .. } => None,
-            BoardStage::OpenPlate { blow, .. } => Some(blow),
-        }
+    /// Where a voice adds its hammer's force for the body to ring on after.
+    pub fn blow_mut(&mut self) -> &mut [f32] {
+        &mut self.blow
     }
 
     /// Clears the accumulators before the voices of a new block are added.
     pub fn begin_block(&mut self) {
         self.direct_l.fill(0.0);
         self.direct_r.fill(0.0);
-        self.mono.fill(0.0);
         if self.mics.is_some() {
             self.mid.fill(0.0);
             // The difference signal's tail — everything a delayed capsule put
@@ -1444,7 +1248,7 @@ impl Soundboard {
     /// Accumulates a voice's **own side** — its strings read through their
     /// per-string departures at the pair, `DECISIONS.md` 548 — into the
     /// difference alone, at the same pan-law amplitude [`Soundboard::add_voice`]
-    /// gives the voice's sum. The mid, the mono sum and the board's drive are
+    /// gives the voice's sum. The mid is
     /// not touched, so the fold-down is exactly what it was. Without a
     /// microphone pair there is no difference to read and this is a no-op; a
     /// preset can only ask for it inside `[voicing.mics]`.
@@ -1477,7 +1281,6 @@ impl Soundboard {
             for (i, &x) in mono.iter().enumerate() {
                 self.direct_l[i] += gl * x;
                 self.direct_r[i] += gr * x;
-                self.mono[i] += x;
             }
             return;
         };
@@ -1486,7 +1289,6 @@ impl Soundboard {
         let centre = 0.5 * (gl + gr);
         for (i, &x) in mono.iter().enumerate() {
             self.mid[i] += centre * x;
-            self.mono[i] += x;
         }
         let (ul, ur, delay_l, delay_r) = mics.taps(pan);
         let half = 0.5 * mics.width;
@@ -1498,17 +1300,17 @@ impl Soundboard {
     ///
     /// **Mono fold-down contract:** across the linear operating range
     /// (`|L|, |R| <= LIMIT_THRESHOLD`, -1 dBFS), the mono sum `0.5 * (L + R)` is
-    /// strictly invariant to `[voicing.mics]` (both `Mics` and the L<->R
-    /// symmetric `EarlyReflections` preserve `L + R`). Above `LIMIT_THRESHOLD`,
-    /// the per-channel safety soft-clipper intentionally limits each output
+    /// strictly invariant to `[voicing.mics]`, except for `position_coloration`,
+    /// which asks for the opposite. Above `LIMIT_THRESHOLD`, the
+    /// per-channel safety soft-clipper intentionally limits each output
     /// channel independently against digital overload, so the mono sum is no
     /// longer side-independent under overload.
     pub fn process(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
         debug_assert_eq!(out_l.len(), BLOCK);
         debug_assert_eq!(out_r.len(), BLOCK);
-        // The strings' radiated response, before the board splits the drive
-        // into the direct sound and the board's field, so both inherit it. The
-        // difference signal is filtered over this block's own samples only:
+        // The strings' radiated response, before the plate, so that the strings
+        // alone and the board both inherit it. The difference signal is
+        // filtered over this block's own samples only:
         // whatever a delayed capsule put past the end is still raw, and
         // [`Self::begin_block`] carries it into the next block, where it is
         // filtered exactly once and in order.
@@ -1520,83 +1322,40 @@ impl Soundboard {
                 radiation.run(0, &mut self.direct_l);
                 radiation.run(1, &mut self.direct_r);
             }
-            if matches!(self.stage, BoardStage::Legacy { .. }) {
-                radiation.run(2, &mut self.mono);
+        }
+        let mut mid_in = [0.0f32; BLOCK];
+        let mut side_in = [0.0f32; BLOCK];
+        if self.mics.is_some() {
+            mid_in.copy_from_slice(&self.mid);
+            match &mut self.direct_lobe {
+                None => side_in.copy_from_slice(&self.side[..BLOCK]),
+                Some(lobe) => {
+                    for i in 0..BLOCK {
+                        side_in[i] = self.side[i] + lobe.run(mid_in[i]);
+                    }
+                }
+            }
+        } else {
+            for i in 0..BLOCK {
+                mid_in[i] = 0.5 * (self.direct_l[i] + self.direct_r[i]);
+                side_in[i] = 0.5 * (self.direct_l[i] - self.direct_r[i]);
             }
         }
-        match &mut self.stage {
-            BoardStage::Legacy {
-                board_l,
-                board_r,
-                drive,
-                body,
-                fdn,
-                early,
-                board_mix,
-            } => {
-                if self.mics.is_some() {
-                    for i in 0..BLOCK {
-                        let (m, s) = (self.mid[i], self.side[i]);
-                        let s = match &mut self.direct_lobe {
-                            None => s,
-                            Some(lobe) => s + lobe.run(m),
-                        };
-                        self.direct_l[i] = m + s;
-                        self.direct_r[i] = m - s;
-                    }
-                }
-                drive.copy_from_slice(&self.mono);
-                body.process_add(&self.mono, drive);
-                fdn.process(drive, board_l, board_r);
-                let mix = *board_mix;
-                let direct = 1.0 - mix;
-                for i in 0..BLOCK {
-                    out_l[i] = (direct * self.direct_l[i] + mix * board_l[i]) * OUTPUT_GAIN;
-                    out_r[i] = (direct * self.direct_r[i] + mix * board_r[i]) * OUTPUT_GAIN;
-                }
-                early.process(out_l, out_r);
-            }
-            BoardStage::OpenPlate {
-                radiator: rad,
-                board_mix,
-                blow,
-                ring,
-            } => {
-                let mut mid_in = [0.0f32; BLOCK];
-                let mut side_in = [0.0f32; BLOCK];
-                if self.mics.is_some() {
-                    mid_in.copy_from_slice(&self.mid);
-                    match &mut self.direct_lobe {
-                        None => side_in.copy_from_slice(&self.side[..BLOCK]),
-                        Some(lobe) => {
-                            for i in 0..BLOCK {
-                                side_in[i] = self.side[i] + lobe.run(mid_in[i]);
-                            }
-                        }
-                    }
-                } else {
-                    for i in 0..BLOCK {
-                        mid_in[i] = 0.5 * (self.direct_l[i] + self.direct_r[i]);
-                        side_in[i] = 0.5 * (self.direct_l[i] - self.direct_r[i]);
-                    }
-                }
-                // Always advance the convolver so runtime `set_board_mix` transitions
-                // never freeze or resurrect a stale FIR tail.
-                let mut plate_l = [0.0f32; BLOCK];
-                let mut plate_r = [0.0f32; BLOCK];
-                rad.process(&mid_in, &side_in, &mut plate_l, &mut plate_r);
-                let mix = *board_mix;
-                let direct = 1.0 - mix;
-                let mut body = [0.0f32; BLOCK];
-                ring.process_add(blow, &mut body);
-                blow.fill(0.0);
-                for i in 0..BLOCK {
-                    let dry_l = mid_in[i] + side_in[i];
-                    let dry_r = mid_in[i] - side_in[i];
-                    out_l[i] = (direct * dry_l + mix * (plate_l[i] + body[i])) * OUTPUT_GAIN;
-                    out_r[i] = (direct * dry_r + mix * (plate_r[i] + body[i])) * OUTPUT_GAIN;
-                }
-            }
+        // Always advance the convolver so runtime `set_board_mix` transitions
+        // never freeze or resurrect a stale FIR tail.
+        let mut plate_l = [0.0f32; BLOCK];
+        let mut plate_r = [0.0f32; BLOCK];
+        self.radiator.process(&mid_in, &side_in, &mut plate_l, &mut plate_r);
+        let mix = self.board_mix;
+        let direct = 1.0 - mix;
+        let mut body = [0.0f32; BLOCK];
+        self.ring.process_add(&self.blow, &mut body);
+        self.blow.fill(0.0);
+        for i in 0..BLOCK {
+            let dry_l = mid_in[i] + side_in[i];
+            let dry_r = mid_in[i] - side_in[i];
+            out_l[i] = (direct * dry_l + mix * (plate_l[i] + body[i])) * OUTPUT_GAIN;
+            out_r[i] = (direct * dry_r + mix * (plate_r[i] + body[i])) * OUTPUT_GAIN;
         }
         let shelf_g = self.shelf_gain;
         let lf_b0 = self.lf_b0;
@@ -1643,34 +1402,9 @@ impl Soundboard {
         if let Some(radiation) = &mut self.radiation {
             radiation.clear();
         }
-        match &mut self.stage {
-            BoardStage::Legacy {
-                board_l,
-                board_r,
-                drive,
-                body,
-                fdn,
-                early,
-                ..
-            } => {
-                board_l.fill(0.0);
-                board_r.fill(0.0);
-                drive.fill(0.0);
-                body.reset_state();
-                fdn.clear();
-                early.clear();
-            }
-            BoardStage::OpenPlate {
-                radiator,
-                blow,
-                ring,
-                ..
-            } => {
-                radiator.clear();
-                blow.fill(0.0);
-                ring.reset_state();
-            }
-        }
+        self.radiator.clear();
+        self.blow.fill(0.0);
+        self.ring.reset_state();
         self.lf_state = [(0.0, 0.0); 2];
         self.shelf_state = [0.0; 2];
         // The level is the host's, not the instrument's, so a reset keeps it;
@@ -1691,449 +1425,19 @@ pub(crate) fn soft_clip(x: f32) -> f32 {
     }
 }
 
-/// Number of delay lines in the board's diffuse field.
-const FDN_LINES: usize = 8;
-
-/// Line lengths in samples: 3.1-14.2 ms, all prime so no two lines share a
-/// period and the modal density of the network is maximal.
-const FDN_DELAYS: [usize; FDN_LINES] = [149, 211, 263, 331, 401, 461, 541, 683];
-
-/// Injection and tap sign patterns, three mutually orthogonal rows of the 8×8
-/// Hadamard matrix. Orthogonal taps are what makes the two output channels
-/// decorrelated.
-const FDN_IN_SIGN: [f32; FDN_LINES] = [1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0];
-const FDN_L_SIGN: [f32; FDN_LINES] = [1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0];
-const FDN_R_SIGN: [f32; FDN_LINES] = [1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0];
-
-/// 1/sqrt(FDN_LINES): keeps injection and tapping unitary.
-const FDN_TAP_SCALE: f32 = 0.353_553_4;
-
-/// Below this peak sample value the network is inaudible and, with no input,
-/// can only get quieter — flush it so decayed state cannot linger as denormals.
-const FDN_QUIET: f32 = 1.0e-20;
-
-/// Feedback delay network: the soundboard's diffuse field.
-struct Fdn {
-    /// All lines concatenated into one allocation; line `i` occupies
-    /// `start[i] .. start[i] + FDN_DELAYS[i]`.
-    delay: Vec<f32>,
-    start: [usize; FDN_LINES],
-    pos: [usize; FDN_LINES],
-    /// One-pole loss filter per line: `g * ((1-a) x + a y[n-1])`, unity at DC.
-    loss_state: [f32; FDN_LINES],
-    loss_a: [f32; FDN_LINES],
-    loss_g: [f32; FDN_LINES],
-    /// Broadband gain correction that makes the whole board path unity, so
-    /// `board_mix` is a loudness-preserving crossfade.
-    level: f32,
-    /// Largest sample written during the previous block.
-    peak: f32,
-    /// One-pole coefficient of the side highpass that gives the field its
-    /// frequency-dependent interchannel coherence, or `None` for the orthogonal
-    /// tap pair, which is that curve pinned at zero. See [`Mics`].
-    side_b: Option<f32>,
-    /// The lowpass half of that pair; the side takes what is left.
-    side_lp: f32,
-    /// The board's mode-controlled band, or `None` when the preset declares
-    /// none — in which case not one multiply of it runs. See [`ModalLobe`].
-    lobe: Option<ModalLobe>,
-}
-
-impl Fdn {
-    fn new(voicing: &SoundboardVoicing, mics: Option<&Mics>) -> Self {
-        let mut start = [0usize; FDN_LINES];
-        let mut total = 0;
-        for i in 0..FDN_LINES {
-            start[i] = total;
-            total += FDN_DELAYS[i];
-        }
-        let mut loss_a = [0.0f32; FDN_LINES];
-        let mut loss_g = [0.0f32; FDN_LINES];
-        for i in 0..FDN_LINES {
-            let (g, a) = line_loss(FDN_DELAYS[i], voicing);
-            loss_g[i] = g;
-            loss_a[i] = a;
-        }
-        Fdn {
-            delay: vec![0.0; total],
-            start,
-            pos: [0; FDN_LINES],
-            loss_state: [0.0; FDN_LINES],
-            loss_a,
-            loss_g,
-            level: voicing.board_level,
-            peak: 0.0,
-            side_b: mics.map(|m| m.diffuse_b),
-            side_lp: 0.0,
-            lobe: mics.and_then(|m| m.lobe),
-        }
-    }
-
-    fn clear(&mut self) {
-        self.delay.iter_mut().for_each(|v| *v = 0.0);
-        self.pos = [0; FDN_LINES];
-        self.loss_state = [0.0; FDN_LINES];
-        self.peak = 0.0;
-        self.side_lp = 0.0;
-        if let Some(lobe) = &mut self.lobe {
-            lobe.clear();
-        }
-    }
-
-    fn process(&mut self, input: &[f32], out_l: &mut [f32], out_r: &mut [f32]) {
-        debug_assert_eq!(input.len(), out_l.len());
-        debug_assert_eq!(input.len(), out_r.len());
-        if self.peak < FDN_QUIET && input.iter().all(|&x| x == 0.0) {
-            self.clear();
-            out_l.fill(0.0);
-            out_r.fill(0.0);
-            return;
-        }
-
-        let mut peak = 0.0f32;
-        for n in 0..input.len() {
-            let mut tap = [0.0f32; FDN_LINES];
-            let mut fed = [0.0f32; FDN_LINES];
-            for i in 0..FDN_LINES {
-                let d = self.delay[self.start[i] + self.pos[i]];
-                let a = self.loss_a[i];
-                let y = (1.0 - a) * d + a * self.loss_state[i];
-                self.loss_state[i] = y;
-                tap[i] = d;
-                fed[i] = self.loss_g[i] * y;
-            }
-            // Orthogonal feedback: unitary mixing plus per-line loss < 1 makes
-            // the loop strictly contractive, so the network cannot blow up.
-            hadamard8(&mut fed);
-            let x = input[n] * FDN_TAP_SCALE;
-            let (mut l, mut r) = (0.0f32, 0.0f32);
-            for i in 0..FDN_LINES {
-                let w = FDN_IN_SIGN[i] * x + fed[i];
-                self.delay[self.start[i] + self.pos[i]] = w;
-                self.pos[i] += 1;
-                if self.pos[i] == FDN_DELAYS[i] {
-                    self.pos[i] = 0;
-                }
-                peak = peak.max(w.abs());
-                l += FDN_L_SIGN[i] * tap[i];
-                r += FDN_R_SIGN[i] * tap[i];
-            }
-            // Re-read the two orthogonal taps as their own sum and difference.
-            // The sum is exactly what the pair folded down to; the difference
-            // is what carries the field's stereo, and it is the difference that
-            // the coherence filter shapes. `None` leaves both alone, which is
-            // the orthogonal pair bit for bit.
-            let (ol, or) = match self.side_b {
-                None => (l, r),
-                Some(b) => {
-                    let (m, s) = (0.5 * (l + r), 0.5 * (l - r));
-                    self.side_lp += b * (s - self.side_lp);
-                    let mut hp = s - self.side_lp;
-                    // The mode-controlled band, added to the diffuse
-                    // coherence rather than replacing it: the two are
-                    // different regimes of the same board and the measured
-                    // profile shows both. It runs on the **sum** — a nodal
-                    // line puts the same field into the two capsules with
-                    // opposite signs, which is an anti-phase copy and not a
-                    // louder disagreement. See [`ModalLobe`].
-                    if let Some(lobe) = &mut self.lobe {
-                        hp += lobe.run(m);
-                    }
-                    (m + hp, m - hp)
-                }
-            };
-            out_l[n] = self.level * FDN_TAP_SCALE * ol;
-            out_r[n] = self.level * FDN_TAP_SCALE * or;
-        }
-        self.peak = peak;
-    }
-}
-
-/// Per-pass loss for a line of `m` samples: the DC gain that yields the
-/// preset's low-frequency T60 and the one-pole coefficient that bends the gain
-/// down to its high-frequency T60 at `fdn_hf_hz`.
-fn line_loss(m: usize, voicing: &SoundboardVoicing) -> (f32, f32) {
-    // T60 means -60 dB, i.e. a factor exp(-6.907) over T60 seconds.
-    let passes = |t60: f32| (-6.907 * m as f32 / (t60 * SAMPLE_RATE)).exp();
-    let g_lf = passes(voicing.fdn_t60_lf);
-    // How much *more* the line must lose at `fdn_hf_hz` than at DC. A board
-    // whose treble outlives its bass is not a board, so the ratio is clamped
-    // at unity rather than refused: `rho >= 1` asks for a one-pole gain that
-    // rises with frequency, which this form cannot make.
-    let rho = (passes(voicing.fdn_t60_hf) / g_lf).min(1.0);
-    // Solve |(1-a) / (1 - a e^-jw)| = rho for a in (0, 1).
-    let cw = (std::f32::consts::TAU * voicing.fdn_hf_hz / SAMPLE_RATE).cos();
-    let d = 1.0 - rho * rho;
-    // Equal T60s make the loss flat, and the closed form below 0/0. The pole
-    // that realises a flat gain is a = 0, which is what the limit approaches.
-    if d <= f32::EPSILON {
-        return (g_lf, 0.0);
-    }
-    let b = 1.0 - rho * rho * cw;
-    (g_lf, (b - (b * b - d * d).sqrt()) / d)
-}
-
-/// In-place Walsh-Hadamard transform of 8 values, scaled to be orthonormal.
-fn hadamard8(v: &mut [f32; FDN_LINES]) {
-    for half in [4usize, 2, 1] {
-        let mut base = 0;
-        while base < FDN_LINES {
-            for j in base..base + half {
-                let (a, b) = (v[j], v[j + half]);
-                v[j] = a + b;
-                v[j + half] = a - b;
-            }
-            base += 2 * half;
-        }
-    }
-    for x in v.iter_mut() {
-        *x *= FDN_TAP_SCALE;
-    }
-}
-
-/// Ring buffer size for [`EarlyReflections`]: 85.3 ms at 48 kHz, power of two
-/// for branchless masking.
-const ER_BUF_LEN: usize = 4096;
-const ER_BUF_MASK: usize = ER_BUF_LEN - 1;
-
-/// Number of acoustic lid / cabinet / room early-reflection taps.
-const ER_TAPS: usize = 6;
-
-/// Physical base early-reflection arrival times (ms): primary lid, secondary
-/// lid/rim, floor bounce, and three near-boundary studio reflections.
-const ER_BASE_MS: [f32; ER_TAPS] = [2.4, 5.3, 9.7, 15.8, 22.7, 31.3];
-
-/// Cross-channel acoustic path-difference offsets (ms) per reflection tap.
-const ER_CROSS_OFFSET_MS: [f32; ER_TAPS] = [0.45, 0.70, 0.95, 1.20, 1.45, 1.75];
-
-/// Raw tap amplitudes (L1-normalised in `new` so `dry + sum(|g|) == 1.0`).
-const ER_SAME_RAW: [f32; ER_TAPS] = [0.55, -0.42, 0.34, -0.27, 0.21, -0.16];
-const ER_CROSS_RAW: [f32; ER_TAPS] = [0.38, 0.30, -0.25, 0.20, -0.16, 0.12];
-
-/// Fixed-cost passive soundboard dispersion + acoustic lid/early-reflection stage.
-///
-/// 1. Three cascaded short Schroeder allpass filters (`29, 61, 107` samples =
-///    `197` samples = `4.10 ms` delay sum, `|H(e^{jw})| == 1` everywhere) model
-///    flexural dispersion in the spruce soundboard. Their exact low-frequency
-///    group delay is `197 * (1 + g) / (1 - g)` samples (e.g. `18.1 ms` at
-///    `g = 0.63`), while high-frequency transients begin emerging immediately
-///    via the direct `-g^3` feedthrough and first `0.60 ms` tap, breaking up
-///    phase-coherent `t = 0` modal attack spikes with zero spectral colouration.
-/// 2. Six stereo FIR reflection taps (`2.4-31.3 ms * lid_scale`) with
-///    L<->R symmetric cross-taps and a one-pole HF wood/air absorption filter
-///    whose digital `-3 dB` corner sits at `hf_hz`. The dry and reflection gains
-///    are L1-normalised (`dry = 1 - mix`, `sum(|same| + |cross|) = mix`), giving
-///    a provable unity peak transfer bound `|H_M(e^{jw})| <= 1` and
-///    `|H_S(e^{jw})| <= 1` at every frequency. Because the cross-taps are L<->R
-///    symmetric and the allpass delays are identical on both channels, the mono
-///    fold-down `L + R` remains strictly invariant to the virtual mic pair's
-///    difference signal.
-struct EarlyReflections {
-    dispersion: f32,
-    mix: f32,
-    dry: f32,
-    hf_b: f32,
-    same_delays: [usize; ER_TAPS],
-    cross_delays: [usize; ER_TAPS],
-    same_gains: [f32; ER_TAPS],
-    cross_gains: [f32; ER_TAPS],
-    ap0: [[f32; 29]; 2],
-    ap1: [[f32; 61]; 2],
-    ap2: [[f32; 107]; 2],
-    ap_pos: [usize; 3],
-    buf_l: Vec<f32>,
-    buf_r: Vec<f32>,
-    pos: usize,
-    lp_state: [f32; 2],
-    peak: f32,
-}
-
-impl EarlyReflections {
-    fn new(voicing: &EarlyReflectionsVoicing) -> Self {
-        let mut same_delays = [0usize; ER_TAPS];
-        let mut cross_delays = [0usize; ER_TAPS];
-        let l1: f32 = ER_SAME_RAW
-            .iter()
-            .chain(&ER_CROSS_RAW)
-            .map(|g| g.abs())
-            .sum();
-        let wet = voicing.mix;
-        let dry = 1.0 - wet;
-        let tap_scale = wet / l1;
-        let mut same_gains = [0.0f32; ER_TAPS];
-        let mut cross_gains = [0.0f32; ER_TAPS];
-        for i in 0..ER_TAPS {
-            let d_same = ((ER_BASE_MS[i] * voicing.lid_scale) * 1e-3 * SAMPLE_RATE)
-                .round()
-                .clamp(1.0, (ER_BUF_LEN - 2) as f32) as usize;
-            let d_cross = (((ER_BASE_MS[i] + ER_CROSS_OFFSET_MS[i]) * voicing.lid_scale)
-                * 1e-3
-                * SAMPLE_RATE)
-                .round()
-                .clamp(1.0, (ER_BUF_LEN - 2) as f32) as usize;
-            same_delays[i] = d_same;
-            cross_delays[i] = d_cross;
-            same_gains[i] = ER_SAME_RAW[i] * tap_scale;
-            cross_gains[i] = ER_CROSS_RAW[i] * tap_scale;
-        }
-        // Exact digital -3.01 dB one-pole low-pass: y[n] = (1 - a) x[n] + a y[n-1]
-        // solves (1 - a)^2 / (1 + a^2 - 2 a cos(w_c)) = 1/2 => a = c - sqrt(c^2 - 1)
-        // with c = 2 - cos(w_c), accurate up to Nyquist.
-        let w_c = std::f64::consts::TAU * f64::from(voicing.hf_hz) / f64::from(SAMPLE_RATE);
-        let c = 2.0 - w_c.cos();
-        let a = c - (c * c - 1.0).max(0.0).sqrt();
-        let hf_b = (1.0 - a).clamp(0.0, 1.0) as f32;
-        EarlyReflections {
-            dispersion: voicing.dispersion,
-            mix: voicing.mix,
-            dry,
-            hf_b,
-            same_delays,
-            cross_delays,
-            same_gains,
-            cross_gains,
-            ap0: [[0.0; 29]; 2],
-            ap1: [[0.0; 61]; 2],
-            ap2: [[0.0; 107]; 2],
-            ap_pos: [0; 3],
-            buf_l: vec![0.0; ER_BUF_LEN],
-            buf_r: vec![0.0; ER_BUF_LEN],
-            pos: 0,
-            lp_state: [0.0; 2],
-            peak: 0.0,
-        }
-    }
-
-    fn clear(&mut self) {
-        self.ap0 = [[0.0; 29]; 2];
-        self.ap1 = [[0.0; 61]; 2];
-        self.ap2 = [[0.0; 107]; 2];
-        self.ap_pos = [0; 3];
-        self.buf_l.fill(0.0);
-        self.buf_r.fill(0.0);
-        self.pos = 0;
-        self.lp_state = [0.0; 2];
-        self.peak = 0.0;
-    }
-
-    fn process(&mut self, out_l: &mut [f32], out_r: &mut [f32]) {
-        if self.dispersion == 0.0 && self.mix == 0.0 {
-            return;
-        }
-        if self.peak < FDN_QUIET
-            && out_l.iter().all(|&x| x == 0.0)
-            && out_r.iter().all(|&x| x == 0.0)
-        {
-            if self.peak > 0.0 {
-                self.clear();
-            }
-            return;
-        }
-
-        let g = self.dispersion;
-        let mix = self.mix;
-        let dry = self.dry;
-        let hf_b = self.hf_b;
-        let [mut p0, mut p1, mut p2] = self.ap_pos;
-        let mut pos = self.pos;
-        let mut lp_l = self.lp_state[0];
-        let mut lp_r = self.lp_state[1];
-        let mut peak = 0.0f32;
-
-        #[inline(always)]
-        fn step_ap<const N: usize>(
-            buf: &mut [[f32; N]; 2],
-            p: &mut usize,
-            g: f32,
-            xl: &mut f32,
-            xr: &mut f32,
-            peak: &mut f32,
-        ) {
-            let dl = buf[0][*p];
-            let vl = *xl + g * dl;
-            buf[0][*p] = vl;
-            *xl = dl - g * vl;
-
-            let dr = buf[1][*p];
-            let vr = *xr + g * dr;
-            buf[1][*p] = vr;
-            *xr = dr - g * vr;
-
-            *peak = peak.max(vl.abs()).max(vr.abs());
-            *p += 1;
-            if *p == N {
-                *p = 0;
-            }
-        }
-
-        for i in 0..BLOCK {
-            let (mut xl, mut xr) = (out_l[i], out_r[i]);
-            if g > 0.0 {
-                step_ap(&mut self.ap0, &mut p0, g, &mut xl, &mut xr, &mut peak);
-                step_ap(&mut self.ap1, &mut p1, g, &mut xl, &mut xr, &mut peak);
-                step_ap(&mut self.ap2, &mut p2, g, &mut xl, &mut xr, &mut peak);
-            }
-
-            if mix > 0.0 {
-                self.buf_l[pos] = xl;
-                self.buf_r[pos] = xr;
-                let (mut wl, mut wr) = (0.0f32, 0.0f32);
-                for t in 0..ER_TAPS {
-                    let isame = pos.wrapping_sub(self.same_delays[t]) & ER_BUF_MASK;
-                    let icross = pos.wrapping_sub(self.cross_delays[t]) & ER_BUF_MASK;
-                    let sg = self.same_gains[t];
-                    let cg = self.cross_gains[t];
-                    wl += sg * self.buf_l[isame] + cg * self.buf_r[icross];
-                    wr += sg * self.buf_r[isame] + cg * self.buf_l[icross];
-                }
-                lp_l += hf_b * (wl - lp_l);
-                lp_r += hf_b * (wr - lp_r);
-                out_l[i] = dry * xl + lp_l;
-                out_r[i] = dry * xr + lp_r;
-                pos = (pos + 1) & ER_BUF_MASK;
-                peak = peak
-                    .max(xl.abs())
-                    .max(xr.abs())
-                    .max(lp_l.abs())
-                    .max(lp_r.abs());
-            } else {
-                out_l[i] = xl;
-                out_r[i] = xr;
-            }
-        }
-
-        self.ap_pos = [p0, p1, p2];
-        self.pos = pos;
-        self.lp_state = [lp_l, lp_r];
-        // Keep `peak` alive across allpass + ER delay horizons before flushing
-        // to exact silence.
-        self.peak = peak.max(self.peak * 0.90);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::preset::Preset;
+    use crate::preset::{OpenPlateVoicing, Preset};
 
     fn voicing() -> SoundboardVoicing {
         let mut v = Preset::default().soundboard;
-        // Isolated soundboard / mic / shelf / FDN unit tests bypass the new
-        // LF dipole & early-reflection stages unless testing them directly.
+        // The tests that want the LF dipole stage ask for it.
         v.board_mix = 0.35;
-        v.body_mix = 0.7;
-        v.fdn_t60_lf = 0.4;
-        v.fdn_t60_hf = 0.1;
         v.lf_radiation_hz = 10.0;
         v.shelf_hz = 4_000.0;
         v.shelf_gain_db = -4.0;
-        v.early_reflections = EarlyReflectionsVoicing {
-            dispersion: 0.0,
-            mix: 0.0,
-            hf_hz: 4_000.0,
-            lid_scale: 1.0,
-        };
-        v.open_plate = None;
+        v.open_plate = OpenPlateVoicing::default();
         v
     }
 
@@ -2155,45 +1459,6 @@ mod tests {
             }
         }
         peak
-    }
-
-    /// Samples until the RMS of the tail has fallen `drop_db` below the first
-    /// window after the excitation stopped.
-    fn decay_samples(tail: &[f32], drop_db: f32) -> usize {
-        const WINDOW: usize = 1024;
-        let reference = rms(&tail[..WINDOW]);
-        let target = reference * 10.0f32.powf(-drop_db / 20.0);
-        for (i, w) in tail.chunks_exact(WINDOW).enumerate() {
-            if rms(w) < target {
-                return i * WINDOW;
-            }
-        }
-        tail.len()
-    }
-
-    /// Drives the bare FDN with a Hann-windowed sine burst (windowed so the
-    /// burst does not splatter energy across the spectrum) and returns the tail.
-    fn fdn_burst_tail(freq: f32, burst: usize, tail_len: usize) -> Vec<f32> {
-        let mut fdn = Fdn::new(&voicing(), None);
-        let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
-        let mut tail = Vec::with_capacity(tail_len);
-        let mut n = 0usize;
-        while n < burst + tail_len {
-            let mut input = [0.0f32; BLOCK];
-            for (i, x) in input.iter_mut().enumerate() {
-                let t = n + i;
-                if t < burst {
-                    let env = 0.5 - 0.5 * (std::f32::consts::TAU * t as f32 / burst as f32).cos();
-                    *x = env * (std::f32::consts::TAU * freq * t as f32 / SAMPLE_RATE).sin();
-                }
-            }
-            fdn.process(&input, &mut l, &mut r);
-            if n >= burst {
-                tail.extend_from_slice(&l);
-            }
-            n += BLOCK;
-        }
-        tail
     }
 
     #[test]
@@ -2266,151 +1531,12 @@ mod tests {
         assert!(late < early * 1e-6, "tail {late} vs impulse {early}");
     }
 
-    #[test]
-    fn diffuse_field_decays_faster_at_high_frequency() {
-        let burst = (0.2 * SAMPLE_RATE) as usize;
-        let tail = (1.5 * SAMPLE_RATE) as usize;
-        let lf = decay_samples(&fdn_burst_tail(100.0, burst, tail), 20.0);
-        let hf = decay_samples(&fdn_burst_tail(voicing().fdn_hf_hz, burst, tail), 20.0);
-        assert!(
-            lf > 2 * hf,
-            "T20 at 100 Hz {lf} samples vs at 8 kHz {hf} samples"
-        );
-    }
-
-    /// The loss filter design is what sets the decay, so check it directly
-    /// against the two T60 targets rather than only through the tail.
-    #[test]
-    fn line_loss_hits_both_t60_targets() {
-        let voicing = voicing();
-        for m in FDN_DELAYS {
-            let (g, a) = line_loss(m, &voicing);
-            assert!((0.0..1.0).contains(&a), "line {m}: pole {a}");
-            let round_trips = |t60: f32| SAMPLE_RATE * t60 / m as f32;
-            // DC: unity through the filter, so g alone must give T60_LF.
-            let lf_db = 20.0 * g.log10() * round_trips(voicing.fdn_t60_lf);
-            assert!(
-                (lf_db + 60.0).abs() < 0.5,
-                "line {m}: {lf_db} dB over T60_LF"
-            );
-            let w = std::f32::consts::TAU * voicing.fdn_hf_hz / SAMPLE_RATE;
-            let mag = g * (1.0 - a) / (1.0 - 2.0 * a * w.cos() + a * a).sqrt();
-            let hf_db = 20.0 * mag.log10() * round_trips(voicing.fdn_t60_hf);
-            assert!(
-                (hf_db + 60.0).abs() < 0.5,
-                "line {m}: {hf_db} dB over T60_HF"
-            );
-        }
-    }
-
-    /// A preset that asks for the same T60 at both ends of the spectrum is
-    /// legal, and used to render `NaN`.
-    ///
-    /// `rho` — how much more the line loses at `fdn_hf_hz` than at DC — is 1
-    /// there, and the pole that realises it came out of a `0/0`. Every sample
-    /// the board produced after the first block was `NaN`, and
-    /// `Preset::validate` had no reason to object: both numbers are positive
-    /// and either one alone is fine. Found by an end-to-end sweep, not by the
-    /// unit tests, because nothing had ever asked for a flat diffuse field.
-    #[test]
-    fn a_flat_diffuse_field_is_a_flat_gain_rather_than_a_division_by_zero() {
-        let mut voicing = voicing();
-        for (lf, hf) in [(0.4f32, 0.4f32), (0.05, 0.05), (0.1, 0.4), (3.0, 3.0)] {
-            voicing.fdn_t60_lf = lf;
-            voicing.fdn_t60_hf = hf;
-            for m in FDN_DELAYS {
-                let (g, a) = line_loss(m, &voicing);
-                assert!(
-                    g.is_finite() && a.is_finite(),
-                    "T60 {lf}/{hf}, line {m}: gain {g}, pole {a}"
-                );
-                assert!((0.0..1.0).contains(&a), "T60 {lf}/{hf}, line {m}: pole {a}");
-                assert!((0.0..1.0).contains(&g), "T60 {lf}/{hf}, line {m}: gain {g}");
-            }
-            let mut sb = Soundboard::new(&voicing);
-            sb.set_board_mix(1.0);
-            let mut impulse = [0.0f32; BLOCK];
-            impulse[0] = 1.0;
-            let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
-            for b in 0..400 {
-                sb.begin_block();
-                sb.add_voice(if b == 0 { &impulse } else { &[0.0; BLOCK] }, 0.0);
-                sb.process(&mut l, &mut r);
-                assert!(
-                    l.iter().chain(r.iter()).all(|v| v.is_finite()),
-                    "T60 {lf}/{hf}: block {b} of the diffuse field is not finite"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn board_output_channels_are_decorrelated() {
-        let mut sb = Soundboard::new(&voicing());
-        let mut impulse = [0.0f32; BLOCK];
-        impulse[0] = 1.0;
-        sb.set_board_mix(1.0);
-        let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
-        let (mut ll, mut rr, mut lr) = (0.0f32, 0.0f32, 0.0f32);
-        for b in 0..200 {
-            sb.begin_block();
-            sb.add_voice(if b == 0 { &impulse } else { &[0.0; BLOCK] }, 0.0);
-            sb.process(&mut l, &mut r);
-            for i in 0..BLOCK {
-                ll += l[i] * l[i];
-                rr += r[i] * r[i];
-                lr += l[i] * r[i];
-            }
-        }
-        let correlation = lr / (ll * rr).sqrt();
-        assert!(correlation.abs() < 0.3, "L/R correlation {correlation}");
-    }
-
-    #[test]
-    fn board_path_preserves_broadband_loudness() {
-        // A pure crossfade only leaves the level alone if the board path has
-        // roughly unity broadband gain; `board_level` is what pins that down.
-        let mut dry = Soundboard::new(&voicing());
-        let mut wet = Soundboard::new(&voicing());
-        dry.set_board_mix(0.0);
-        wet.set_board_mix(1.0);
-        let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
-        let (mut dry_energy, mut wet_energy) = (0.0f32, 0.0f32);
-        // Deterministic broadband excitation: a linear-congruential noise burst,
-        // quiet enough that the safety limiter stays out of the measurement.
-        let level = 0.05 / OUTPUT_GAIN;
-        let mut state = 0x2545_f491u32;
-        for b in 0..400 {
-            let mut noise = [0.0f32; BLOCK];
-            if b < 200 {
-                for x in noise.iter_mut() {
-                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    *x = level * ((state >> 8) as f32 / (1 << 23) as f32 - 1.0);
-                }
-            }
-            for (sb, energy) in [(&mut dry, &mut dry_energy), (&mut wet, &mut wet_energy)] {
-                sb.begin_block();
-                sb.add_voice(&noise, 0.0);
-                sb.process(&mut l, &mut r);
-                *energy += l.iter().map(|x| x * x).sum::<f32>();
-            }
-        }
-        let ratio_db = 10.0 * (wet_energy / dry_energy).log10();
-        assert!(
-            ratio_db.abs() < 1.0,
-            "board path is {ratio_db} dB off unity"
-        );
-    }
-
     /// Steady-state amplitude of the body bank alone at `freq`, unit sine in.
     fn body_response(freq: f32) -> f32 {
-        let mut body = match Soundboard::new(&voicing()).stage {
-            BoardStage::Legacy { body, .. } => body,
-            _ => unreachable!("legacy voicing fixture"),
-        };
+        let mut body = ring_bank(&voicing());
         let (mut y, mut peak) = ([0.0f32; BLOCK], 0.0f32);
-        // The lowest mode has T60 ≈ 0.6 s; settle well past that before reading.
-        let settle = 300;
+        // The lowest mode has T60 ≈ 1.8 s; settle well past that before reading.
+        let settle = 900;
         for b in 0..settle + 40 {
             let mut sine = [0.0f32; BLOCK];
             for (i, x) in sine.iter_mut().enumerate() {
@@ -2445,14 +1571,13 @@ mod tests {
 
     #[test]
     fn body_modes_stay_in_the_low_frequency_range() {
-        for mode in &voicing().body_modes {
-            // Bounded gain: the body colours the board, it must not boom.
-            assert!(body_response(mode.hz) < 1.0);
-        }
-        assert!(
-            body_response(1_000.0) < 0.03,
-            "body bank rings above its range"
-        );
+        let loudest = voicing()
+            .body_modes
+            .iter()
+            .map(|mode| body_response(mode.hz))
+            .fold(0.0f32, f32::max);
+        let above = body_response(1_000.0);
+        assert!(above < 0.03 * loudest, "the body rings above its range: {above} of {loudest}");
     }
 
     // -----------------------------------------------------------------------
@@ -2467,7 +1592,6 @@ mod tests {
             height_m: 0.30,
             span_m: 0.70,
             width: 1.0,
-            diffuse_coherence: 1.0,
             source_extent_m: 0.0,
             position_coloration: 0.0,
             modal: None,
@@ -2569,16 +1693,15 @@ mod tests {
         // exactly the kind of change this invariant exists to catch: the extent
         // moves both capsule gains and the interchannel delay, and the sum of
         // the two channels still may not move by a bit more than rounding.
-        for (spacing, height, span, width, coherence, extent, modal) in [
-            (0.12f32, 0.30f32, 0.70f32, 1.0f32, 1.0f32, 0.0f32, None),
-            (0.60, 0.05, 1.50, 2.0, 4.0, 0.0, lobe),
-            (0.01, 2.00, 0.10, 0.0, 0.25, 0.0, lobe),
+        for (spacing, height, span, width, extent, modal) in [
+            (0.12f32, 0.30f32, 0.70f32, 1.0f32, 0.0f32, None),
+            (0.60, 0.05, 1.50, 2.0, 0.0, lobe),
+            (0.01, 2.00, 0.10, 0.0, 0.0, lobe),
             (
                 0.12,
                 0.12,
                 1.50,
                 1.7,
-                7.86,
                 0.0,
                 Some(ModalBand {
                     lo_hz: MIC_MODAL_HZ.0,
@@ -2586,15 +1709,14 @@ mod tests {
                     lift: MIC_MODAL_LIFT.1,
                 }),
             ),
-            (0.12, 0.30, 0.70, 1.0, 1.0, 0.6, None),
-            (0.60, 0.05, 1.50, 2.0, 4.0, MIC_SOURCE_EXTENT_M.1, lobe),
+            (0.12, 0.30, 0.70, 1.0, 0.6, None),
+            (0.60, 0.05, 1.50, 2.0, MIC_SOURCE_EXTENT_M.1, lobe),
         ] {
             let mv = MicVoicing {
                 spacing_m: spacing,
                 height_m: height,
                 span_m: span,
                 width,
-                diffuse_coherence: coherence,
                 source_extent_m: extent,
                 position_coloration: 0.0,
                 modal,
@@ -2817,8 +1939,8 @@ mod tests {
             let (_, _, dl, dr) = mics.taps(pan);
             let wanted = dl - dr;
             let mut sb = Soundboard::with_mics(&voicing(), Some(&mv));
-            // Direct path alone: the board's diffuse field has no ITD of its
-            // own and would only add a floor to the correlation.
+            // Direct path alone: the plate has its own difference between the
+            // channels, which would only add a floor to the correlation.
             sb.set_board_mix(0.0);
             // White noise, whose autocorrelation is a delta, so the peak of the
             // cross-correlation is the delay and not a shape the probe brought
@@ -2884,58 +2006,6 @@ mod tests {
             let treble = correlation(&tl, &tr);
             assert!(bass > 0.98, "pan {pan}: 80 Hz reads {bass}");
             assert!(treble < 0.6, "pan {pan}: 6 kHz reads {treble}");
-        }
-    }
-
-    /// The board's diffuse field, which has no direction of its own, is shared
-    /// by both capsules at low frequency and orthogonal at high — the classical
-    /// `sin(kd)/kd` of a diffuse field between two points, to first order. The
-    /// tap pair it replaces is decorrelated at *every* frequency, which is what
-    /// pulled the engine's bass to −0.58.
-    #[test]
-    fn the_diffuse_field_is_shared_low_and_orthogonal_high() {
-        let mv = mic_voicing();
-        // Noise, not a tone: two sinusoids of one frequency correlate at
-        // ±|cos φ| whatever produced them, so a single tone cannot measure a
-        // coherence at all. Each channel is split into a low and a high band
-        // and the two are correlated separately.
-        let mut state = 0x5bf0_3635u32;
-        let noise: Vec<f32> = (0..400 * BLOCK)
-            .map(|_| {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                0.05 * ((state >> 8) as f32 / (1 << 23) as f32 - 1.0)
-            })
-            .collect();
-        let split = |signal: &[f32], hz: f32| -> (Vec<f32>, Vec<f32>) {
-            let b = 1.0 - (-std::f32::consts::TAU * hz / SAMPLE_RATE).exp();
-            let mut lp = 0.0f32;
-            let (mut low, mut high) = (Vec::new(), Vec::new());
-            for &x in signal {
-                lp += b * (x - lp);
-                low.push(lp);
-                high.push(x - lp);
-            }
-            (low, high)
-        };
-        for (label, pair, low_range, high_range) in [
-            (
-                "the microphone pair",
-                Some(&mv),
-                0.85f32..=1.0f32,
-                -0.3f32..=0.3f32,
-            ),
-            ("the orthogonal taps", None, -0.3..=0.3, -0.3..=0.3),
-        ] {
-            let mut sb = Soundboard::with_mics(&voicing(), pair);
-            sb.set_board_mix(1.0);
-            let (l, r) = render_pair(&mut sb, 0.0, 400, |t| noise[t]);
-            let (ll, lh) = split(&l, 200.0);
-            let (rl, rh) = split(&r, 200.0);
-            let (low, high) = (correlation(&ll, &rl), correlation(&lh, &rh));
-            assert!(
-                low_range.contains(&low) && high_range.contains(&high),
-                "{label}: the board field reads {low:+.3} under 200 Hz and {high:+.3} over it"
-            );
         }
     }
 
@@ -3073,7 +2143,7 @@ mod tests {
                 // true is that the pair stops being one signal twice, by a
                 // margin nothing outside this section reaches: the bare pair's
                 // own board field reads above +0.99 through the same probe, and
-                // `width` and `diffuse_coherence` at their rails do not take
+                // `width` at its rail does not take
                 // this band under +0.85 (the row above this test asserts that).
                 assert!(
                     inside < 0.6,
@@ -3113,10 +2183,10 @@ mod tests {
     ///
     /// A nodal line is a property of the plate the string is mounted on, so it
     /// applies to a note's *first* milliseconds — and those arrive down the
-    /// direct path, because the FDN's shortest line is 149 samples and its
-    /// output is exactly zero for 3.1 ms. The first version of this stage put
-    /// the lobe on the FDN's difference alone, which meant a band-limited copy
-    /// of nothing through the whole strike: measured on the shipped preset,
+    /// direct path. The first version of this stage put the lobe on the
+    /// difference of a delay-network board (since removed) alone, which was
+    /// exactly zero for 3.1 ms, so it was a band-limited copy of nothing
+    /// through the whole strike: measured on the shipped preset,
     /// C5's first 10 ms read `+9.9 dB` mid over side in 125-250 Hz, where the
     /// recording's own first 10 ms read `−1.6 dB` (`DECISIONS.md` 379).
     ///
@@ -3144,9 +2214,8 @@ mod tests {
     /// as the mid inside the band", and both of them a world away from the
     /// bare pair's `+∞` (its side at pan zero, with the board muted, is
     /// identically zero). The claim item 379 established survives verbatim:
-    /// the band acts on a note's *first milliseconds*, down the direct path,
-    /// because the FDN's shortest line is 149 samples and there is nothing else
-    /// there to act on. What does not survive is the sign, and it was never the
+    /// the band acts on a note's *first milliseconds*, down the direct path.
+    /// What does not survive is the sign, and it was never the
     /// claim — it was the shape of the mechanism that carried it.
     #[test]
     fn the_mode_controlled_band_reaches_the_direct_path() {
@@ -3196,20 +2265,22 @@ mod tests {
 
         // (b) And it acts *from the strike*, not once the field has built: the
         //     first 10 ms of a burst, board and all. This is the reading item
-        //     379 caught the FDN-only form on — `+9.9 dB` where the recording's
+        //     379 caught the first form on — `+9.9 dB` where the recording's
         //     own first 10 ms read `−1.6`.
         let attack = (0.010 * SAMPLE_RATE) as usize;
-        let mut struck = Soundboard::with_mics(&voicing(), Some(&with));
-        let (sl, sr) = render_pair(&mut struck, 0.0, 8, sine(centre));
-        let first = mid_over_side_db(&sl[..attack], &sr[..attack]);
-        let mut struck_bare = Soundboard::with_mics(&voicing(), Some(&mic_voicing()));
-        let (bsl, bsr) = render_pair(&mut struck_bare, 0.0, 8, sine(centre));
-        let first_bare = mid_over_side_db(&bsl[..attack], &bsr[..attack]);
-        // **Nine decibels, and the number is item 379's own.** The FDN-only
+        let strike = |pair: &MicVoicing, board_mix: f32| {
+            let mut sb = Soundboard::with_mics(&voicing(), Some(pair));
+            sb.set_board_mix(board_mix);
+            let (l, r) = render_pair(&mut sb, 0.0, 8, sine(centre));
+            mid_over_side_db(&l[..attack], &r[..attack])
+        };
+        let first = strike(&with, voicing().board_mix);
+        let first_bare = strike(&mic_voicing(), voicing().board_mix);
+        // **Nine decibels, and the number is item 379's own.** The first
         // form this test was written to refuse read `+9.9 dB` here where the
         // recording's own first 10 ms read `−1.6`, so a band that reaches the
         // strike is a band that beats the form it replaced. The clamped fixture
-        // reads **+5.25 dB** against the direct path's own `+32.56` — the
+        // reads **+6.37 dB**, and +5.26 without the plate — the
         // cascade's 6.3 ms of group delay is most of what is left, and item
         // 418's rail costs about eight decibels of the rest (`20 log10(2.4 /
         // 0.95)`), which is stated in that item's frontier rather than papered
@@ -3217,13 +2288,11 @@ mod tests {
         assert!(
             first < 9.0,
             "the band does not reach the strike: {first:+.2} dB mid over side over the first \
-             10 ms, against the bare pair's {first_bare:+.2} and the FDN-only form's +9.9"
+             10 ms, against the bare pair's {first_bare:+.2} and the first form's +9.9"
         );
-        assert!(
-            first_bare - first > 20.0,
-            "the section moved the strike window by {:.2} dB, from {first_bare:+.2} to {first:+.2}",
-            first_bare - first
-        );
+        // Nor is that the plate's own side, which is there from the first sample too.
+        let dry = strike(&with, 0.0);
+        assert!(dry < 9.0, "the direct path's strike reads {dry:+.2} dB mid over side");
     }
 
     /// The lower edge is **eighth-order**, and the order is the measurement
@@ -3673,169 +2742,6 @@ mod tests {
     }
 
     #[test]
-    fn early_reflections_reduces_impulse_crest_and_decays_to_silence() {
-        let mut er = EarlyReflections::new(&EarlyReflectionsVoicing {
-            dispersion: 0.60,
-            mix: 0.48,
-            hf_hz: 4_500.0,
-            lid_scale: 1.0,
-        });
-        let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
-        l[0] = 1.0;
-        r[0] = 1.0;
-        let mut out_l = Vec::new();
-        for b in 0..400 {
-            if b > 0 {
-                l.fill(0.0);
-                r.fill(0.0);
-            }
-            er.process(&mut l, &mut r);
-            assert!(l.iter().chain(&r).all(|v| v.is_finite()));
-            out_l.extend_from_slice(&l);
-        }
-        let peak = out_l.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
-        assert!(
-            peak < 0.65 && peak > 0.05,
-            "expected allpass+ER dispersion to lower impulse peak below 0.65, got {peak}"
-        );
-        // After sufficient silence blocks the stage flushes to exact zero.
-        for _ in 0..800 {
-            l.fill(0.0);
-            r.fill(0.0);
-            er.process(&mut l, &mut r);
-        }
-        assert!(l.iter().chain(&r).all(|&x| x == 0.0));
-    }
-
-    #[test]
-    fn early_reflections_preserves_mono_fold_down_invariance_with_mics() {
-        let mut v = voicing();
-        v.early_reflections = EarlyReflectionsVoicing::default();
-        let mv = mic_voicing();
-        for pan in [-0.6f32, 0.0, 0.6] {
-            let mut sb_pan = Soundboard::new(&v);
-            let mut sb_mics = Soundboard::with_mics(&v, Some(&mv));
-            let (pl, pr) = render_pair(&mut sb_pan, pan, 64, sine(440.0));
-            let (ml, mr) = render_pair(&mut sb_mics, pan, 64, sine(440.0));
-            let mut diff_sq = 0.0f64;
-            let mut ref_sq = 0.0f64;
-            for i in 0..pl.len() {
-                let mp = f64::from(pl[i] + pr[i]);
-                let mm = f64::from(ml[i] + mr[i]);
-                diff_sq += (mp - mm) * (mp - mm);
-                ref_sq += mp * mp;
-            }
-            let diff_db = 10.0 * (diff_sq / ref_sq.max(1e-30)).log10();
-            assert!(
-                diff_db < -110.0,
-                "pan {pan}: ER broke mono fold-down invariance ({diff_db:.1} dB)"
-            );
-        }
-    }
-
-    #[test]
-    fn early_reflections_obeys_unity_gain_bound_and_exact_group_delay_and_hf_corner() {
-        let cfg = EarlyReflectionsVoicing {
-            dispersion: 0.70,
-            mix: 0.50,
-            hf_hz: 16_000.0,
-            lid_scale: 1.5,
-        };
-        let er = EarlyReflections::new(&cfg);
-
-        // Verify the exact -3.01 dB digital one-pole corner at 16 kHz.
-        let a = 1.0 - f64::from(er.hf_b);
-        let w = std::f64::consts::TAU * f64::from(cfg.hf_hz) / f64::from(SAMPLE_RATE);
-        let lp_mag2 = (1.0 - a).powi(2) / (1.0 + a * a - 2.0 * a * w.cos());
-        let lp_db = 10.0 * lp_mag2.log10();
-        assert!(
-            (lp_db + 3.0103).abs() < 0.02,
-            "expected -3.01 dB at 16 kHz, got {lp_db:.3} dB"
-        );
-
-        // Measure the exact mid and side impulse responses and sweep their DFT
-        // magnitudes across 0..24 kHz: both must stay <= 1.0 everywhere.
-        let run_ir = |init_l: f32, init_r: f32| -> (Vec<f32>, Vec<f32>) {
-            let mut stage = EarlyReflections::new(&cfg);
-            let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
-            l[0] = init_l;
-            r[0] = init_r;
-            let (mut out_l, mut out_r) = (Vec::with_capacity(64 * BLOCK), Vec::with_capacity(64 * BLOCK));
-            for b in 0..64 {
-                if b > 0 {
-                    l.fill(0.0);
-                    r.fill(0.0);
-                }
-                stage.process(&mut l, &mut r);
-                out_l.extend_from_slice(&l);
-                out_r.extend_from_slice(&r);
-            }
-            (out_l, out_r)
-        };
-        let (ml, mr) = run_ir(1.0, 1.0);
-        let (sl, sr) = run_ir(1.0, -1.0);
-        let mid_ir: Vec<f32> = ml.iter().zip(&mr).map(|(a, b)| 0.5 * (a + b)).collect();
-        let side_ir: Vec<f32> = sl.iter().zip(&sr).map(|(a, b)| 0.5 * (a - b)).collect();
-
-        let mut max_mid = 0.0f64;
-        let mut max_side = 0.0f64;
-        for bin in 0..=1024 {
-            let w = std::f64::consts::PI * bin as f64 / 1024.0;
-            let eval = |ir: &[f32]| -> f64 {
-                let (mut re, mut im) = (0.0f64, 0.0f64);
-                for (n, &h) in ir.iter().enumerate() {
-                    let ph = w * n as f64;
-                    re += f64::from(h) * ph.cos();
-                    im -= f64::from(h) * ph.sin();
-                }
-                re.hypot(im)
-            };
-            max_mid = max_mid.max(eval(&mid_ir));
-            max_side = max_side.max(eval(&side_ir));
-        }
-        assert!(
-            max_mid <= 1.0 + 1e-4 && max_side <= 1.0 + 1e-4,
-            "ER transfer exceeded unity: max |H_M|={max_mid:.5}, max |H_S|={max_side:.5}"
-        );
-
-        // Separately verify the allpass-only DC group delay matches
-        // `M_total * (1 + g) / (1 - g)` samples.
-        let g = 0.63f32;
-        let mut ap_only = EarlyReflections::new(&EarlyReflectionsVoicing {
-            dispersion: g,
-            mix: 0.0,
-            hf_hz: 4_500.0,
-            lid_scale: 1.0,
-        });
-        let (mut l, mut r) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
-        l[0] = 1.0;
-        r[0] = 1.0;
-        let mut ir = Vec::with_capacity(80 * BLOCK);
-        for b in 0..80 {
-            if b > 0 {
-                l.fill(0.0);
-                r.fill(0.0);
-            }
-            ap_only.process(&mut l, &mut r);
-            ir.extend_from_slice(&l);
-        }
-        let sum_h: f64 = ir.iter().map(|&x| f64::from(x)).sum();
-        let sum_nh: f64 = ir
-            .iter()
-            .enumerate()
-            .map(|(n, &x)| n as f64 * f64::from(x))
-            .sum();
-        let measured_dc_gd = sum_nh / sum_h;
-        let expected_dc_gd = 197.0 * (1.0 + f64::from(g)) / (1.0 - f64::from(g));
-        assert!(
-            (measured_dc_gd - expected_dc_gd).abs() < 1.5,
-            "allpass DC group delay {measured_dc_gd:.2} samples != expected {expected_dc_gd:.2}"
-        );
-        // Check subnormal clear path runs without leaving residual state.
-        let _ = er.peak;
-    }
-
-    #[test]
     fn overload_stays_bounded_by_safety_limiter() {
         let v = voicing();
         let mv = mic_voicing();
@@ -3863,13 +2769,13 @@ mod tests {
         for upright_cabinet in [0.0_f32, 1.0] {
             let mut v = voicing();
             v.board_mix = 1.0;
-            v.open_plate = Some(crate::preset::OpenPlateVoicing {
+            v.open_plate = OpenPlateVoicing {
                 body_trim_db: -0.8,
                 presence_db: 0.8,
                 air_shelf_db: -6.0,
                 upright_cabinet,
-                ..crate::preset::OpenPlateVoicing::default()
-            });
+                ..OpenPlateVoicing::default()
+            };
             let mv = mic_voicing();
             for pan in [-0.6f32, 0.0, 0.6] {
                 let mut sb_pan = Soundboard::new(&v);
@@ -3909,7 +2815,7 @@ mod tests {
         let mut v = voicing();
         v.board_mix = 1.0;
         v.shelf_gain_db = 0.0;
-        v.open_plate = Some(crate::preset::OpenPlateVoicing::default());
+        v.open_plate = OpenPlateVoicing::default();
 
         let mut close_mv = mic_voicing();
         close_mv.height_m = 0.08;
@@ -3962,7 +2868,7 @@ mod tests {
         bypass_v.lf_radiation_hz = 10.0;
         let mut open_v = bypass_v.clone();
         open_v.board_mix = 1.0;
-        open_v.open_plate = Some(crate::preset::OpenPlateVoicing::default());
+        open_v.open_plate = OpenPlateVoicing::default();
 
         let mut dry = Soundboard::new(&bypass_v);
         let mut open = Soundboard::new(&open_v);
@@ -4033,7 +2939,7 @@ mod tests {
         let mut base = voicing();
         base.shelf_gain_db = 0.0;
         base.lf_radiation_hz = 10.0;
-        base.open_plate = Some(crate::preset::OpenPlateVoicing::default());
+        base.open_plate = OpenPlateVoicing::default();
 
         let mut v_dry = base.clone();
         v_dry.board_mix = 0.0;

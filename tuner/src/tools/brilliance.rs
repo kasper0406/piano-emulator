@@ -290,7 +290,7 @@ fn render_reference(
 ) -> Result<Audio, piano_tuner::Error> {
     let events = [TimedEvent::new(0.0, SamplerEvent::NoteOn { key, vel })];
     let rendered = sampler.render(&events, RENDER_S + 0.2)?;
-    let mono = rendered.mono();
+    let mono = rendered.fold_down();
     let onset = piano_tuner::detect_onset(&mono, f64::from(SAMPLE_RATE));
     let skip = (onset * f64::from(SAMPLE_RATE)).round() as usize;
     let frames = (RENDER_S * f64::from(SAMPLE_RATE)) as usize;
@@ -494,9 +494,9 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             let alt_audio = cache::audio(&alt_path, || {
                 with_sampler(&sfz, |s| render_reference(s, key, alt_velocity))
             })?;
-            let engine = engine_audio.mono();
-            let reference = reference_audio.mono();
-            let alt = alt_audio.mono();
+            let engine = engine_audio.fold_down();
+            let reference = reference_audio.fold_down();
+            let alt = alt_audio.fold_down();
             let f0 = f64::from(preset.string_params(key).partial_freq(1));
             let engine_env = narrowband_db(&engine, f0, SR);
             let reference_env = narrowband_db(&reference, f0, SR);
@@ -898,9 +898,9 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             };
             let reference = cached("reference", &phrase.events)?;
             let alt = cached("alt-layer", &layers.shift(&phrase.events))?;
-            let e = total_power(&stft, &engine.mono());
-            let r = total_power(&stft, &reference.mono());
-            let a = total_power(&stft, &alt.mono());
+            let e = total_power(&stft, &engine.fold_down());
+            let r = total_power(&stft, &reference.fold_down());
+            let a = total_power(&stft, &alt.fold_down());
             Ok(PhraseRow {
                 name: phrase.name.to_string(),
                 v: [

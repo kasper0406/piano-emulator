@@ -9,6 +9,7 @@
 //! reach into it". The measured frequency is then free to disagree with the
 //! seed — that disagreement is exactly what the `f0`/`B` estimator fits.
 
+use crate::audio::Signal;
 use crate::error::Result;
 use crate::stft::{find_peaks, Peak, Stft, StftConfig};
 use crate::trajectory::{cents, InharmonicModel, NoteTrajectories, PartialTrack, TrackPoint};
@@ -90,7 +91,7 @@ impl PartialTracker {
     /// Extract one trajectory per partial of `seed` from `signal`.
     pub fn track(
         &self,
-        signal: &[f32],
+        signal: &(impl Signal + ?Sized),
         sample_rate: f64,
         seed: InharmonicModel,
     ) -> NoteTrajectories {
@@ -346,18 +347,33 @@ fn local_decay_rate(raw: &[(f64, f64)], index: usize, half: f64) -> f64 {
     -(n * sty - st * sy) / denominator
 }
 
+/// RMS of each `block` samples, over all the channels.
+pub fn rms_envelope(signal: &(impl Signal + ?Sized), block: usize) -> Vec<f64> {
+    let channels = signal.channels();
+    let frames = signal.frames();
+    (0..frames)
+        .step_by(block)
+        .map(|from| {
+            let to = (from + block).min(frames);
+            let power: f64 = channels
+                .iter()
+                .flat_map(|c| &c[from..to])
+                .map(|&x| f64::from(x) * f64::from(x))
+                .sum();
+            (power / ((to - from) * channels.len()) as f64).sqrt()
+        })
+        .collect()
+}
+
 /// Strike time, as the first moment a short-term RMS envelope rises 40 dB
 /// above the noise it started from — or, if the recording has no quiet head,
 /// 40 dB below its own peak.
-pub fn detect_onset(signal: &[f32], sample_rate: f64) -> f64 {
+pub fn detect_onset(signal: &(impl Signal + ?Sized), sample_rate: f64) -> f64 {
     let block = ((sample_rate * 0.001) as usize).max(1);
-    if signal.len() < block {
+    if signal.frames() < block {
         return 0.0;
     }
-    let envelope: Vec<f64> = signal
-        .chunks(block)
-        .map(|c| (c.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / c.len() as f64).sqrt())
-        .collect();
+    let envelope = rms_envelope(signal, block);
     let peak = envelope.iter().fold(0.0f64, |m, &x| m.max(x));
     if peak <= 0.0 {
         return 0.0;

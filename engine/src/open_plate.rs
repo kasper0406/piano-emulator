@@ -1,8 +1,6 @@
 //! Clean-room 42.7 ms open spruce soundboard + open-lid stereo radiator (`open_plate_v1`).
 //!
-//! Replaces the boxy 8-line prime FDN (`3.1–14.2 ms` delays, modal overlap `M << 1`)
-//! and sparse 6-tap early-reflection comb filter with a zero-latency, zero-allocation
-//! uniform-partitioned FFT stereo soundboard radiator:
+//! A zero-latency, zero-allocation uniform-partitioned FFT stereo soundboard radiator:
 //!
 //! ```text
 //! M = h * x,       S = d * x + h * s,       L = M + S,       R = M - S
@@ -1981,7 +1979,6 @@ mod tests {
             height_m,
             span_m: 1.45,
             width: 0.28,
-            diffuse_coherence: 2.0,
             source_extent_m: 0.20,
             position_coloration,
             modal: None,
@@ -2281,7 +2278,6 @@ mod tests {
                     height_m: 0.20,
                     span_m: 1.32,
                     width: 0.30,
-                    diffuse_coherence: 1.9,
                     source_extent_m: 0.18,
                     position_coloration: 0.65,
                     modal: None,
@@ -2310,7 +2306,6 @@ mod tests {
                     height_m: 0.16,
                     span_m: 1.32,
                     width: 0.26,
-                    diffuse_coherence: 0.40,
                     source_extent_m: 0.14,
                     position_coloration: 0.75,
                     modal: None,

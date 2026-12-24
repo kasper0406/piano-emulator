@@ -67,7 +67,7 @@ not share files.
 ## Presets: the factory and the range
 
 A preset is built, not authored: `piano-tuner survey → fit → sympathetic →
-tail → noise`, gated by `bench / compass / melody / score / brilliance`, every
+tail → noise → mics → retune`, gated by `bench / compass / melody / score / brilliance`, every
 measured-vs-synthesized value provenance-marked. `presets/salamander-c5.toml`
 is the proof it works end to end.
 

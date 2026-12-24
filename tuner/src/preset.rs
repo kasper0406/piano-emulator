@@ -24,6 +24,7 @@
 
 use std::path::Path;
 
+use piano_emulator_schema::read_preset;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
@@ -92,20 +93,14 @@ pub fn max_false_beat_hz(partial_hz: f64) -> f64 {
 /// for the *direction* of the hammer's excitation vector, which is the one place
 /// velocity enters a linear string model.
 pub const MAX_STRIKE_DIRECTION_DB: f32 = 12.0;
-pub const MAX_SHARE_TILT: f32 = 0.2;
 /// Bounds on `[voicing.mics]` (`engine::soundboard`): the virtual capsule pair.
-/// `MIN_MIC_SPACING_M` is not a taste — a spacing of zero is a division by zero
-/// in the diffuse field's coherence corner — and `MAX_MIC_SPACING_M` is what
-/// sizes the engine's own difference-signal buffer.
-pub const MIN_MIC_SPACING_M: f32 = 1.0e-4;
+/// `MAX_MIC_SPACING_M` is what sizes the engine's own difference-signal buffer.
+/// The width and the source extent are the schema crate's.
 pub const MAX_MIC_SPACING_M: f32 = 1.0;
 pub const MIN_MIC_HEIGHT_M: f32 = 0.02;
 pub const MAX_MIC_HEIGHT_M: f32 = 3.0;
 pub const MIN_MIC_SPAN_M: f32 = 0.05;
 pub const MAX_MIC_SPAN_M: f32 = 3.0;
-pub const MAX_MIC_WIDTH: f32 = 2.0;
-pub const MIN_MIC_DIFFUSE_COHERENCE: f32 = 0.25;
-pub const MAX_MIC_DIFFUSE_COHERENCE: f32 = 8.0;
 pub const MAX_MIC_POSITION_COLORATION: f32 = 1.0;
 /// Bounds on `[voicing.mics.modal]`, the board's mode-controlled band. The
 /// edges are held inside the range a soundboard is plausibly mode-controlled
@@ -346,10 +341,6 @@ pub struct MicVoicing {
     /// Gain on the geometric difference signal; 1.0 is the geometry itself.
     #[serde(serialize_with = "short::scalar")]
     pub width: f32,
-    /// How much longer than an isotropic field's the board field's coherence
-    /// length is; 1.0 is isotropic.
-    #[serde(serialize_with = "short::scalar")]
-    pub diffuse_coherence: f32,
     /// How long the key's own radiating region is along the keyboard axis,
     /// metres; zero — the default — is the point source every preset before
     /// `DECISIONS.md` 468 describes. See `engine::preset::MicVoicing`.
@@ -360,15 +351,15 @@ pub struct MicVoicing {
     )]
     pub source_extent_m: f32,
     /// Opt-in mic-position-dependent spectral coloration weight (`0.0..=1.0`);
-    /// zero — the default — preserves strict mono fold-down invariance. Takes
-    /// effect only with `[soundboard.open_plate]`. See `engine::preset::MicVoicing`.
+    /// zero — the default — preserves strict mono fold-down invariance.
+    /// See `engine::preset::MicVoicing`.
     #[serde(
         default,
         skip_serializing_if = "is_zero",
         serialize_with = "short::scalar"
     )]
     pub position_coloration: f32,
-    /// The board's mode-controlled band; absent is the diffuse coherence alone.
+    /// The board's mode-controlled band; absent is the pair's geometry alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modal: Option<ModalBand>,
     /// How differently the pair hears the strings of one unison; absent — the
@@ -422,10 +413,6 @@ pub struct StrikeDirection {
     /// The same offset at MIDI velocity 127.
     #[serde(serialize_with = "short::scalar")]
     pub vh_db_at_ff: f32,
-    /// Full pianissimo-to-fortissimo swing of the group's share asymmetry, as a
-    /// fraction of that asymmetry, taken about mid-velocity.
-    #[serde(serialize_with = "short::scalar")]
-    pub share_tilt: f32,
 }
 
 /// One within-string split: the two transverse planes of **one wire** at
@@ -636,45 +623,20 @@ pub struct HammerVoicing {
     pub reflection_gain: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EarlyReflectionsVoicing {
-    #[serde(serialize_with = "short::scalar")]
-    pub dispersion: f32,
-    #[serde(serialize_with = "short::scalar")]
-    pub mix: f32,
-    #[serde(serialize_with = "short::scalar")]
-    pub hf_hz: f32,
-    #[serde(serialize_with = "short::scalar")]
-    pub lid_scale: f32,
-}
-
-pub use piano_emulator_schema::OpenPlateVoicing;
+pub use piano_emulator_schema::{OpenPlateVoicing, MIC_SOURCE_EXTENT_M, MIC_WIDTH};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SoundboardVoicing {
     #[serde(serialize_with = "short::scalar")]
-    pub board_mix: f32,
-    #[serde(serialize_with = "short::scalar")]
     pub body_mix: f32,
-    #[serde(serialize_with = "short::scalar")]
-    pub board_level: f32,
     #[serde(serialize_with = "short::scalar")]
     pub lf_radiation_hz: f32,
     #[serde(serialize_with = "short::scalar")]
     pub shelf_hz: f32,
     #[serde(serialize_with = "short::scalar")]
     pub shelf_gain_db: f32,
-    #[serde(serialize_with = "short::scalar")]
-    pub fdn_t60_lf: f32,
-    #[serde(serialize_with = "short::scalar")]
-    pub fdn_t60_hf: f32,
-    #[serde(serialize_with = "short::scalar")]
-    pub fdn_hf_hz: f32,
-    pub early_reflections: EarlyReflectionsVoicing,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub open_plate: Option<OpenPlateVoicing>,
+    pub open_plate: OpenPlateVoicing,
     pub body_modes: Vec<BodyMode>,
     /// The strings' radiated response between their partials; absent is the
     /// uncoloured drive every preset before `DECISIONS.md` 412 has. See
@@ -1081,7 +1043,7 @@ impl Preset {
     }
 
     pub fn from_toml(text: &str) -> Result<Preset> {
-        let preset: Preset = toml::from_str(text)?;
+        let preset: Preset = read_preset(text)?;
         preset.validate()?;
         Ok(preset)
     }
@@ -1324,12 +1286,6 @@ impl Preset {
                     MAX_STRIKE_DIRECTION_DB,
                 )?;
             }
-            within(
-                "voicing.strike_direction.share_tilt",
-                d.share_tilt,
-                -MAX_SHARE_TILT,
-                MAX_SHARE_TILT,
-            )?;
         }
         // The microphone geometry, bounded exactly as the engine bounds it: the
         // spacing because `spacing / c` is the longest interchannel delay the
@@ -1339,9 +1295,11 @@ impl Preset {
             within(
                 "voicing.mics.spacing_m",
                 m.spacing_m,
-                MIN_MIC_SPACING_M,
+                0.0,
                 MAX_MIC_SPACING_M,
             )?;
+            // Zero is one capsule and not a pair.
+            positive("voicing.mics.spacing_m", m.spacing_m)?;
             within(
                 "voicing.mics.height_m",
                 m.height_m,
@@ -1354,12 +1312,12 @@ impl Preset {
                 MIN_MIC_SPAN_M,
                 MAX_MIC_SPAN_M,
             )?;
-            within("voicing.mics.width", m.width, 0.0, MAX_MIC_WIDTH)?;
+            within("voicing.mics.width", m.width, MIC_WIDTH.0, MIC_WIDTH.1)?;
             within(
-                "voicing.mics.diffuse_coherence",
-                m.diffuse_coherence,
-                MIN_MIC_DIFFUSE_COHERENCE,
-                MAX_MIC_DIFFUSE_COHERENCE,
+                "voicing.mics.source_extent_m",
+                m.source_extent_m,
+                MIC_SOURCE_EXTENT_M.0,
+                MIC_SOURCE_EXTENT_M.1,
             )?;
             within(
                 "voicing.mics.position_coloration",
@@ -1542,39 +1500,10 @@ impl Preset {
         positive("hammer.reflection_gain", h.reflection_gain)?;
 
         let s = &self.soundboard;
-        positive("soundboard.fdn_t60_lf", s.fdn_t60_lf)?;
-        positive("soundboard.fdn_t60_hf", s.fdn_t60_hf)?;
-        positive("soundboard.fdn_hf_hz", s.fdn_hf_hz)?;
         within("soundboard.lf_radiation_hz", s.lf_radiation_hz, 10.0, 300.0)?;
-        within(
-            "soundboard.early_reflections.dispersion",
-            s.early_reflections.dispersion,
-            0.0,
-            0.65,
-        )?;
-        within(
-            "soundboard.early_reflections.mix",
-            s.early_reflections.mix,
-            0.0,
-            0.6,
-        )?;
-        within(
-            "soundboard.early_reflections.hf_hz",
-            s.early_reflections.hf_hz,
-            500.0,
-            16_000.0,
-        )?;
-        within(
-            "soundboard.early_reflections.lid_scale",
-            s.early_reflections.lid_scale,
-            0.5,
-            2.0,
-        )?;
         positive("soundboard.shelf_hz", s.shelf_hz)?;
         finite("soundboard.shelf_gain_db", s.shelf_gain_db)?;
-        finite("soundboard.board_mix", s.board_mix)?;
         finite("soundboard.body_mix", s.body_mix)?;
-        finite("soundboard.board_level", s.board_level)?;
         if s.body_modes.is_empty() {
             return Err(Error::Preset("soundboard.body_modes is empty".into()));
         }
@@ -1583,9 +1512,9 @@ impl Preset {
             positive("soundboard.body_modes.q", mode.q)?;
             finite("soundboard.body_modes.gain", mode.gain)?;
         }
-        if let Some(op) = &s.open_plate {
-            op.validate().map_err(|e| Error::Preset(e.to_string()))?;
-        }
+        s.open_plate
+            .validate()
+            .map_err(|e| Error::Preset(e.to_string()))?;
         if let Some(r) = &s.radiation {
             if r.hz.is_empty() {
                 return Err(Error::Preset("soundboard.radiation.hz is empty".into()));
@@ -2390,7 +2319,6 @@ pub struct PresetBuilder {
     notes: Vec<NoteEstimate>,
     polarization: Option<PolarizationSplit>,
     velocity_map: Option<VelocityMap>,
-    pan_spread: Option<f32>,
     noise: Option<NoiseTables>,
     partial_gains: Option<Vec<Vec<f32>>>,
     partial_sigma_scale: Option<Vec<Vec<f32>>>,
@@ -2407,7 +2335,6 @@ impl PresetBuilder {
             notes: Vec::new(),
             polarization: None,
             velocity_map: None,
-            pan_spread: None,
             noise: None,
             partial_gains: None,
             partial_sigma_scale: None,
@@ -2441,16 +2368,6 @@ impl PresetBuilder {
 
     pub fn velocity_map(mut self, map: VelocityMap) -> Self {
         self.velocity_map = Some(map);
-        self
-    }
-
-    /// How far apart the two polarizations are panned. Not estimated by stage
-    /// 1: what a recording shows is the *drift* of one note's balance
-    /// ([`residual::stereo_balance`](crate::residual::stereo_balance)), and
-    /// turning that into a pan displacement needs the microphone geometry the
-    /// recording does not carry.
-    pub fn pan_spread(mut self, spread: f32) -> Self {
-        self.pan_spread = Some(spread);
         self
     }
 
@@ -2644,9 +2561,6 @@ impl PresetBuilder {
         if let Some(map) = self.velocity_map {
             preset.hammer.velocity_curve =
                 VelocityCurve::uniform(map.velocity_min as f32, map.velocity_max as f32);
-        }
-        if let Some(spread) = self.pan_spread {
-            preset.voicing.polarization_pan_spread = spread;
         }
         if let Some(noise) = &self.noise {
             preset.noise = noise.clone();
@@ -2886,18 +2800,8 @@ mod tests {
     /// engine's audio thread as a NaN in a mode frequency or an excitation, or
     /// as a feedback loop that sustains itself — the tuner must refuse it where
     /// the number was produced, not leave it to be found at playback.
-    /// A preset that *uses* every refinement, written by the engine and read
-    /// back here.
-    ///
-    /// The four defaulted fields and the `[noise]` section only appear in a
-    /// file when they are not at their default, so the byte-for-byte round trip
-    /// above never sees them: it is a test of a file in which they are all
-    /// absent. This is the other half — the engine writes one with all of them
-    /// present, and this module has to read it, validate it, and write the same
-    /// bytes back. Field order, spelling and serialization style are all pinned
-    /// by it.
-    #[test]
-    fn a_preset_that_uses_every_refinement_round_trips_through_the_engine() {
+    /// The engine's preset with every defaulted field and optional section in use.
+    fn every_refinement() -> piano_emulator::Preset {
         let mut preset = piano_emulator::Preset::from_toml(
             &std::fs::read_to_string(default_preset_path()).expect("read"),
         )
@@ -2971,7 +2875,6 @@ mod tests {
         preset.voicing.strike_direction = Some(piano_emulator::preset::StrikeDirection {
             vh_db_at_pp: -2.5,
             vh_db_at_ff: 3.75,
-            share_tilt: 0.06,
         });
         preset.voicing.mics = Some(piano_emulator::preset::MicVoicing {
             spacing_m: 0.5,
@@ -2982,8 +2885,7 @@ mod tests {
             // the schema accepts, or every row of it passes for the wrong
             // reason.
             width: 0.25,
-            diffuse_coherence: 5.0,
-            source_extent_m: 0.0,
+            source_extent_m: 1.2,
             position_coloration: 0.65,
             modal: Some(piano_emulator::preset::ModalBand {
                 lo_hz: 190.0,
@@ -2996,12 +2898,15 @@ mod tests {
                 lo_hz: 140.0,
             }),
         });
-        preset
-            .soundboard
-            .open_plate
-            .as_mut()
-            .unwrap()
-            .upright_cabinet = 0.85;
+        preset.voicing.horizontal_offset_hz = vec![0.05, -0.04, 0.02];
+        preset.voicing.unison_coupling = 0.01;
+        preset.notes.synthesized_texture = vec![39 + LOWEST_KEY];
+        let plate = &mut preset.soundboard.open_plate;
+        plate.upright_cabinet = 0.85;
+        plate.body_trim_db = 1.5;
+        plate.presence_db = -2.0;
+        plate.presence_hz = 1_650.0;
+        plate.air_shelf_hz = 6_200.0;
         preset.soundboard.radiation = Some(piano_emulator::preset::Radiation {
             hz: vec![100.0, 112.2, 125.99, 141.42],
             gain_db: vec![1.25, -0.5, 8.9, 0.0],
@@ -3017,6 +2922,22 @@ mod tests {
                 piano_emulator::preset::NoiseAnchor { key: 96, db: -10.5 },
             ],
         };
+        preset
+    }
+
+    /// A preset that *uses* every refinement, written by the engine and read
+    /// back here.
+    ///
+    /// The four defaulted fields and the `[noise]` section only appear in a
+    /// file when they are not at their default, so the byte-for-byte round trip
+    /// above never sees them: it is a test of a file in which they are all
+    /// absent. This is the other half — the engine writes one with all of them
+    /// present, and this module has to read it, validate it, and write the same
+    /// bytes back. Field order, spelling and serialization style are all pinned
+    /// by it.
+    #[test]
+    fn a_preset_that_uses_every_refinement_round_trips_through_the_engine() {
+        let preset = every_refinement();
         let text = preset.to_toml();
         assert!(text.contains("comb_floor"));
         assert!(text.contains("partial_gains"));
@@ -3085,12 +3006,11 @@ mod tests {
             .expect("the strike direction came through");
         let mics = ours.voicing.mics.expect("the microphone pair came through");
         assert_eq!(
-            (mics.spacing_m, mics.height_m, mics.span_m, mics.width, mics.diffuse_coherence),
-            (0.5, 0.45, 1.0, 0.25, 5.0)
+            (mics.spacing_m, mics.height_m, mics.span_m, mics.width),
+            (0.5, 0.45, 1.0, 0.25)
         );
         assert_eq!(direction.vh_db_at_pp, -2.5);
         assert_eq!(direction.vh_db_at_ff, 3.75);
-        assert_eq!(direction.share_tilt, 0.06);
         assert_eq!(ours.noise.strike.bandwidth_hz, 7_000.0);
         assert_eq!(ours.noise.strike.level_db.len(), 3);
         assert!(ours.validate().is_ok(), "{:?}", ours.validate().err());
@@ -3119,6 +3039,128 @@ mod tests {
                 )
             );
         }
+    }
+
+    /// Every number in a preset, as the path to it. Arrays are sampled at both
+    /// ends and the middle.
+    fn number_paths(value: &toml::Value, path: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+        let mut visit = |step: String, inner: &toml::Value| {
+            path.push(step);
+            number_paths(inner, path, out);
+            path.pop();
+        };
+        match value {
+            toml::Value::Table(table) => table.iter().for_each(|(k, v)| visit(k.clone(), v)),
+            toml::Value::Array(items) if !items.is_empty() => {
+                let mut picks = vec![0, items.len() / 2, items.len() - 1];
+                // The ragged per-key tables are empty on most keys.
+                picks.extend(items.iter().position(|v| v.as_array().is_some_and(|a| !a.is_empty())));
+                picks.sort_unstable();
+                picks.dedup();
+                picks.into_iter().for_each(|i| visit(i.to_string(), &items[i]));
+            }
+            toml::Value::Float(_) | toml::Value::Integer(_) => out.push(path.clone()),
+            _ => {}
+        }
+    }
+
+    fn number_at<'a>(value: &'a mut toml::Value, path: &[String]) -> &'a mut toml::Value {
+        path.iter().fold(value, |at, step| match at {
+            toml::Value::Table(table) => &mut table[step.as_str()],
+            toml::Value::Array(items) => &mut items[step.parse::<usize>().unwrap()],
+            _ => unreachable!("a path only descends through tables and arrays"),
+        })
+    }
+
+    /// The names of a debug print's fields that hold a number, or a list or an
+    /// option that could.
+    fn debug_fields(preset: &impl std::fmt::Debug) -> std::collections::BTreeSet<String> {
+        format!("{preset:#?}")
+            .lines()
+            .filter_map(|line| line.trim().split_once(": "))
+            .filter(|(_, value)| !value.starts_with(['"', 't', 'f']))
+            .map(|(name, _)| name.to_string())
+            .collect()
+    }
+
+    /// One number of a preset both crates accept is moved at a time, and the two
+    /// `validate`s have to give the same verdict: over a fixed ladder and the
+    /// number's own value, and then down a bisection of every edge the engine
+    /// shows between two rungs, to the two neighbouring floats it lies between.
+    #[test]
+    fn the_two_schemas_agree_on_every_bound() {
+        use rayon::prelude::*;
+
+        const LADDER: [f32; 17] = [
+            -1.0e4, -50.0, -5.0, -0.6, -0.01, 0.0, 1.0e-6, 0.004, 0.07, 0.35, 1.2, 2.5, 12.0, 60.0,
+            900.0, 7.0e3, 1.0e6,
+        ];
+
+        let engine = every_refinement();
+        let base = toml::Value::Table(engine.to_toml().parse().expect("a table"));
+        let mut paths = Vec::new();
+        number_paths(&base, &mut Vec::new(), &mut paths);
+        let missing: Vec<String> = debug_fields(&engine)
+            .into_iter()
+            .filter(|name| !paths.iter().any(|path| path.contains(name)))
+            // The engine's alone, and in no file.
+            .filter(|name| name != "board_mix")
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "every_refinement leaves these at the default its file omits, so no bound of theirs \
+             is compared: {missing:?}"
+        );
+
+        let disagreements: Vec<String> = paths
+            .par_iter()
+            .flat_map_iter(|path| {
+                let mut moved = base.clone();
+                let own = match number_at(&mut moved, path) {
+                    toml::Value::Integer(i) => *i as f32,
+                    toml::Value::Float(x) => *x as f32,
+                    _ => unreachable!("only numbers have a path"),
+                };
+                let mut out = Vec::new();
+                let mut verdict = |x: f32| {
+                    let slot = number_at(&mut moved, path);
+                    *slot = match slot {
+                        toml::Value::Integer(_) => toml::Value::Integer(x as i64),
+                        _ => toml::Value::Float(f64::from(x)),
+                    };
+                    let text = toml::to_string(&moved).expect("a preset");
+                    let engine = piano_emulator::Preset::from_toml(&text).is_ok();
+                    let tuner = Preset::from_toml(&text).is_ok();
+                    if engine != tuner {
+                        out.push(format!("{} = {x}: engine {engine}, tuner {tuner}", path.join(".")));
+                    }
+                    engine
+                };
+                let mut rungs = LADDER.to_vec();
+                rungs.push(own);
+                rungs.sort_by(f32::total_cmp);
+                let rungs: Vec<(f32, bool)> = rungs.into_iter().map(|x| (x, verdict(x))).collect();
+                assert!(rungs.contains(&(own, true)), "{} does not load as it is", path.join("."));
+                for pair in rungs.windows(2) {
+                    let ((mut lo, at_lo), (mut hi, at_hi)) = (pair[0], pair[1]);
+                    while at_lo != at_hi {
+                        let mid = 0.5 * (lo + hi);
+                        if mid == lo || mid == hi {
+                            break;
+                        }
+                        if verdict(mid) == at_lo {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                }
+                verdict(f32::NAN);
+                verdict(f32::INFINITY);
+                out
+            })
+            .collect();
+        assert!(disagreements.is_empty(), "{}", disagreements.join("\n"));
     }
 
     /// A per-key spread table with one entry out of range.
@@ -3175,7 +3217,6 @@ mod tests {
             // the schema accepts, or every row of it passes for the wrong
             // reason.
             width: 0.25,
-            diffuse_coherence: 5.0,
             source_extent_m: 0.0,
             position_coloration: 0.0,
             modal: Some(ModalBand {
@@ -3208,7 +3249,7 @@ mod tests {
 
     #[test]
     fn both_crates_refuse_the_same_broken_voicing() {
-        let breakages: [fn(&mut Preset); 163] = [
+        let breakages: [fn(&mut Preset); 161] = [
             // The two motion mechanisms, on the same bounds the engine states.
             |p| p.notes.false_beat = vec![Vec::new(); NUM_KEYS - 1],
             // The provenance list: real keys, in order, once each.
@@ -3221,10 +3262,10 @@ mod tests {
             |p| p.notes.synthesized_decay = vec![61, 60],
             |p| p.notes.synthesized_decay = vec![60, 60],
             // Opt-in upright cabinet and mic position coloration bounds.
-            |p| p.soundboard.open_plate.as_mut().unwrap().upright_cabinet = -0.01,
-            |p| p.soundboard.open_plate.as_mut().unwrap().upright_cabinet = 1.01,
-            |p| p.soundboard.open_plate.as_mut().unwrap().upright_cabinet = f32::NAN,
-            |p| p.soundboard.open_plate.as_mut().unwrap().upright_cabinet = f32::INFINITY,
+            |p| p.soundboard.open_plate.upright_cabinet = -0.01,
+            |p| p.soundboard.open_plate.upright_cabinet = 1.01,
+            |p| p.soundboard.open_plate.upright_cabinet = f32::NAN,
+            |p| p.soundboard.open_plate.upright_cabinet = f32::INFINITY,
             |p| p.voicing.mics = Some(mics_with(|m| m.position_coloration = -0.01)),
             |p| p.voicing.mics = Some(mics_with(|m| m.position_coloration = 1.01)),
             |p| p.voicing.mics = Some(mics_with(|m| m.position_coloration = f32::NAN)),
@@ -3237,12 +3278,13 @@ mod tests {
             |p| p.voicing.mics = Some(mics_with(|m| m.span_m = 0.0)),
             |p| p.voicing.mics = Some(mics_with(|m| m.span_m = MAX_MIC_SPAN_M + 0.01)),
             |p| p.voicing.mics = Some(mics_with(|m| m.width = -0.01)),
-            |p| p.voicing.mics = Some(mics_with(|m| m.width = MAX_MIC_WIDTH + 0.01)),
-            |p| p.voicing.mics = Some(mics_with(|m| m.diffuse_coherence = 0.0)),
+            |p| p.voicing.mics = Some(mics_with(|m| m.width = MIC_WIDTH.1 + 0.01)),
+            |p| p.voicing.mics = Some(mics_with(|m| m.source_extent_m = -0.01)),
             |p| {
                 p.voicing.mics =
-                    Some(mics_with(|m| m.diffuse_coherence = MAX_MIC_DIFFUSE_COHERENCE + 0.01))
+                    Some(mics_with(|m| m.source_extent_m = MIC_SOURCE_EXTENT_M.1 + 0.01))
             },
+            |p| p.voicing.mics = Some(mics_with(|m| m.source_extent_m = f32::NAN)),
             |p| {
                 p.voicing.mics = Some(mics_with(|m| {
                     m.modal = Some(ModalBand {
@@ -3337,14 +3379,6 @@ mod tests {
                 p.voicing.strike_direction = Some(StrikeDirection {
                     vh_db_at_pp: 20.0,
                     vh_db_at_ff: 0.0,
-                    share_tilt: 0.0,
-                })
-            },
-            |p| {
-                p.voicing.strike_direction = Some(StrikeDirection {
-                    vh_db_at_pp: 0.0,
-                    vh_db_at_ff: 0.0,
-                    share_tilt: 0.5,
                 })
             },
             |p| p.voicing.horizontal_offset_hz[1] = f32::NAN,
@@ -3584,7 +3618,7 @@ mod tests {
             |p| p.notes.detune_cents[0] = MAX_DETUNE_CENTS + 0.1,
             |p| p.notes.sigma0[3] = 1.0e-44,
             |p| p.notes.sigma0[3] = MIN_MODE_SIGMA * 0.5,
-            // v2 damper, hammer velocity curve, LF dipole, ER, and longitudinal rails.
+            // v2 damper, hammer velocity curve, LF dipole and longitudinal rails.
             |p| p.notes.damper_sigma[0] = MAX_DAMPER_SIGMA + 1.0,
             |p| p.voicing.damper_weight[0].weight = -0.1,
             |p| p.voicing.damper_weight[0].weight = MAX_DAMPER_WEIGHT + 1.0,
@@ -3599,8 +3633,6 @@ mod tests {
             |p| p.hammer.velocity_curve.registers[0].speeds[0] = 1.0e-42,
             |p| p.soundboard.lf_radiation_hz = 5.0,
             |p| p.soundboard.lf_radiation_hz = 350.0,
-            |p| p.soundboard.early_reflections.mix = 0.65,
-            |p| p.soundboard.early_reflections.dispersion = 0.75,
         ];
         for (i, break_it) in breakages.into_iter().enumerate() {
             let mut preset = default_preset();
@@ -3839,7 +3871,6 @@ mod tests {
                 contact_width: Some(0.012),
                 ..NoteEstimate::new(72)
             })
-            .pan_spread(0.22)
             .noise(NoiseTables {
                 key_off: EventNoise {
                     centroid_hz: 205.0,
@@ -3861,7 +3892,8 @@ mod tests {
         let between = preset.notes.contact_width[key_index(54).unwrap()];
         assert!(between > 0.012 && between < 0.018, "{between}");
         assert_eq!(preset.notes.contact_width[key_index(21).unwrap()], 0.018);
-        assert_eq!(preset.voicing.polarization_pan_spread, 0.22);
+        // Retired (`DECISIONS.md` 487): a survey leaves it alone.
+        assert_eq!(preset.voicing.polarization_pan_spread, 0.0);
         assert_eq!(preset.noise.key_off.centroid_hz, 205.0);
         // ... and a preset the engine will play.
         assert!(piano_emulator::Preset::from_toml(&preset.to_toml()).is_ok());

@@ -27,8 +27,8 @@
 //!   is no release to record.
 //!
 //! `--ablate` is the diagnosis: the same statistic on the engine with one
-//! mechanism moved at a time — the bus, the segments, the board's diffuse field
-//! — so that the shortfall is charged to a path rather than guessed at.
+//! mechanism moved at a time — the bus, the segments, the dampers — so that the
+//! shortfall is charged to a path rather than guessed at.
 //! `--frontier` is what the fit can still reach with the two knobs it has.
 //!
 //! `--write` is the listening material, and its one rule is item 506's: **a
@@ -125,7 +125,7 @@ fn recorded_note(library: &SampleLibrary, key: u8, velocity: u8) -> Option<(Vec<
     let audio = piano_tuner::audio::load_at(&sample.path, SAMPLE_RATE as u32).ok()?;
     let gain_db =
         sample.volume_db + ATTACK_VELTRACK / 100.0 * 40.0 * (f64::from(velocity) / 127.0).log10();
-    Some((audio.mono(), gain_db))
+    Some((audio.fold_down(), gain_db))
 }
 
 /// The *other* velocity layer of the same key: the take floor's partner, a
@@ -146,7 +146,7 @@ fn other_layer(library: &SampleLibrary, key: u8, velocity: u8) -> Option<(Vec<f3
     let audio = piano_tuner::audio::load_at(&sample.path, SAMPLE_RATE as u32).ok()?;
     let gain_db =
         sample.volume_db + ATTACK_VELTRACK / 100.0 * 40.0 * (f64::from(vel) / 127.0).log10();
-    Some((audio.mono(), gain_db, vel))
+    Some((audio.fold_down(), gain_db, vel))
 }
 
 // ------------------------------------------------------------------ the census
@@ -232,7 +232,7 @@ fn recorded_halo(
     let gain_db = sample.volume_db
         + veltrack / 100.0 * 40.0 * (f64::from(velocity) / 127.0).log10()
         - rt_decay * f64::from(HOLD_S);
-    Some((audio.mono(), gain_db, rt_decay))
+    Some((audio.fold_down(), gain_db, rt_decay))
 }
 
 /// The engine's halo, isolated by subtraction — `tools::sympathetic::halo_level`
@@ -552,18 +552,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut max_bus = preset.clone();
         max_bus.voicing.resonance_coupling = piano_emulator::resonance::MAX_COUPLING;
         variants.push(("bus at MAX_COUPLING".into(), max_bus, false));
-        for scale in [4.0f32, 10.0] {
-            let mut long = preset.clone();
-            long.soundboard.fdn_t60_lf *= scale;
-            long.soundboard.fdn_t60_hf *= scale;
-            variants.push((format!("fdn t60 x{scale:.0}"), long, false));
-        }
-        let mut wet = preset.clone();
-        wet.soundboard.board_mix = 1.0;
-        variants.push(("board_mix 1.0".into(), wet, false));
-        let mut hf = preset.clone();
-        hf.soundboard.fdn_t60_hf = preset.soundboard.fdn_t60_lf;
-        variants.push(("fdn t60_hf = t60_lf".into(), hf, false));
         // **The decisive one.** With no pedal, the only strings the bus may
         // drive are the ones above the damper break — 91 and up — so the halo
         // of a struck C6 can only be built out of pitches *above* it. With the

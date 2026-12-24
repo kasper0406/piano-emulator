@@ -17,9 +17,14 @@
 //! not here: they are `forensics/`, excluded from the workspace's
 //! default-members and built on demand.
 
+use piano_emulator::preset::Preset;
+use piano_emulator::render::{render_to_buffer, RenderEvent};
+use piano_tuner::{Audio, SAMPLE_RATE};
+
 pub mod ab;
 pub mod adapt;
 pub mod bench;
+mod board;
 pub mod brilliance;
 pub mod chain;
 pub mod compass;
@@ -32,7 +37,14 @@ pub mod noise;
 pub mod radiation;
 pub mod register;
 pub mod residuals;
+pub mod retune;
 pub mod score;
 pub mod stereo;
 pub mod sympathetic;
 pub mod tail;
+
+/// The engine's own take, both channels, for a reader that takes a recording.
+fn render(preset: &Preset, events: &[RenderEvent], seconds: f32) -> Audio {
+    let (left, right) = render_to_buffer(preset, events, seconds);
+    Audio::new(SAMPLE_RATE, vec![left, right]).expect("the engine renders stereo")
+}

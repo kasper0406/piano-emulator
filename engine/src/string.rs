@@ -103,7 +103,7 @@
 
 use crate::modal::ModalBank;
 use crate::preset::{
-    max_false_beat_hz, FalseBeat, StrikeDirection, UnisonField, Voicing, MAX_SHARE_TILT,
+    max_false_beat_hz, FalseBeat, StrikeDirection, UnisonField, Voicing,
     NOMINAL_STRIKE_VELOCITY,
 };
 use crate::resonance::BridgeFilter;
@@ -486,39 +486,11 @@ fn strike_position_in_velocity(vel: u16) -> f32 {
     (velocity_from_midi(vel).clamp(1.0, 127.0) - 1.0) / 126.0
 }
 
-/// What one velocity does to the *direction* of the strike vector: a scale on
-/// the horizontal plane's share of the blow, and a tilt on how far the group's
-/// per-string shares sit from their mean.
-///
-/// Both are ratios inside `u`, so neither changes its length — the loudness law
-/// stays entirely in the hammer. See [`StrikeDirection`].
-#[derive(Clone, Copy, Debug)]
-struct StrikeMix {
-    /// Multiplier on [`horizontal_leak`], in amplitude.
-    leak_scale: f32,
-    /// Multiplier on `(s_j - 1)`, the group's share asymmetry.
-    share_tilt: f32,
-}
-
-impl StrikeMix {
-    /// The mix a preset with no `[voicing.strike_direction]` has at every
-    /// velocity: the fitted strike vector, untouched.
-    const NEUTRAL: StrikeMix = StrikeMix {
-        leak_scale: 1.0,
-        share_tilt: 0.0,
-    };
-
-    fn at(direction: &StrikeDirection, vel: u16) -> StrikeMix {
-        let t = strike_position_in_velocity(vel);
-        let db = direction.vh_db_at_pp + (direction.vh_db_at_ff - direction.vh_db_at_pp) * t;
-        StrikeMix {
-            leak_scale: db_to_amp(db),
-            // About mid-velocity, so `unison_layout.share` stays the shares of
-            // a mezzo blow and a fit that writes this field does not silently
-            // move the note it was fitted on.
-            share_tilt: direction.share_tilt * (2.0 * t - 1.0),
-        }
-    }
+/// What one velocity does to the *direction* of the strike vector: the multiplier on
+/// [`horizontal_leak`], in amplitude. See [`StrikeDirection`].
+fn leak_scale(direction: &StrikeDirection, vel: u16) -> f32 {
+    let t = strike_position_in_velocity(vel);
+    db_to_amp(direction.vh_db_at_pp + (direction.vh_db_at_ff - direction.vh_db_at_pp) * t)
 }
 
 // ------------------------------------------------------------ complex scalars
@@ -809,20 +781,8 @@ fn project(mode: &BlockMode, u: &[Cx]) -> Cx {
 /// One partial's `2N` eigenmodes, with the strike projections the instrument
 /// needs.
 ///
-/// Four gain tables rather than one, because two things about the *hammer* — not
-/// about the strings — move at run time and neither may rebuild the eigenmodes:
-///
-/// * **which strings it reaches**, whole hammer or una corda (`gain` /
-///   `una_gain`);
-/// * **how far out of square it meets them**, which moves with velocity
-///   ([`StrikeDirection`]). Because `project` is linear in `u` and the share
-///   tilt enters `u` linearly, the mixture at any velocity is
-///   `gain + tau gain_tilt` — so the derivative is cached beside the value and
-///   a note-on is two fused multiply-adds per mode, with no solve and no
-///   allocation.
-///
-/// The tilt tables are built only when the preset has a `[strike_direction]`;
-/// without one they stay empty and a note-on is exactly the table swap it was.
+/// Two gain tables, because which strings the hammer reaches, all of them or the una
+/// corda's, moves at run time and must not rebuild the eigenmodes.
 #[derive(Clone, Copy, Debug)]
 struct PartialSolution {
     lambda: [Cx; MAX_MODES_PER_PARTIAL],
@@ -830,9 +790,7 @@ struct PartialSolution {
     /// [`unison_side`]). All zero without a `[voicing.mics.unison_field]`.
     side: [Cx; MAX_MODES_PER_PARTIAL],
     gain: [Cx; MAX_MODES_PER_PARTIAL],
-    gain_tilt: [Cx; MAX_MODES_PER_PARTIAL],
     una_gain: [Cx; MAX_MODES_PER_PARTIAL],
-    una_tilt: [Cx; MAX_MODES_PER_PARTIAL],
     /// `2N`. The first `N` entries are the vertical block.
     len: usize,
 }
@@ -843,27 +801,17 @@ impl PartialSolution {
             lambda: [Cx::ZERO; MAX_MODES_PER_PARTIAL],
             side: [Cx::ZERO; MAX_MODES_PER_PARTIAL],
             gain: [Cx::ZERO; MAX_MODES_PER_PARTIAL],
-            gain_tilt: [Cx::ZERO; MAX_MODES_PER_PARTIAL],
             una_gain: [Cx::ZERO; MAX_MODES_PER_PARTIAL],
-            una_tilt: [Cx::ZERO; MAX_MODES_PER_PARTIAL],
             len: 0,
         }
     }
 }
 
-/// The per-string strike vector of one partial, and its derivative with respect
-/// to the share tilt.
+/// The per-string strike vector of one partial.
 ///
 /// `struck` is how many of the group the hammer actually reaches — every string
 /// normally, one fewer under una corda, which is the *direction* of the strike
 /// vector changing and therefore a different mixture of the same eigenmodes.
-///
-/// `tilt` is the other direction change, and it is written as a derivative
-/// rather than evaluated: `s_j(tau) = 1 + (1 + tau)(s_j - 1)`, so
-/// `d s_j / d tau = s_j - 1` and the mixture is affine in `tau`. The tilt is
-/// taken about the row's mean, which is exactly 1, so the group's total
-/// excitation is the same at every velocity and nothing here is a second
-/// loudness law.
 ///
 /// The strings an una corda blow reaches take the missed one's share in
 /// proportion to their own, so the hammer's whole force arrives and pushes on
@@ -874,27 +822,21 @@ fn strike_vector(
     gain_k: f64,
     struck: usize,
     out: &mut [Cx; MAX_UNISON],
-    tilt: &mut [Cx; MAX_UNISON],
 ) {
     let mean = (0..struck)
         .map(|j| f64::from(voicing.strike_share(j, n)))
         .sum::<f64>()
         / struck as f64;
     let gain_k = gain_k * n as f64 / struck as f64;
-    for (j, (slot, dslot)) in out[..n].iter_mut().zip(&mut tilt[..n]).enumerate() {
+    for (j, slot) in out[..n].iter_mut().enumerate() {
         if j < struck {
             let mut share = f64::from(voicing.strike_share(j, n));
             if struck < n {
                 share = if mean > 0.0 { share / mean } else { 1.0 };
             }
             *slot = Cx::new(share * gain_k, 0.0);
-            // Under una corda no tilt takes a share below nothing. Where that
-            // binds, the total moves with the tilt, by a tenth at most.
-            let floor = if struck < n { -share / f64::from(MAX_SHARE_TILT) } else { -1.0 };
-            *dslot = Cx::new((share - 1.0).max(floor) * gain_k, 0.0);
         } else {
             *slot = Cx::ZERO;
-            *dslot = Cx::ZERO;
         }
     }
 }
@@ -908,6 +850,18 @@ fn strike_vector(
 /// symmetric under relabelling, and the first string is the one the una-corda
 /// hammer always reaches — so a split written here is heard under both pedals.
 const SPLIT_STRING: usize = 0;
+
+/// The highest frequency in a solved block, rad/s.
+fn top_of(block: &[BlockMode]) -> f64 {
+    block.iter().map(|m| m.lambda.im).fold(0.0, f64::max)
+}
+
+/// How often a split may give way to the bound on where it sounds.
+const BOUND_STEPS: usize = 12;
+/// How far a split may take a group that sounds over the bound without it.
+const BOUND_SLACK_CENTS: f64 = 0.5;
+/// One cent, as a relative step in frequency.
+const CENT: f64 = std::f64::consts::LN_2 / 1200.0;
 
 /// The `2N` modes of partial `k`, at a given scale on the whole loss budget.
 ///
@@ -956,12 +910,14 @@ fn partial_modes(
             + compensation;
     }
     let mut u_full = [Cx::ZERO; MAX_UNISON];
-    let mut d_full = [Cx::ZERO; MAX_UNISON];
     let mut u_una = [Cx::ZERO; MAX_UNISON];
-    let mut d_una = [Cx::ZERO; MAX_UNISON];
-    strike_vector(voicing, n, gain_k, n, &mut u_full, &mut d_full);
-    strike_vector(voicing, n, gain_k, (n - 1).max(1), &mut u_una, &mut d_una);
+    strike_vector(voicing, n, gain_k, n, &mut u_full);
+    strike_vector(voicing, n, gain_k, (n - 1).max(1), &mut u_una);
     let leak = horizontal_leak(voicing);
+
+    let tau = f64::from(std::f32::consts::TAU);
+    let hz = params.partial_freq(k);
+    let highest = tau * f64::from(hz + max_false_beat_hz(hz));
 
     let mut solution = PartialSolution::empty();
     let mut block = [BlockMode::default(); MAX_UNISON];
@@ -975,15 +931,34 @@ fn partial_modes(
                 // This plane decays slower, so the companion ends up carrying
                 // the partial. What is bounded is therefore where it sounds:
                 // the string's own detuning, the bridge's pull and the split.
-                let tau = f64::from(std::f32::consts::TAU);
-                let hz = params.partial_freq(k);
                 let unsplit = plane_omegas[SPLIT_STRING] - c.im;
-                let highest = tau * f64::from(hz + max_false_beat_hz(hz));
                 plane_omegas[SPLIT_STRING] +=
                     (tau * f64::from(fb.hz)).min((highest - unsplit).max(0.0));
             }
         }
-        let found = block_solve(&plane_omegas[..n], sigma_int, c, &mut block);
+        let mut found = block_solve(&plane_omegas[..n], sigma_int, c, &mut block);
+        // The bridge pushes the modes of a lossy group apart, so the highest of
+        // them can still sound over the bound: by a cent on B2 of
+        // `upright-parlour`. The split gives way by as much until none does; a
+        // mode moves by less than its string, so this comes down onto the bound
+        // and not past it. A group that is over it with no split at all, C3 of
+        // `salamander-c5`, is its own unison's doing: the split may add
+        // [`BOUND_SLACK_CENTS`] to that, at this decay scale (the decay solve
+        // settles on another one with a split than without).
+        if horizontal && split.is_some() && top_of(&block[..found]) > highest {
+            let mut unsplit = [BlockMode::default(); MAX_UNISON];
+            let count = block_solve(&omegas[..n], sigma_int, c, &mut unsplit);
+            let slack = BOUND_SLACK_CENTS * CENT * highest;
+            let bound = highest.max(top_of(&unsplit[..count]) + slack);
+            for _ in 0..BOUND_STEPS {
+                let over = top_of(&block[..found]) - bound;
+                if over <= 0.1 * slack {
+                    break;
+                }
+                plane_omegas[SPLIT_STRING] -= over;
+                found = block_solve(&plane_omegas[..n], sigma_int, c, &mut block);
+            }
+        }
         let plane_gain = if horizontal { leak } else { 1.0 };
         // The false beat's own drive is a **second term beside the leak**, not a
         // factor inside it: the whole point of the mechanism is that the split
@@ -1021,9 +996,7 @@ fn partial_modes(
                 solution.side[i] = unison_side(mode, &delta[..n]);
             }
             solution.gain[i] = project(mode, &u_full[..n]) * plane_gain;
-            solution.gain_tilt[i] = project(mode, &d_full[..n]) * plane_gain;
             solution.una_gain[i] = project(mode, &u_una[..n]) * plane_gain;
-            solution.una_tilt[i] = project(mode, &d_una[..n]) * plane_gain;
             if split_drive {
                 let from_split = project(mode, &extra[..n]);
                 solution.gain[i] += from_split;
@@ -1037,9 +1010,7 @@ fn partial_modes(
             let i = solution.len;
             solution.lambda[i] = Cx::new(-sigma_int, omegas[0]);
             solution.gain[i] = Cx::ZERO;
-            solution.gain_tilt[i] = Cx::ZERO;
             solution.una_gain[i] = Cx::ZERO;
-            solution.una_tilt[i] = Cx::ZERO;
             solution.len += 1;
         }
     }
@@ -1500,12 +1471,6 @@ pub struct PianoString {
     /// ... and for the una-corda hammer, which misses one string of the group
     /// and therefore hands the same eigenmodes a different mixture.
     una_corda_gain: Vec<[f32; 2]>,
-    /// Derivative of each of those with respect to the share tilt, so that a
-    /// velocity-dependent strike *direction* is two fused multiply-adds per mode
-    /// at note-on instead of a second solve. Empty when the preset has no
-    /// `[voicing.strike_direction]`, which is also when they are never read.
-    strike_tilt: Vec<[f32; 2]>,
-    una_corda_tilt: Vec<[f32; 2]>,
     /// The preset's velocity law for the strike vector's direction, if it has
     /// one. `None` is the fitted direction at every velocity, bit for bit.
     direction: Option<StrikeDirection>,
@@ -1643,13 +1608,6 @@ impl PianoString {
         let mut strike_gain = Vec::with_capacity(2 * partials * n);
         let mut una_corda_gain = Vec::with_capacity(2 * partials * n);
         let direction = voicing.strike_direction;
-        let tilt_capacity = if direction.is_some() {
-            2 * partials * n
-        } else {
-            0
-        };
-        let mut strike_tilt = Vec::with_capacity(tilt_capacity);
-        let mut una_corda_tilt = Vec::with_capacity(tilt_capacity);
         let mut damper_profile = Vec::with_capacity(partials * n);
         // The per-partial excitation, up front: the loudest of them is what
         // decides which partials are worth solving exactly (see `decay_scale`).
@@ -1704,16 +1662,6 @@ impl PianoString {
                     solution.una_gain[i].re as f32,
                     solution.una_gain[i].im as f32,
                 ]);
-                if direction.is_some() {
-                    strike_tilt.push([
-                        solution.gain_tilt[i].re as f32,
-                        solution.gain_tilt[i].im as f32,
-                    ]);
-                    una_corda_tilt.push([
-                        solution.una_tilt[i].re as f32,
-                        solution.una_tilt[i].im as f32,
-                    ]);
-                }
             }
             // Decoupled from `shaping.sigma_scale_at(k)` so sustain calibration
             // cannot corrupt damped release envelopes: Δσ_k = d · σ_D(n) · w_D(f_k).
@@ -1739,8 +1687,6 @@ impl PianoString {
             damper_profile,
             strike_gain,
             una_corda_gain,
-            strike_tilt,
-            una_corda_tilt,
             direction,
             params,
             partials,
@@ -1881,42 +1827,28 @@ impl PianoString {
 
     /// Writes the mode gains the current hammer and velocity imply.
     ///
-    /// `g = (base + tau tilt)` in the vertical block and `leak_scale` times the
-    /// same in the horizontal one, which is [`StrikeMix`] evaluated once and
-    /// applied by two fused multiply-adds per mode. Exact, not approximate: the
-    /// strike projection is linear in `u` and the share tilt enters `u`
-    /// linearly, so the derivative cached beside the value *is* the answer.
+    /// The table's gains in the vertical block and [`leak_scale`] times them in the
+    /// horizontal one. Exact, not approximate: the strike projection is linear in `u`.
     fn refresh_gains(&mut self) {
-        let mix = match &self.direction {
-            Some(d) => StrikeMix::at(d, self.velocity),
-            None => StrikeMix::NEUTRAL,
-        };
-        let (table, tilt) = if self.una_corda {
-            (&self.una_corda_gain, &self.una_corda_tilt)
+        // One with no `[strike_direction]`, which writes back exactly what was solved.
+        let scale = self
+            .direction
+            .as_ref()
+            .map_or(1.0, |d| leak_scale(d, self.velocity));
+        let table = if self.una_corda {
+            &self.una_corda_gain
         } else {
-            (&self.strike_gain, &self.strike_tilt)
+            &self.strike_gain
         };
-        let tau = mix.share_tilt;
-        let scale = mix.leak_scale;
         for k in 0..self.partials {
             for j in 0..self.strings {
                 let i = 2 * k * self.strings + j;
                 let h = i + self.strings;
                 let at = k * self.strings + j;
-                // Neutral is bit-exact rather than nearly so: with no
-                // `[strike_direction]` the tilt tables are empty, `tau` is 0 and
-                // `scale` is 1, and this writes back exactly what was solved.
-                let (mut vr, mut vi) = (table[i][0], table[i][1]);
-                let (mut hr, mut hi) = (table[h][0], table[h][1]);
-                if !tilt.is_empty() {
-                    vr += tau * tilt[i][0];
-                    vi += tau * tilt[i][1];
-                    hr += tau * tilt[h][0];
-                    hi += tau * tilt[h][1];
-                }
-                self.vertical.set_mode_gain_complex(at, vr, vi);
+                self.vertical
+                    .set_mode_gain_complex(at, table[i][0], table[i][1]);
                 self.horizontal
-                    .set_mode_gain_complex(at, scale * hr, scale * hi);
+                    .set_mode_gain_complex(at, scale * table[h][0], scale * table[h][1]);
             }
         }
     }
@@ -2692,19 +2624,12 @@ mod tests {
     #[test]
     fn a_lopsided_group_is_never_pulled_by_the_hammer() {
         let mut voicing = preset().voicing;
-        let tilt = f64::from(MAX_SHARE_TILT);
         for row in [[0.2, 2.6, 0.2], [0.1, 2.8, 0.1], [0.0, 0.0, 3.0], [1.0, 1.0, 1.0]] {
             voicing.unison_layout[2].share = row.to_vec();
-            let (mut u, mut d) = ([Cx::ZERO; MAX_UNISON], [Cx::ZERO; MAX_UNISON]);
-            strike_vector(&voicing, 3, 1.0, 2, &mut u, &mut d);
-            for tau in [-tilt, 0.0, tilt] {
-                assert!(u.iter().zip(&d).all(|(f, df)| f.re + tau * df.re >= -1.0e-12), "{row:?}");
-            }
+            let mut u = [Cx::ZERO; MAX_UNISON];
+            strike_vector(&voicing, 3, 1.0, 2, &mut u);
+            assert!(u.iter().all(|f| f.re >= 0.0), "{row:?}");
             assert!((u.iter().map(|f| f.re).sum::<f64>() - 3.0).abs() < 1.0e-6, "{row:?}");
-
-            // A normal strike's total does not know the tilt at all.
-            strike_vector(&voicing, 3, 1.0, 3, &mut u, &mut d);
-            assert!(d.iter().map(|df| df.re).sum::<f64>().abs() < 1.0e-6, "{row:?}");
         }
     }
 
@@ -2726,7 +2651,6 @@ mod tests {
         preset.voicing.strike_direction = Some(StrikeDirection {
             vh_db_at_pp: -6.0,
             vh_db_at_ff: 6.0,
-            share_tilt: 0.15,
         });
         let mut s = PianoString::new(
             preset.string_params(KEY),
@@ -2796,8 +2720,8 @@ mod tests {
         // Over the whole span it is a real change and not a rounding. This is
         // the statistic `renders/jitter`'s velocity rows read **0.054 dB** on
         // for the shipped engine and **1.90 dB** on for the recording; a
-        // moderate direction (-6 dB to +6 dB, 0.15 of tilt) measures 0.93 dB
-        // here, seventeen times the engine's and inside the band the ear reads
+        // moderate direction (-6 dB to +6 dB) measures 1.25 dB
+        // here, twenty times the engine's and inside the band the ear reads
         // as a different blow rather than a louder one.
         let (lo, hi) = depths
             .iter()
@@ -2824,7 +2748,6 @@ mod tests {
         voiced.voicing.strike_direction = Some(StrikeDirection {
             vh_db_at_pp: 0.0,
             vh_db_at_ff: 0.0,
-            share_tilt: 0.0,
         });
         let reference = PianoString::new(
             plain.string_params(KEY),
@@ -3806,7 +3729,6 @@ mod tests {
             height_m: 0.30,
             span_m: 1.0,
             width: 0.3,
-            diffuse_coherence: 1.0,
             source_extent_m: 0.0,
             position_coloration: 0.0,
             modal: None,

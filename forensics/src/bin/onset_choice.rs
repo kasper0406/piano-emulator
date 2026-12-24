@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|(label, path)| {
             let a = audio::load(path).expect("render");
             let sr = f64::from(a.sample_rate);
-            (*label, a.mono(), sr)
+            (*label, a.fold_down(), sr)
         })
         .collect();
 
