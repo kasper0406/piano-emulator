@@ -16,8 +16,8 @@
 //!
 //! With no `--stage`, the first five **motion** stages run in order, which is
 //! the re-entrant path; `colour`, `presence`, `ring` and `segments` run only
-//! when named (`DECISIONS.md` 546, 563, 683, 672);
-//! `presets/salamander-c5.toml` is built with `presence`, `ring`, then `segments`:
+//! when named (`DECISIONS.md` 546, 563, 683, 672), and `piano-tuner retune`
+//! runs the last three where a preset wants them again:
 //!
 //! | stage | field |
 //! |---|---|

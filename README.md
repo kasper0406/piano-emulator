@@ -284,50 +284,84 @@ data/fetch_salamander.sh                       # 707 MiB, checksummed, into the 
 cargo run --release -p piano-tuner -- survey \
     data/salamander/SalamanderGrandPiano-V3+20200602.sfz \
     --preset presets/default.toml --cache data/cache/salamander \
-    --name salamander-c5 --out presets/salamander-c5.toml \
+    --name salamander-c5 --out /tmp/survey.toml \
     --credit 'Salamander Grand Piano V3 (Yamaha C5) by Alexander Holm, CC-BY 3.0'
+# here, by hand: the voicing of "Set by hand" below, `sub_fundamental_hpf = true` with it, into /tmp/survey.toml
+cargo run --release -p piano-tuner -- fit --stage partials \
+    data/salamander/SalamanderGrandPiano-V3+20200602.sfz \
+    --preset /tmp/survey.toml --cache data/cache/salamander \
+    --out /tmp/salamander-c5.toml   # from the survey's file only: the comb, the dampers and the strike's noise
 cargo run --release -p piano-tuner -- sympathetic \
     data/salamander/SalamanderGrandPiano-V3+20200602.sfz \
-    --preset presets/salamander-c5.toml --out presets/salamander-c5.toml
+    --preset /tmp/salamander-c5.toml --out /tmp/salamander-c5.toml
 cargo run --release -p piano-tuner -- fit \
     data/salamander/SalamanderGrandPiano-V3+20200602.sfz \
-    --preset presets/salamander-c5.toml --out presets/salamander-c5.toml
+    --preset /tmp/salamander-c5.toml --out /tmp/salamander-c5.toml
 cargo run --release -p piano-tuner -- tail \
-    data/salamander presets/salamander-c5.toml \
-    --passes 8 --out presets/salamander-c5.toml
+    data/salamander /tmp/salamander-c5.toml \
+    --passes 8 --out /tmp/salamander-c5.toml
 cargo run --release -p piano-tuner -- noise \
-    data/salamander presets/salamander-c5.toml --out /tmp/balanced.toml
+    data/salamander /tmp/salamander-c5.toml   # a check: what it asks for is not in the recipe
 cargo run --release -p piano-tuner -- mics \
-    data/salamander presets/salamander-c5.toml --out presets/salamander-c5.toml
+    data/salamander /tmp/salamander-c5.toml --out /tmp/salamander-c5.toml
+cargo run --release -p piano-tuner -- mics \
+    data/salamander /tmp/salamander-c5.toml --stage unison --out /tmp/salamander-c5.toml   # only when named
 cargo run --release -p piano-tuner -- level \
-    data/salamander presets/salamander-c5.toml \
-    --passes 3 --out presets/salamander-c5.toml   # `fit` re-pins what it writes
+    data/salamander /tmp/salamander-c5.toml \
+    --passes 3 --out /tmp/salamander-c5.toml   # `fit` re-pins what it writes
 cargo run --release -p piano-tuner -- fit \
     data/salamander/SalamanderGrandPiano-V3+20200602.sfz --stage presence \
-    --preset presets/salamander-c5.toml --out presets/salamander-c5.toml   # opt-in, per channel, pins each key's level
-cargo run --release -p piano-tuner -- fit \
-    data/salamander/SalamanderGrandPiano-V3+20200602.sfz --stage ring \
-    --preset presets/salamander-c5.toml --out presets/salamander-c5.toml \
-    $(seq -f '--key %g' 33 69)   # opt-in: what `presence` leaves ringing on, or gone; up to A4 here (DECISIONS.md 683)
-cargo run --release -p piano-tuner -- level \
-    data/salamander presets/salamander-c5.toml \
-    --passes 3 --out presets/salamander-c5.toml
-cargo run --release -p piano-tuner -- fit \
-    data/salamander/SalamanderGrandPiano-V3+20200602.sfz --stage segments \
-    --preset presets/salamander-c5.toml --out presets/salamander-c5.toml   # opt-in: no ringing segment louder than the recording has it; from the table `sympathetic` wrote, not its own output
-cargo run --release -p piano-tuner -- level \
-    data/salamander presets/salamander-c5.toml \
-    --passes 3 --out presets/salamander-c5.toml   # the segments took some level with them
-cargo run --release -p piano-tuner -- noise \
-    data/salamander presets/salamander-c5.toml --stage law \
-    --out presets/salamander-c5.toml   # last: the strike's velocity law, read on the presence-closed colour
+    --preset /tmp/salamander-c5.toml --out /tmp/salamander-c5.toml   # opt-in, per channel, pins each key's level
+cargo run --release -p piano-tuner -- retune \
+    data/salamander/SalamanderGrandPiano-V3+20200602.sfz \
+    --preset /tmp/salamander-c5.toml --out presets/salamander-c5.toml   # last: the closing stages, and the gates
 cargo run --release -p piano-tuner -- ab      # A/B renders into renders/
 cargo run --release -p piano-tuner -- stereo  # the stereo A/B into renders/stereo/
 cargo run --release -p forensics --bin verify_milestone_b -- [old-preset.toml]
 ```
 
-After a change to the engine that moves how loud a key is, `tuner/relevel.sh` puts the per-key level of
-the three measured presets back without re-running the rest; its header says what to do next.
+**`piano-tuner retune` closes a measured preset**, after the fits above or after any change to the engine's sound.
+It sets each key's level, runs `fit --stage presence` where the preset wants it again, sets `soundboard.body_mix`
+and `open_plate.stereo_width`, runs `fit --stage ring`, reads the ringing segments off the release recordings again
+and caps them, and fits the strike's velocity law where the library allows, in the one order that is right. Then it
+reads the test suite's own gates on level, held notes, segments, image, body, pitch, presence and, on Salamander,
+the melody board, and writes `--out` only if every one passes; if not it says which failed and by how much, and
+leaves the file that was there. It takes about a quarter of an hour. Run the whole suite once the preset is saved:
+the upper-band, halo and stereo boards are not in it. The order and the reasons are in `tuner/src/tools/retune.rs`
+(`DECISIONS.md` 679-681).
+
+**Running it twice does not settle everywhere.** `presence` goes on closing where it is run again, so on
+`upright-parlour` every run moves about an eighth of the partials' gains by over 1 dB and lets the plate go wider
+(0.40, 0.51, 0.60), without a held note coming closer to its recording. `concert-grand-d` and `salamander-c5`
+barely move the second time. Every result passes the gates, so run it once per change, and listen to it.
+
+### Set by hand
+
+These are for voicing by ear. The ranges are what the shipped presets span.
+
+| setting | what it does | range |
+|---|---|---|
+| `soundboard.shelf_gain_db`, above `shelf_hz` | the whole instrument's brightness | -6 to 3 dB, from 2.3 to 4.5 kHz |
+| `soundboard.open_plate.air_shelf_db`, above `air_shelf_hz` | the very top: air, hiss | -8.5 to -1.5 dB, from 5.5 to 6.5 kHz |
+| `soundboard.open_plate.presence_db`, around `presence_hz` | how far forward the middle is | 0 to 2.5 dB, at 0.6 to 1.8 kHz |
+| `soundboard.open_plate.body_trim_db` | warmth, around 160 Hz | -1 to 0.5 dB |
+| `soundboard.open_plate.lid_mix` | the lid, closed to open | 0.08 to 0.5 |
+| `soundboard.open_plate.sub_fundamental_hpf` | takes the thump under a middle note away | on in `salamander-c5`, where a gate asks for it |
+| `voicing.longitudinal_gain` | the metal in a loud bass note | 0.06 to 0.22 |
+| `hammer.una_corda_stiffness` | the soft pedal; lower is softer | 0.58 to 0.78 |
+| `[noise.key_off]`, every `db` by the same amount | the key coming back up | 6 dB either way |
+
+No stage writes them but the last: `noise --stage mechanism` does on Salamander, 8 dB under what it
+measures. On a measured preset run `retune` afterwards: these move how loud a key is.
+
+What the recordings cannot say is inherited from the base preset and stays through a refit: strike position,
+hammer, string impedance, the rest of the board. It is the instrument's physics, not its voicing: change it and
+everything fitted on it has to be fitted again.
+
+Everything else is measured or fitted, and a value put in by hand is lost at the next fit: tuning, decay and
+unisons by `survey`; the duplex, the halo and the pan by `sympathetic`; the partials' gains and beats by
+`fit`, their decay by `tail` and `retune`; the action by `noise`; the microphones by `mics`; the level of each key,
+`body_mix` and `stereo_width` by `retune`. A preset without recordings has only its hand-set values.
 
 ### Another piano: the library adapter
 
@@ -359,7 +393,7 @@ data/fetch_bitklavier.sh                      # 2.59 GiB, md5+sha1+sha256 checke
 data/fetch_vcsl_knight_upright.sh             # 625 MiB, sha256 pinned at first fetch
 ```
 
-Then the same seven stages, pointed at the new tree — the boards' bars come
+Then the same stages, pointed at the new tree — the boards' bars come
 from **that library's own** take-to-take floors, because each preset is scored
 against its own recordings and never against another piano's:
 
@@ -372,12 +406,7 @@ piano-tuner fit          data/bitklavier-piano-bar/bitklavier-piano-bar.sfz ...
 piano-tuner tail         data/bitklavier-piano-bar presets/concert-grand-d.toml ...
 piano-tuner noise        data/bitklavier-piano-bar presets/concert-grand-d.toml ...
 piano-tuner mics         data/bitklavier-piano-bar presets/concert-grand-d.toml ...
-piano-tuner level        data/bitklavier-piano-bar presets/concert-grand-d.toml ...
-piano-tuner fit          data/bitklavier-piano-bar/bitklavier-piano-bar.sfz --stage presence ...   # per channel
-piano-tuner fit          data/bitklavier-piano-bar/bitklavier-piano-bar.sfz --stage ring ...   # what `presence` leaves ringing on, or gone
-piano-tuner level        data/bitklavier-piano-bar presets/concert-grand-d.toml ...
-piano-tuner fit          data/bitklavier-piano-bar/bitklavier-piano-bar.sfz --stage segments ...   # read against the note
-piano-tuner level        data/bitklavier-piano-bar presets/concert-grand-d.toml ...   # last: the segments took some level with them
+piano-tuner retune       data/bitklavier-piano-bar/bitklavier-piano-bar.sfz ...   # presence and ring too, by its plan
 piano-tuner bench        data/bitklavier-piano-bar renders/realism-grand presets/concert-grand-d.toml
 piano-tuner compass      data/bitklavier-piano-bar renders/compass-grand presets/concert-grand-d.toml
 piano-tuner listen       data/bitklavier-piano-bar presets/concert-grand-d.toml
@@ -395,14 +424,14 @@ halo isolated by subtraction, render health, neutrality, cost, and what the
 between-partial statistic is actually made of. Given the preset as it stood
 before a change it prints both columns.
 
-`noise` is last on purpose and writes to a scratch file rather than in place:
-it measures the hammer's loudness **against the note**, so it has to run on a
+`noise`, with no `--stage`, writes to a scratch file rather than in place: it
+measures the hammer's loudness **against the note**, so it has to run on a
 finished instrument, and its correction is inverted on the engine's own render
 rather than predicted — which makes it re-entrant, and a second pass over its own
 output asks for −0.00 dB. Splice its `[noise.strike]` into the preset and run it
 again to see that (`DECISIONS.md` 340).
 
-Being last has a price, and it is written down rather than left to be
+Running after `tail` has a price, and it is written down rather than left to be
 rediscovered: `tail` fits its decay correction **on the engine's own render**,
 and `noise` then changes that render. Both stages are idempotent on their own —
 re-running `tail` against the hammer it was fitted to reproduces the preset with

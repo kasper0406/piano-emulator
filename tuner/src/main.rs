@@ -95,6 +95,11 @@ the preset factory, in the order the stages run:
         against MAX_MECHANISM_LEVEL_DB, a group that fails it inheriting
         --base's table rather than writing one (DECISIONS.md 531). It has
         no render in it, is re-entrant, and may write in place.
+  retune <instrument.sfz> --preset <in.toml> --out <f>
+        last, on a measured preset: level, presence where its plan has it,
+        the board's body_mix and stereo_width, ring, level again, segments
+        and the strike's velocity law, then the gates of the test suite.
+        Writes --out only if every gate passes (DECISIONS.md 679-681)
   mics [data/salamander] [preset.toml] [--out <f>] [--stage <name>]...
         stage 2, the microphone pair: [voicing.mics]. --stage geometry
         inverts spacing_m and span_m from the recording's own interchannel
@@ -197,6 +202,7 @@ fn run(args: Vec<String>) -> Exit {
         Some("fit") => tools::fit::run(rest()),
         Some("sympathetic") => Ok(tools::sympathetic::run(rest())?),
         Some("level") => tools::level::run(rest()),
+        Some("retune") => tools::retune::run(rest()),
         Some("listen") => tools::listen::run(rest()),
         Some("tail") => tools::tail::run(rest()),
         Some("bench") => tools::bench::run(rest()),
