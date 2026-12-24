@@ -198,12 +198,14 @@ pub fn fundamentals_faults(name: &str, board: &PresenceBoard) -> Vec<String> {
         }
         read += 1;
         let line = format!(
-            "{name}, {}: second partial {:.2} dB off (limit 4)",
+            "{name}, {}: second partial {:.2} dB off (limit 4), read in {} of {} cells",
             v.register.name(),
-            v.value
+            v.value,
+            v.read,
+            v.cells
         );
         println!("{line}");
-        if !(v.read > 0 && v.value < 4.0) {
+        if !(v.read > 0 && v.read == v.cells && v.value < 4.0) {
             faults.push(line);
         }
     }

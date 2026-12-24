@@ -858,10 +858,53 @@ fn top_of(block: &[BlockMode]) -> f64 {
 
 /// How often a split may give way to the bound on where it sounds.
 const BOUND_STEPS: usize = 12;
+/// Halvings of what is left of the split if those were not enough.
+const BOUND_HALVINGS: usize = 24;
 /// How far a split may take a group that sounds over the bound without it.
 const BOUND_SLACK_CENTS: f64 = 0.5;
 /// One cent, as a relative step in frequency.
 const CENT: f64 = std::f64::consts::LN_2 / 1200.0;
+
+/// Lowers the split string of `split` until no mode of its block sounds over
+/// `bound` by more than `slack`, and solves the block there. `unsplit`, which has
+/// to be under it, is the same group without the split.
+fn hold_split(
+    split: &mut [f64],
+    unsplit: &[f64],
+    sigma_int: f64,
+    c: Cx,
+    bound: f64,
+    slack: f64,
+    block: &mut [BlockMode],
+) -> usize {
+    let mut found = block_solve(split, sigma_int, c, block);
+    for _ in 0..BOUND_STEPS {
+        let over = top_of(&block[..found]) - bound;
+        if over <= slack {
+            return found;
+        }
+        split[SPLIT_STRING] -= over;
+        found = block_solve(split, sigma_int, c, block);
+    }
+    let holds = |block: &[BlockMode]| top_of(block) - bound <= slack;
+    if holds(&block[..found]) {
+        return found;
+    }
+    // Where the top mode is mostly another string's, it hardly follows this one
+    // and the steps above get short. Halving always ends under the bound.
+    let (mut under, mut over) = (unsplit[SPLIT_STRING], split[SPLIT_STRING]);
+    for _ in 0..BOUND_HALVINGS {
+        split[SPLIT_STRING] = 0.5 * (under + over);
+        found = block_solve(split, sigma_int, c, block);
+        if holds(&block[..found]) {
+            under = split[SPLIT_STRING];
+        } else {
+            over = split[SPLIT_STRING];
+        }
+    }
+    split[SPLIT_STRING] = under;
+    block_solve(split, sigma_int, c, block)
+}
 
 /// The `2N` modes of partial `k`, at a given scale on the whole loss budget.
 ///
@@ -950,14 +993,15 @@ fn partial_modes(
             let count = block_solve(&omegas[..n], sigma_int, c, &mut unsplit);
             let slack = BOUND_SLACK_CENTS * CENT * highest;
             let bound = highest.max(top_of(&unsplit[..count]) + slack);
-            for _ in 0..BOUND_STEPS {
-                let over = top_of(&block[..found]) - bound;
-                if over <= 0.1 * slack {
-                    break;
-                }
-                plane_omegas[SPLIT_STRING] -= over;
-                found = block_solve(&plane_omegas[..n], sigma_int, c, &mut block);
-            }
+            found = hold_split(
+                &mut plane_omegas[..n],
+                &omegas[..n],
+                sigma_int,
+                c,
+                bound,
+                0.1 * slack,
+                &mut block,
+            );
         }
         let plane_gain = if horizontal { leak } else { 1.0 };
         // The false beat's own drive is a **second term beside the leak**, not a
@@ -2420,6 +2464,51 @@ mod tests {
             .filter(|m| !m.horizontal)
             .fold(0.0f32, |x, m| x.max(m.gain()));
         crate::types::amp_to_db(re.hypot(im) / reference)
+    }
+
+    /// Whatever the group: 2 and 3 strings, up to the widest unison, light to
+    /// heavy loss. Twelve steps alone left some of these over the bound.
+    #[test]
+    fn a_split_never_leaves_a_mode_over_the_bound() {
+        let hz = 110.0f32;
+        let centre = std::f64::consts::TAU * f64::from(hz);
+        let highest = centre + std::f64::consts::TAU * f64::from(max_false_beat_hz(hz));
+        let slack = BOUND_SLACK_CENTS * CENT * highest;
+        let (mut slow, mut worst) = (0, f64::MIN);
+        for n in 2..=MAX_UNISON {
+            for spread in 0..=40 {
+                for loss in 1..=40 {
+                    let cents = 0.5 * f64::from(spread);
+                    let gamma = 0.1 * f64::from(loss);
+                    let c = Cx::new(gamma, gamma * REACTIVE_RATIO);
+                    let mut unsplit = [0.0; MAX_UNISON];
+                    for (j, omega) in unsplit[..n].iter_mut().enumerate() {
+                        let at = j as f64 / (n - 1) as f64 - 0.5;
+                        *omega = centre * (1.0 + at * cents * CENT) + n as f64 * c.im;
+                    }
+                    let mut block = [BlockMode::default(); MAX_UNISON];
+                    let count = block_solve(&unsplit[..n], 0.2, c, &mut block);
+                    let bound = highest.max(top_of(&block[..count]) + slack);
+                    let mut split = unsplit;
+                    split[SPLIT_STRING] = split[SPLIT_STRING].max(highest + c.im);
+                    let mut stepped = split;
+                    let found = hold_split(
+                        &mut split[..n], &unsplit[..n], 0.2, c, bound, 0.1 * slack, &mut block,
+                    );
+                    worst = worst.max((top_of(&block[..found]) - bound) / slack);
+                    assert!(split[SPLIT_STRING] >= unsplit[SPLIT_STRING], "{n} {cents} {gamma}");
+                    for _ in 0..BOUND_STEPS {
+                        let found = block_solve(&stepped[..n], 0.2, c, &mut block);
+                        stepped[SPLIT_STRING] -= (top_of(&block[..found]) - bound).max(0.0);
+                    }
+                    let found = block_solve(&stepped[..n], 0.2, c, &mut block);
+                    slow += usize::from(top_of(&block[..found]) - bound > 0.1 * slack);
+                }
+            }
+        }
+        println!("{slow} groups needed the halving; the worst ends {worst:.3} of the slack over");
+        assert!(worst <= 0.1 + 1e-9, "{worst} of the slack over the bound");
+        assert!(slow > 0, "no group here needs more than the steps");
     }
 
     /// A within-string split beats on the partial it names, at the level it

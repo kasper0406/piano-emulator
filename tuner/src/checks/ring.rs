@@ -123,7 +123,8 @@ pub fn faults(
                 ring.under_db
             ));
         }
-        let over = mean.max(hardest);
+        // Not `max`, which would drop a NaN.
+        let over = if mean > hardest { mean } else { hardest + 0.0 * mean };
         if key <= HIGHEST_RING_KEY && !(over <= BAR_DB) {
             faults.push(format!(
                 "{name} key {key}: {over:.1} dB over its recording at 4-8 s, bar {BAR_DB}"

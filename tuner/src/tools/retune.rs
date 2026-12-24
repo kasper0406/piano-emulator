@@ -38,7 +38,7 @@
 use std::path::{Path, PathBuf};
 
 use piano_emulator::preset::Preset;
-use piano_tuner::checks::{plan_for, PLANS};
+use piano_tuner::checks::{plan_for, Plan, PLANS};
 use piano_tuner::estimate::presence::LOWEST_CLOSED_KEY;
 use piano_tuner::preset::LOWEST_KEY;
 use piano_tuner::SampleLibrary;
@@ -132,11 +132,21 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         segments(&was),
         segments(&now),
     );
-    // What is checked is the file, as it will be read back.
-    let now = Preset::from_toml(&now.to_toml())?;
-    save_if_sound(&out, &now, &plan.faults(&now, &sfz)?)?;
+    check_and_save(&out, &now, plan, &sfz)?;
     println!("\nevery check passes: wrote {}", out.display());
     Ok(())
+}
+
+/// The one way out of this command.
+fn check_and_save(
+    out: &Path,
+    preset: &Preset,
+    plan: &Plan,
+    sfz: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // What is checked is the file, as it will be read back.
+    let preset = Preset::from_toml(&preset.to_toml())?;
+    Ok(save_if_sound(out, &preset, &plan.faults(&preset, sfz)?)?)
 }
 
 fn save_if_sound(out: &Path, preset: &Preset, faults: &[String]) -> Result<(), String> {
@@ -196,6 +206,27 @@ mod tests {
         assert!(replace(&dir, "new").is_err());
         assert_eq!(std::fs::read_dir(&dir).expect("lists").count(), 1);
         std::fs::remove_dir_all(&dir).expect("removes the scratch directory");
+    }
+
+    /// The real checks between a finished preset and its file. The stages before
+    /// them take most of an hour and are not run here.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "the checks are only meaningful in --release")]
+    #[cfg_attr(all(not(vcsl), not(debug_assertions)), ignore = "needs data/vcsl-knight-upright")]
+    fn a_preset_that_fails_a_check_leaves_the_file_that_was_there() {
+        let plan = plan_for("upright-parlour").expect("a measured preset");
+        let path = std::env::temp_dir().join(format!("checked-{}.toml", std::process::id()));
+        std::fs::write(&path, "old").expect("writes");
+        let read = || std::fs::read_to_string(&path).expect("reads");
+        let shipped = piano_tuner::checks::shipped(plan.name);
+        let mut faint = shipped.clone();
+        faint.soundboard.body_mix = 0.1;
+        let said = check_and_save(&path, &faint, plan, &plan.sfz()).expect_err("refused");
+        assert!(said.to_string().contains("not written"), "{said}");
+        assert_eq!(read(), "old");
+        check_and_save(&path, &shipped, plan, &plan.sfz()).expect("saves");
+        assert_eq!(read(), shipped.to_toml());
+        std::fs::remove_file(&path).expect("removes");
     }
 
     /// Refused before anything is rendered, with the file that is there untouched.

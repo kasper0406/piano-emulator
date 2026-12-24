@@ -74,7 +74,8 @@ pub fn close_ring(
             for &v in &velocities {
                 let layers = library.layers(key);
                 let Some(s) = layers.iter().find(|s| (s.lovel..=s.hivel).contains(&v)) else {
-                    return Ok(None);
+                    powers.push(None);
+                    continue;
                 };
                 let audio = audio::load_at(&s.path, SAMPLE_RATE)
                     .map_err(|e| format!("key {key}: {}: {e}", s.path.display()))?;
