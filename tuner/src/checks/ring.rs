@@ -108,6 +108,12 @@ pub fn faults(
         .collect::<Result<Vec<_>>>()?;
     let read: Vec<(u8, f64, f64, f64)> = read.into_iter().flatten().collect();
     println!("{name}: key, dB under at 2-4 s, over at 4-8 s, over at {HARDEST}: {read:.1?}");
+    Ok(complaints(name, ring, &read))
+}
+
+/// `read` is, per key, dB under at 2 to 4 s, over at 4 to 8 s, and over at the
+/// hardest. A number that is none is a fault.
+fn complaints(name: &str, ring: &Ring, read: &[(u8, f64, f64, f64)]) -> Vec<String> {
     let mut faults = Vec::new();
     if read.len() < ring.fewest {
         faults.push(format!(
@@ -116,22 +122,22 @@ pub fn faults(
             ring.fewest
         ));
     }
-    for (key, under, mean, hardest) in read {
+    for &(key, under, mean, hardest) in read {
         if !(under <= ring.under_db) {
             faults.push(format!(
                 "{name} key {key}: {under:.1} dB under its recording at 2-4 s, bar {}",
                 ring.under_db
             ));
         }
-        // Not `max`, which would drop a NaN.
-        let over = if mean > hardest { mean } else { hardest + 0.0 * mean };
-        if key <= HIGHEST_RING_KEY && !(over <= BAR_DB) {
+        let over = mean.max(hardest);
+        // `max` drops a NaN, so each is asked.
+        if key <= HIGHEST_RING_KEY && !(mean <= BAR_DB && hardest <= BAR_DB) {
             faults.push(format!(
                 "{name} key {key}: {over:.1} dB over its recording at 4-8 s, bar {BAR_DB}"
             ));
         }
     }
-    Ok(faults)
+    faults
 }
 
 /// Unsampled keys too: nothing recorded says what they should be, but a key
@@ -162,4 +168,19 @@ pub fn step_faults(name: &str, preset: &Preset, ring: &Ring) -> Vec<String> {
             format!("{name}: {step:+.1} dB from key {key} to the next at 2-4 s, bar {STEP_BAR_DB}")
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reading_that_is_not_a_number_is_a_fault() {
+        let ring = Ring { fitted_to: 69, recorded_to: 69, fewest: 1, even_to: 69, under_db: 8.0 };
+        let faults = |read| complaints("x", &ring, &[read]).len();
+        assert_eq!(faults((60, 8.0, 6.0, 6.0)), 0);
+        assert_eq!(faults((60, f64::NAN, 0.0, 0.0)), 1);
+        assert_eq!(faults((60, 0.0, f64::NAN, 0.0)), 1);
+        assert_eq!(faults((60, 0.0, 0.0, f64::NAN)), 1);
+    }
 }

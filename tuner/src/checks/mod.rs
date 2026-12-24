@@ -265,6 +265,32 @@ mod tests {
         assert!(PLANS.iter().all(|plan| SHIPPED.contains(&plan.name)));
     }
 
+    /// The engine renders nothing on one key of the tenor: what is left is on its
+    /// recording, and that is not enough.
+    #[test]
+    fn a_key_whose_second_partial_was_not_read_is_a_fault() {
+        use crate::register::{PresenceCell, PresenceReading, PRESENCE_COLUMNS};
+        let reading = |v: f64| PresenceReading {
+            value_db: [v; PRESENCE_COLUMNS],
+            level_db: [-10.0; PRESENCE_COLUMNS],
+        };
+        let faults = |tenor: f64| {
+            let cell = |key, engine| PresenceCell {
+                key,
+                velocity: 80,
+                engine: reading(engine),
+                recording: reading(-20.0),
+                take: reading(-21.0),
+            };
+            let cells = [(40, -20.0), (60, -20.0), (62, tenor), (78, -20.0)];
+            let cells = cells.map(|(key, engine)| cell(key, engine)).to_vec();
+            fundamentals_faults("x", &PresenceBoard { cells })
+        };
+        assert_eq!(faults(-20.0), [""; 0]);
+        let said = faults(f64::NAN);
+        assert!(said.len() == 1 && said[0].contains("1 of 2 cells"), "{said:?}");
+    }
+
     /// The next `retune` sets the cells that ship.
     #[test]
     fn a_shipped_preset_has_its_plans_own_cells() {

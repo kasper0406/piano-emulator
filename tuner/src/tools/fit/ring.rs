@@ -100,6 +100,10 @@ pub fn close_ring(
         recorded.iter().filter(|r| r.1.iter().any(Option::is_none)).map(|r| r.0).collect::<Vec<_>>()
     );
     let of = |key: u8| &recorded.iter().find(|r| r.0 == key).expect("recorded").1;
+    // An unsampled key goes, at each velocity, by the nearest keys read there.
+    let read_at: Vec<Vec<u8>> = (0..velocities.len())
+        .map(|i| recorded.iter().filter(|r| r.1[i].is_some()).map(|r| r.0).collect())
+        .collect();
     preset.notes.partial_sigma_scale.resize(NUM_KEYS, Vec::new());
     let before = preset.notes.partial_sigma_scale.clone();
 
@@ -112,16 +116,17 @@ pub fn close_ring(
             .filter(|key| !short.contains(key))
             .filter_map(|key| {
                 let index = key_index(key)?;
-                let (lo, hi) = if keys.contains(&key) {
-                    (key, key)
-                } else {
-                    bracketing(&keys, key)?
-                };
                 let (f0, hz) = partials(preset, &engine, key)?;
                 let (mut under, mut over) = (Vec::new(), Vec::new());
                 let mut drops = [Vec::new(), Vec::new()];
                 let mut hardest = vec![f64::NAN; hz.len()];
                 for (i, &v) in velocities.iter().enumerate() {
+                    let either_side = if keys.contains(&key) {
+                        Some((key, key))
+                    } else {
+                        bracketing(&read_at[i], key)
+                    };
+                    let Some((lo, hi)) = either_side else { continue };
                     let (Some(below), Some(above)) = (&of(lo)[i], &of(hi)[i]) else {
                         continue;
                     };
@@ -157,14 +162,15 @@ pub fn close_ring(
                 let drop = drops.map(|d| mean_rows(&d));
                 let row = ring_row(&preset.notes.partial_sigma_scale[index], &under, &over, &drop);
                 let worst = [
-                    over.iter().copied().fold(f64::MIN, f64::max),
-                    -under.iter().copied().fold(f64::MAX, f64::min),
+                    over.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                    -under.iter().copied().fold(f64::INFINITY, f64::min),
                 ];
                 Some((key, index, row, worst))
             })
             .collect();
         for (i, side) in ["over", "under"].into_iter().enumerate() {
-            if let Some(r) = rows.iter().max_by(|a, b| a.3[i].total_cmp(&b.3[i])) {
+            let read = rows.iter().filter(|r| r.3[i].is_finite());
+            if let Some(r) = read.max_by(|a, b| a.3[i].total_cmp(&b.3[i])) {
                 println!("pass {pass}: the partial most {side} is {:.1} dB, on key {}", r.3[i], r.0);
             }
         }

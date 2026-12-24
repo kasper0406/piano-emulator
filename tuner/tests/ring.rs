@@ -43,3 +43,54 @@ fn neighbouring_keys_hold_alike() {
         .collect();
     assert!(faults.is_empty(), "{faults:#?}");
 }
+
+/// The stage on three recorded keys: 60 lasts in its hardest layer only, 63 has no
+/// layer for the hardest, 66 has everything. 63 is fitted by what it has, and 61,
+/// between them, by 63 and 66 or 60 and 66, whichever were read at that velocity.
+#[test]
+#[cfg(feature = "tools")] // the command is there
+fn a_layer_that_is_missing_costs_neither_its_key_nor_the_neighbours() {
+    use piano_emulator::preset::Preset;
+    use piano_emulator::render::{render_to_buffer, RenderEvent};
+    use piano_emulator::types::Event;
+    use piano_tuner::{Audio, SAMPLE_RATE};
+    use std::process::Command;
+
+    let mut preset = shipped("default");
+    let dir = std::env::temp_dir().join(format!("ring-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let path = |name: &str| dir.join(name).display().to_string();
+    let mut sfz = String::new();
+    for (key, lo, hi, seconds) in
+        [(60, 1, 126, 2.0), (60, 127, 127, 9.0), (63, 1, 126, 9.0), (66, 1, 127, 9.0)]
+    {
+        let on = RenderEvent::new(0.05, Event::NoteOn { key, vel: hi });
+        let (l, r) = render_to_buffer(&preset, &[on], seconds);
+        let name = format!("{key}-{lo}.wav");
+        let note = Audio::new(SAMPLE_RATE, vec![l, r]).expect("two channels");
+        note.write_wav(path(&name)).expect("writes");
+        sfz += &format!(
+            "<region> sample={name} lokey={key} hikey={key} pitch_keycenter={key} \
+             lovel={lo} hivel={hi}\n"
+        );
+    }
+    std::fs::write(path("three.sfz"), sfz).expect("writes");
+    let rows = &mut preset.notes.partial_sigma_scale;
+    rows.resize(88, Vec::new());
+    for key in [61, 63] {
+        rows[key - 21] = vec![0.45];
+    }
+    preset.save(path("in.toml").as_ref()).expect("saves");
+    let ran = Command::new(env!("CARGO_BIN_EXE_piano-tuner"))
+        .args(["fit", &path("three.sfz"), "--stage", "ring"])
+        .args(["--preset", &path("in.toml"), "--out", &path("out.toml")])
+        .output()
+        .expect("runs");
+    assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+    let fitted = Preset::load(path("out.toml").as_ref()).expect("loads").notes.partial_sigma_scale;
+    for key in [61, 63] {
+        let scale = fitted[key - 21].first().copied().unwrap_or(1.0);
+        assert!(scale >= 0.6, "key {key} was left at {scale}");
+    }
+    std::fs::remove_dir_all(&dir).expect("removes the scratch directory");
+}
