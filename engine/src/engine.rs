@@ -573,9 +573,17 @@ mod tests {
     /// Renders `blocks` blocks, calling `at_block(engine, block)` before each.
     fn render_with(
         blocks: usize,
+        at_block: impl FnMut(&mut Engine, usize),
+    ) -> (Vec<f32>, Vec<f32>) {
+        render_preset(&Preset::default(), blocks, at_block)
+    }
+
+    fn render_preset(
+        preset: &Preset,
+        blocks: usize,
         mut at_block: impl FnMut(&mut Engine, usize),
     ) -> (Vec<f32>, Vec<f32>) {
-        let (mut engine, _tx) = engine();
+        let (mut engine, _tx) = Engine::new(preset);
         let (mut l, mut r) = (vec![0.0f32; blocks * BLOCK], vec![0.0f32; blocks * BLOCK]);
         for b in 0..blocks {
             at_block(&mut engine, b);
@@ -806,6 +814,68 @@ mod tests {
         let unity = fresh(0.0);
         let scaled: Vec<f32> = unity.iter().map(|&v| g * v).collect();
         assert_eq!(bits(&fresh(6.0)), bits(&scaled));
+    }
+
+    /// `soundboard.output_gain_db` is a gain on the finished instrument and
+    /// nothing else: below the limiter a preset at -6 dB renders, bit for bit,
+    /// the 0 dB render times that gain, with the sympathetic strings, the
+    /// mechanism and the release tails in it. The host's level multiplies it
+    /// and does not report it.
+    #[test]
+    fn a_preset_gain_is_the_same_instrument_times_that_gain() {
+        let with_gain = |db: f32| {
+            let mut p = Preset::default();
+            p.soundboard.output_gain_db = db;
+            p
+        };
+        let play = |preset: &Preset, host_db: f32| {
+            render_preset(preset, 400, |e, b| {
+                match b {
+                    0 => e.set_output_level_db_now(host_db),
+                    200 => e.handle_event(Event::Pedal(PedalEvent::Sustain(0.0))),
+                    250 => {
+                        for key in [48u8, 55, 60, 64] {
+                            e.handle_event(Event::NoteOff { key, vel: 64 });
+                        }
+                    }
+                    _ => {}
+                }
+                mf_chord(e, b);
+                assert_eq!(e.output_level_db(), host_db);
+            })
+        };
+        let times = |y: &[f32], g: f32| -> Vec<u32> { y.iter().map(|v| (g * v).to_bits()).collect() };
+        let zero = play(&with_gain(0.0), 0.0);
+        let peak = zero.0.iter().chain(&zero.1).fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak > 1e-3 && peak < crate::soundboard::LIMIT_THRESHOLD);
+
+        let quiet = play(&with_gain(-6.0), 0.0);
+        // Hidden from the optimiser, whose own `powf` may round differently.
+        let gain = |db: f32| crate::types::db_to_amp(std::hint::black_box(db));
+        let g = gain(-6.0);
+        assert_eq!(bits(&quiet.0), times(&zero.0, g));
+        assert_eq!(bits(&quiet.1), times(&zero.1, g));
+
+        let both = play(&with_gain(-6.0), 3.0);
+        let host = gain(3.0);
+        assert_eq!(bits(&both.0), times(&quiet.0, host));
+        assert_eq!(bits(&both.1), times(&quiet.1, host));
+    }
+
+    /// A file from before the field is an instrument at 0 dB, and 0 dB is no
+    /// gain at all.
+    #[test]
+    fn a_preset_without_the_gain_renders_as_it_did() {
+        let mut explicit = Preset::default();
+        explicit.soundboard.output_gain_db = 0.0;
+        let text = explicit.to_toml();
+        assert!(!text.contains("output_gain_db"));
+        let old = Preset::from_toml(&text).expect("a file without the field loads");
+        assert_eq!(old.soundboard.output_gain_db, 0.0);
+        explicit.soundboard.output_gain_db = -0.0;
+        let (a, b) = (render_preset(&old, 60, mf_chord), render_preset(&explicit, 60, mf_chord));
+        assert_eq!(bits(&a.0), bits(&b.0));
+        assert_eq!(bits(&a.1), bits(&b.1));
     }
 
     #[test]

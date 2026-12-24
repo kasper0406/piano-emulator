@@ -59,6 +59,16 @@ pub const MIC_WIDTH: (f32, f32) = (0.0, 0.3);
 /// a source this model has a meaning for.
 pub const MIC_SOURCE_EXTENT_M: (f32, f32) = (0.0, 3.0);
 
+/// The range of `soundboard.output_gain_db`, the preset's own output gain.
+/// Wide enough to bring any instrument to any other's loudness; the host's
+/// level is a separate control with its own range.
+pub const OUTPUT_GAIN_DB: (f32, f32) = (-24.0, 24.0);
+
+/// Checks `soundboard.output_gain_db` against [`OUTPUT_GAIN_DB`].
+pub fn validate_output_gain_db(value: f32) -> Result<(), SchemaValidationError> {
+    within("soundboard.output_gain_db", value, OUTPUT_GAIN_DB)
+}
+
 /// Default mid-presence contour center frequency (Hz).
 pub const DEFAULT_OPEN_PLATE_PRESENCE_HZ: f32 = 1_400.0;
 /// Default air high-shelf corner frequency (Hz).
@@ -298,6 +308,17 @@ mod tests {
     #[test]
     fn default_open_plate_voicing_is_valid() {
         assert_eq!(OpenPlateVoicing::default().validate(), Ok(()));
+    }
+
+    #[test]
+    fn the_output_gain_is_finite_and_inside_its_range() {
+        for good in [OUTPUT_GAIN_DB.0, -0.0, 0.0, 4.5, OUTPUT_GAIN_DB.1] {
+            assert_eq!(validate_output_gain_db(good), Ok(()));
+        }
+        for bad in [-24.1, 24.1, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let error = validate_output_gain_db(bad).unwrap_err();
+            assert_eq!(error.field, "soundboard.output_gain_db");
+        }
     }
 
     #[test]
