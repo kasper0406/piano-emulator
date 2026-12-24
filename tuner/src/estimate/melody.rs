@@ -1034,8 +1034,10 @@ pub struct NoteTexture {
     /// different parts of the plate — so this is a **balance** against the
     /// recording's number and never against nought.
     pub split_db: f64,
-    /// **How loud this note is**: the A-weighted energy of the note's own
-    /// window on the **mono fold-down**, in dB.
+    /// **How loud this note is**: the A-weighted energy of the note, the mean
+    /// over its **channels** (`DECISIONS.md` 671), in dB — in the head from its
+    /// own strike to the end of [`NOTE_WINDOW_S`], the attack counted
+    /// ([`Taper::Onset`]); in the tail over the tail's own window.
     ///
     /// `DECISIONS.md` 456, and it is the column `CONTEXT.md`'s standing warning
     /// predicts: every other column here is a *shape* (`roughness`, `wobble`,
@@ -1047,9 +1049,9 @@ pub struct NoteTexture {
     /// A-weighted, because that is what makes a level comparable *across* keys
     /// at all: 261.6 Hz and 392.0 Hz are 2.3 dB apart on that curve before
     /// anything about the piano is considered, so an unweighted column would
-    /// read the tune's own melodic shape as a defect. Mono, because
-    /// `DECISIONS.md` 417 and 451 forbid solving a level in the pair — the
-    /// fold-down is where a per-key gain has to be right.
+    /// read the tune's own melodic shape as a defect. Per channel, where the
+    /// level stage solves a per-key gain (`DECISIONS.md` 571, 671): the fold-down
+    /// of a spaced pair loses partials that both channels carry.
     ///
     /// Its verdict is on the **seam** and not on the median: see
     /// [`METRIC_IS_SEAM`].
@@ -1226,7 +1228,25 @@ pub fn measure_line(
                         sample_rate,
                     ),
                 },
-                loudness_db: a_weighted_db(slice, sample_rate),
+                // Per channel, as the level stage reads a key: the fold-down of
+                // the recorded C5 is 7 dB under its two channels.
+                loudness_db: {
+                    let (from, taper) = match window {
+                        // From the strike and not from `from_s`: the other head
+                        // metrics start past the hammer on purpose, and how loud a
+                        // note is is mostly its attack.
+                        Window::Head => {
+                            (((strike * sample_rate) as usize).min(hi), Taper::Onset)
+                        }
+                        Window::Tail => (lo, Taper::Sustain),
+                    };
+                    let cut: Vec<&[f32]> = audio
+                        .channels
+                        .iter()
+                        .map(|c| &c[from.min(c.len())..hi.min(c.len())])
+                        .collect();
+                    a_weighted_channels_db(&cut, sample_rate, taper)
+                },
                 split_db: match stereo {
                     // A mono signal puts every partial in the same place, which
                     // is the same statement the two columns above make.
@@ -1273,38 +1293,80 @@ pub fn measure_line(
         .collect()
 }
 
+/// How a span is tapered before its spectrum is read.
+///
+/// A Hann window weights power by `sin^4(pi t / T)`, so over a note's first
+/// 450 ms it counts the energy at 20 ms at −34 dB and at 50 ms at −19: a span
+/// that starts **at the strike** and is read through one is read without its
+/// attack, which in the treble is most of the note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taper {
+    /// For a span that starts at the strike: flat, with a raised-cosine fade
+    /// over its last [`ONSET_FADE`]. No fade-in, because the signal's own onset
+    /// is not an edge the window made; the fade-out is what keeps cutting a
+    /// sounding note off from putting its low partials' leakage in the treble.
+    ///
+    /// Flat because that is how a level is integrated: ITU-R BS.1770's
+    /// momentary loudness is the mean square of a rectangular 400 ms block. It
+    /// is also what the ear's own time constant agrees with: over the recorded
+    /// keys of Salamander and the Knight at v50-110, engine minus recording
+    /// read this way is within 0.3-0.6 dB RMS (worst key 1.6) of the maximum
+    /// IEC 61672 "fast" (125 ms) A-weighted level, and through a Hann 1.4-2.7
+    /// (worst 8.5) (`DECISIONS.md` 630).
+    Onset,
+    /// Hann, for a span inside the sounding note, whose two ends are both edges
+    /// the window made.
+    Sustain,
+}
+
+/// Share of a [`Taper::Onset`] span its fade-out takes. A tenth of the level
+/// stage's 450 ms leaves 405 flat, BS.1770's block; a tenth of the strike
+/// window's 50 ms is 5, long enough that a 1 kHz partial's cut leaves nothing
+/// over −100 dB of it above 4 kHz.
+pub const ONSET_FADE: f64 = 0.1;
+
+impl Taper {
+    /// The weight of sample `i` of `n`.
+    pub fn weight(self, i: usize, n: usize) -> f64 {
+        let t = i as f64 / n as f64;
+        match self {
+            Taper::Onset => {
+                let into_fade = ((t - (1.0 - ONSET_FADE)) / ONSET_FADE).max(0.0);
+                0.5 + 0.5 * (std::f64::consts::PI * into_fade).cos()
+            }
+            Taper::Sustain => 0.5 - 0.5 * (std::f64::consts::TAU * t).cos(),
+        }
+    }
+}
+
 /// The A-weighted energy of one window, in dB — the column
 /// [`NoteTexture::loudness_db`] carries.
 ///
 /// Taken in the frequency domain over the whole window rather than through a
 /// filter, because a filter's settling time is comparable with the window and
-/// the window *is* the measurement. Hann-windowed, and normalised by the
-/// window's own length so that the head and the tail spans are on one scale.
-pub fn a_weighted_db(window: &[f32], sample_rate: f64) -> f64 {
+/// the window *is* the measurement. Normalised by the taper's own power, so
+/// that a steady tone reads the same through either taper and over any length.
+pub fn a_weighted_db(window: &[f32], sample_rate: f64, taper: Taper) -> f64 {
     if window.len() < 64 || sample_rate <= 0.0 {
         return f64::NAN;
     }
     let n = window.len().next_power_of_two();
     let mut planner = rustfft::FftPlanner::<f64>::new();
     let fft = planner.plan_fft_forward(n);
-    let mut buf: Vec<rustfft::num_complex::Complex<f64>> = (0..n)
-        .map(|i| {
-            let v = f64::from(window.get(i).copied().unwrap_or(0.0));
-            let w = if i < window.len() {
-                0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / window.len() as f64).cos()
-            } else {
-                0.0
-            };
-            rustfft::num_complex::Complex::new(v * w, 0.0)
-        })
-        .collect();
+    let mut power = 0.0;
+    let mut buf = vec![rustfft::num_complex::Complex::new(0.0f64, 0.0); n];
+    for (i, (slot, &v)) in buf.iter_mut().zip(window).enumerate() {
+        let w = taper.weight(i, window.len());
+        power += w * w;
+        slot.re = f64::from(v) * w;
+    }
     fft.process(&mut buf);
     let bin = sample_rate / n as f64;
     let mut sum = 0.0;
     for (k, c) in buf.iter().take(n / 2).enumerate().skip(1) {
         sum += c.norm_sqr() * a_weight(k as f64 * bin);
     }
-    10.0 * (sum / (n as f64 * window.len() as f64)).max(1e-30).log10()
+    10.0 * (sum / (n as f64 * power)).max(1e-30).log10()
 }
 
 /// [`a_weighted_db`] **per channel**: the mean of the channels' A-weighted
@@ -1313,13 +1375,13 @@ pub fn a_weighted_db(window: &[f32], sample_rate: f64) -> f64 {
 /// (`DECISIONS.md` 560, 571). NaN if any channel's window is not read: too
 /// short, or carrying a sample that is not finite (which [`a_weighted_db`]
 /// alone would floor to -300 dB).
-pub fn a_weighted_channels_db(channels: &[&[f32]], sample_rate: f64) -> f64 {
+pub fn a_weighted_channels_db(channels: &[&[f32]], sample_rate: f64, taper: Taper) -> f64 {
     if channels.is_empty() || channels.iter().any(|c| c.iter().any(|x| !x.is_finite())) {
         return f64::NAN;
     }
     let mean = channels
         .iter()
-        .map(|c| 10f64.powf(a_weighted_db(c, sample_rate) / 10.0))
+        .map(|c| 10f64.powf(a_weighted_db(c, sample_rate, taper) / 10.0))
         .sum::<f64>()
         / channels.len() as f64;
     if !mean.is_finite() {
@@ -2956,18 +3018,69 @@ mod tests {
         let tone: Vec<f32> = (0..4800)
             .map(|i| (std::f64::consts::TAU * 1000.0 * i as f64 / 48000.0).sin() as f32)
             .collect();
-        let both = a_weighted_channels_db(&[&tone, &tone], 48000.0);
-        assert!((both - a_weighted_db(&tone, 48000.0)).abs() < 1e-9);
+        let level = |channels: &[&[f32]]| a_weighted_channels_db(channels, 48000.0, Taper::Onset);
+        let both = level(&[&tone, &tone]);
+        assert!((both - a_weighted_db(&tone, 48000.0, Taper::Onset)).abs() < 1e-9);
         // a silent second channel halves the energy: 3 dB down, not unread
         let silent = vec![0.0f32; 4800];
-        let half = a_weighted_channels_db(&[&tone, &silent], 48000.0);
+        let half = level(&[&tone, &silent]);
         assert!((both - half - 10.0 * 2f64.log10()).abs() < 1e-9);
         // a short or corrupt one is not a level at all
         let short = vec![0.1f32; 32];
-        assert!(a_weighted_channels_db(&[&tone, &short], 48000.0).is_nan());
+        assert!(level(&[&tone, &short]).is_nan());
         let mut corrupt = tone.clone();
         corrupt[100] = f32::NAN;
-        assert!(a_weighted_channels_db(&[&tone, &corrupt], 48000.0).is_nan());
+        assert!(level(&[&tone, &corrupt]).is_nan());
+    }
+
+    /// A steady tone reads one level whichever taper reads it and however long
+    /// the span is, so the head and the tail columns are on one scale.
+    #[test]
+    fn a_steady_tones_level_is_its_own_whatever_reads_it() {
+        let tone = |seconds: f64| -> Vec<f32> {
+            (0..(seconds * 48000.0) as usize)
+                .map(|i| 0.1 * (std::f64::consts::TAU * 1000.0 * i as f64 / 48000.0).sin() as f32)
+                .collect()
+        };
+        // Its mean square, 0.1^2 / 2, of which the positive frequencies are half;
+        // A-weighting is 0 dB at 1 kHz.
+        let want = 10.0 * (0.1f64.powi(2) / 4.0).log10();
+        for seconds in [0.05, 0.4, 0.45, 1.5] {
+            for taper in [Taper::Onset, Taper::Sustain] {
+                let got = a_weighted_db(&tone(seconds), 48000.0, taper);
+                assert!((got - want).abs() < 0.05, "{taper:?} over {seconds} s: {got:.2} against {want:.2}");
+            }
+        }
+    }
+
+    /// The melody board's `loudness`: a note whose attack is 12 dB louder reads
+    /// louder. Two notes with one sustain, one of them with a 25 ms knock on
+    /// the front carrying four times the sustain's energy: 7 dB apart.
+    #[test]
+    fn the_head_loudness_counts_the_attack() {
+        let sr = 48_000.0;
+        let note = |knock: f64| -> Audio {
+            let x: Vec<f32> = (0..(1.2 * sr) as usize)
+                .map(|i| {
+                    let t = i as f64 / sr - 0.1;
+                    if t < 0.0 {
+                        return 0.0;
+                    }
+                    let a = 0.05 + if t < 0.025 { knock } else { 0.0 };
+                    // Above ONSET_BAND_HZ, where the board looks for a strike.
+                    (a * (std::f64::consts::TAU * 4000.0 * t).sin()) as f32
+                })
+                .collect();
+            Audio::new(48_000, vec![x.clone(), x]).expect("a stereo note")
+        };
+        let line = [LineNote { onset_s: 0.1, key: 72, held_s: 1.0 }];
+        let read = |knock: f64| {
+            measure_line(&note(knock), sr, &line, &|_| vec![4000.0], Window::Head)[0].loudness_db
+        };
+        let sustain_energy = 0.05f64.powi(2) * 0.40;
+        let knock = (4.0 * sustain_energy / 0.025).sqrt() - 0.05;
+        let rise = read(knock) - read(0.0);
+        assert!((rise - 10.0 * 5f64.log10()).abs() < 0.5, "the attack is worth {rise:+.2} dB");
     }
 
     #[test]

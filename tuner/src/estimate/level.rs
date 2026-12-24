@@ -28,14 +28,15 @@
 //! key's own measurement, **shrunk toward the compass's smooth curve by how much
 //! of its spread is noise** ([`LevelCurve::fit`]). The noise is not assumed —
 //! it is measured on the library itself, as the scatter between two takes of one
-//! key (the neighbouring velocity layer), which is the same floor
+//! key (the neighbouring velocity layer, less the layers' common step:
+//! [`take_distances_db`]), which is the same floor
 //! `realism::VelocityLayers` and the melody board's `seam_floor` are built from.
 //! A key whose deficit is one take-to-take sigma is shrunk almost to the curve;
 //! a key three sigmas out keeps most of what it measured. That is the sentence
 //! item 453 asked for: *capture the −9 dB outliers without memorising the
 //! noise*.
 //!
-//! # Three rails, each of them a measurement
+//! # Four rails, each of them a measurement
 //!
 //! * **The common offset is removed first.** The engine's master gain against
 //!   the library's mastering is about 15 dB and is nobody's error; what is
@@ -47,8 +48,65 @@
 //!   gain is the neighbour's gain.
 //! * **Nothing is written past [`MAX_LEVEL_DB`]**, which is the *recording's*
 //!   own worst key-to-key level residual and not a number anyone chose.
+//! * **A key further from its neighbours than the piano's own worst key is from
+//!   its own is brought back** ([`evenness_corrections_db`]), as far as one gain
+//!   can; the step between two keys is not looked at.
 
+use crate::estimate::melody::{a_weighted_channels_db, theil_sen, Taper};
 use crate::estimate::texture::LogLine;
+use crate::tracker::detect_onset;
+
+/// The span a key's level is read over, seconds from its own onset: the note's
+/// head. A level over the *whole* note is a decay as much as a level.
+pub const HEAD_S: f64 = 0.45;
+
+/// **A key's level**: the A-weighted energy of the first [`HEAD_S`] of a note,
+/// attack included, dB, the mean of the channels' energies.
+///
+/// The onset is found here, on the channels' RMS, for every signal that is
+/// read, so that a render and a recording are cut by one rule — a render cut at
+/// the time its note was *asked* for loses the milliseconds by which a block
+/// starts early. The level stage and every stage that pins a level call this.
+///
+/// NaN when the signal ends before the span does.
+pub fn head_level_db(channels: &[&[f32]], sample_rate: f64) -> f64 {
+    let n = channels.iter().map(|c| c.len()).min().unwrap_or(0);
+    let rms: Vec<f32> = (0..n)
+        .map(|i| (channels.iter().map(|c| c[i] * c[i]).sum::<f32>() / channels.len() as f32).sqrt())
+        .collect();
+    let from = (detect_onset(&rms, sample_rate) * sample_rate).round() as usize;
+    let to = from + (HEAD_S * sample_rate) as usize;
+    if to > n {
+        return f64::NAN;
+    }
+    let head: Vec<&[f32]> = channels.iter().map(|c| &c[from..to]).collect();
+    a_weighted_channels_db(&head, sample_rate, Taper::Onset)
+}
+
+/// How far either side of a key its neighbourhood reaches, semitones: three
+/// recorded keys each way on a library that samples every minor third.
+pub const NEIGHBOUR_REACH: u8 = 9;
+
+/// How far each key's level stands from its own neighbours', dB: `(key,
+/// departure)`, positive for a key that is too loud.
+///
+/// The neighbourhood is every other key within [`NEIGHBOUR_REACH`], and what is
+/// compared against is their Theil-Sen line, so neither a compass that tilts
+/// nor another outlier among the neighbours reads as this key's departure. NaN
+/// for a key with fewer than three of them.
+pub fn departures_db(levels: &[(u8, f64)]) -> Vec<(u8, f64)> {
+    levels
+        .iter()
+        .map(|&(key, level)| {
+            let near: Vec<(f64, f64)> = levels
+                .iter()
+                .filter(|&&(k, _)| k != key && k.abs_diff(key) <= NEIGHBOUR_REACH)
+                .map(|&(k, l)| (f64::from(k) - f64::from(key), l))
+                .collect();
+            (key, if near.len() < 3 { f64::NAN } else { level - theil_sen(&near).1 })
+        })
+        .collect()
+}
 
 /// The largest per-key level this estimator will ever write, in dB.
 ///
@@ -120,13 +178,28 @@ pub fn unsampled_level_correction_db(
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LevelPoint {
     pub key: u8,
-    /// `engine - recording`, A-weighted, on the mono fold-down, in dB. The
+    /// `engine - recording`, each by [`head_level_db`], in dB. The
     /// common offset is **not** removed here: [`LevelCurve::fit`] removes it,
     /// because it is a property of the set and not of the key.
     pub error_db: f64,
-    /// `|recording - the same key out of the neighbouring velocity layer|`, dB:
-    /// how far one key of this library moves between two takes of itself.
+    /// How far one key of this library moves between two takes of itself, dB
+    /// ([`take_distances_db`]).
     pub take_db: f64,
+}
+
+/// How far each key's two takes are apart, dB, from its level in its own
+/// velocity layer and in the neighbouring one: `|own - neighbour|` with the
+/// layers' common step out, which is the median over the keys.
+///
+/// The step is how much louder the player struck the whole layer and says
+/// nothing about one key's take. Left in, it *is* the take sigma of a library
+/// with few layers — 8.4 dB on the Knight's two, where the keys scatter by
+/// 2.3 about it — and [`LevelCurve::fit`] then believes no key's
+/// measurement at all.
+pub fn take_distances_db(levels: &[(f64, f64)]) -> Vec<f64> {
+    let steps: Vec<f64> = levels.iter().map(|&(own, other)| own - other).collect();
+    let common = median(steps.clone());
+    steps.iter().map(|s| (s - common).abs()).collect()
 }
 
 /// The per-key level this stage writes, across the whole compass.
@@ -279,6 +352,47 @@ impl LevelCurve {
     }
 }
 
+/// The velocities a compass's evenness is read at: soft, medium and loud.
+pub const EVENNESS_VELOCITIES: [u8; 3] = [50, 80, 110];
+
+/// Each key's level minus the key before it's, dB: `(lower key, step)`.
+pub fn steps_db(levels: &[(u8, f64)]) -> Vec<(u8, f64)> {
+    levels
+        .windows(2)
+        .map(|w| (w[0].0, w[1].1 - w[0].1))
+        .collect()
+}
+
+/// The furthest any key stands from its neighbours ([`departures_db`]) at any of
+/// the velocities `levels` holds, dB; NaN, which limits nothing, if none is read.
+pub fn worst_departure_db(levels: &[Vec<(u8, f64)>]) -> f64 {
+    let departures = levels.iter().flat_map(|l| departures_db(l));
+    departures.map(|(_, d)| d.abs()).fold(f64::NAN, f64::max)
+}
+
+/// What brings each key back to within `limit_db` of its neighbours
+/// ([`departures_db`]), dB, from the levels at several velocities: how far it is
+/// under the limit at its lowest, less how far over at its highest. Zero for a
+/// key inside the limit, and for one equally far out on both sides, which no one
+/// gain helps.
+///
+/// With the recordings' own [`worst_departure_db`] as the limit this is the
+/// level stage's last rail: its targets are one velocity's, and a key the
+/// recording has low can be lower still at another.
+///
+/// With a small limit it evens a preset whose library is not at hand. It can
+/// then only say that a key is out of line, not which of two neighbouring
+/// blocks is, and [`MAX_LEVEL_DB`] does not bind it: that rail keeps a
+/// library's take-to-take gain out of the preset, and here no take is followed.
+pub fn evenness_corrections_db(levels: &[Vec<(u8, f64)>], limit_db: f64) -> Vec<(u8, f64)> {
+    let departures: Vec<Vec<(u8, f64)>> = levels.iter().map(|l| departures_db(l)).collect();
+    let furthest = |i: usize, sign: f64| {
+        departures.iter().map(|d| sign * d[i].1 - limit_db).fold(0.0, f64::max)
+    };
+    let keys = levels.first().into_iter().flatten().enumerate();
+    keys.map(|(i, &(key, _))| (key, furthest(i, -1.0) - furthest(i, 1.0))).collect()
+}
+
 fn median(mut v: Vec<f64>) -> f64 {
     v.retain(|x| x.is_finite());
     if v.is_empty() {
@@ -367,6 +481,27 @@ mod tests {
         }
     }
 
+    /// Two layers a constant 9 dB apart are two takes that agree: the estimator
+    /// believes a 6 dB error on such a library as it does on one whose layers
+    /// are a decibel apart.
+    #[test]
+    fn the_step_between_two_layers_is_not_take_noise() {
+        let jitter = [0.3, -0.4, 0.2, -0.1, 0.4, -0.3, 0.1, -0.2, 0.3];
+        let written = |step: f64| -> f64 {
+            let layers: Vec<(f64, f64)> =
+                jitter.iter().map(|j| (-30.0, -30.0 - step + j)).collect();
+            let takes = take_distances_db(&layers);
+            let points: Vec<LevelPoint> = takes
+                .iter()
+                .enumerate()
+                .map(|(i, &take)| point(48 + 3 * i as u8, if i == 4 { -9.0 } else { -15.0 }, take))
+                .collect();
+            LevelCurve::fit(&points).at(60)
+        };
+        assert!((written(9.0) - written(1.0)).abs() < 1e-9);
+        assert!(written(9.0) < -5.0, "wrote {:+.2} dB against 6", written(9.0));
+    }
+
     /// Nothing is ever written past the piano's own worst key-to-key level
     /// residual, however far the measurement goes.
     #[test]
@@ -412,6 +547,78 @@ mod tests {
             departure(72)
         );
         assert!(departure(72) < 1e-6, "{:.4}", departure(72));
+    }
+
+    /// The attack is part of how loud a key is: two notes with one sustain, one
+    /// of them struck with a burst of three times the sustain's energy in its
+    /// first 30 ms, are 6 dB apart, wherever in the signal the note starts.
+    #[test]
+    fn a_louder_attack_is_a_louder_key() {
+        const SR: f64 = 48_000.0;
+        let note = |attack: f64, lead_s: f64| -> Vec<f32> {
+            (0..(1.0 * SR) as usize)
+                .map(|i| {
+                    let t = i as f64 / SR - lead_s;
+                    if t < 0.0 {
+                        return 0.0;
+                    }
+                    let a = if t < 0.030 { attack } else { 0.05 };
+                    (a * (std::f64::consts::TAU * 2000.0 * t).sin()) as f32
+                })
+                .collect()
+        };
+        let attack = (3.0 * 0.05f64.powi(2) * HEAD_S / 0.030).sqrt();
+        let read = |x: &[f32]| head_level_db(&[x, x], SR);
+        for lead_s in [0.0, 0.048, 0.2] {
+            let rise = read(&note(attack, lead_s)) - read(&note(0.05, lead_s));
+            assert!((rise - 6.0).abs() < 0.3, "{rise:+.2} dB from a lead of {lead_s} s");
+        }
+        // A note whose head is not all there is not read.
+        assert!(read(&note(0.05, 0.6)).is_nan());
+    }
+
+    #[test]
+    fn a_departure_is_from_the_neighbours_own_line() {
+        // A compass that tilts 0.2 dB a key, with one key 5 dB up and, four
+        // keys on, one 8 dB down.
+        let levels: Vec<(u8, f64)> = (21..=108u8)
+            .map(|k| {
+                let own = match k {
+                    60 => 5.0,
+                    64 => -8.0,
+                    _ => 0.0,
+                };
+                (k, -0.2 * f64::from(k) + own)
+            })
+            .collect();
+        for (key, d) in departures_db(&levels) {
+            let want = match key {
+                60 => 5.0,
+                64 => -8.0,
+                _ => 0.0,
+            };
+            assert!((d - want).abs() < 0.01, "key {key} departs {d:+.3}");
+        }
+        // Three keys an octave apart have no neighbours, and set no limit.
+        let sparse = vec![(48, -40.0), (60, -40.0), (72, -40.0)];
+        assert!(worst_departure_db(&[sparse]).is_nan());
+    }
+
+    /// By its worst velocity; and a key as far over at one velocity as it is
+    /// under at another is left alone.
+    #[test]
+    fn a_key_out_of_line_is_brought_to_the_limit() {
+        let level = |own: f64| -> Vec<(u8, f64)> {
+            (40..=80u8).map(|k| (k, if k == 60 { own - 20.0 } else { -20.0 })).collect()
+        };
+        for (at, want) in [([-3.0, -9.0], 2.0), ([8.0, 1.0], -1.0), ([9.0, -9.0], 0.0)] {
+            let levels = at.map(level);
+            assert!((worst_departure_db(&levels) - at[0].abs().max(at[1].abs())).abs() < 1e-9);
+            for (key, db) in evenness_corrections_db(&levels, 7.0) {
+                let want = if key == 60 { want } else { 0.0 };
+                assert!((db - want).abs() < 1e-9, "key {key} at {at:?} moves {db:+.2}");
+            }
+        }
     }
 
     #[test]

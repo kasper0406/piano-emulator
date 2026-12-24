@@ -7,7 +7,9 @@
 //!
 //! 1. **`notes.duplex`** — from Salamander's `harmL*`/`harmS*`/`harmV3*`
 //!    release-resonance recordings, free-tracked with the inharmonic seed
-//!    removed (`estimate::duplex`). Measured frequencies, never ratios.
+//!    removed (`estimate::duplex`). Measured frequencies, never ratios. The
+//!    levels are a release's, too loud for a held note: `fit --stage segments`
+//!    has to follow (`DECISIONS.md` 672).
 //! 2. **`voicing.resonance_coupling` and `[voicing.bridge]`** — §4's
 //!    between-partial census and §5's `harm*` levels are targets, and the fit
 //!    is a loop: render the engine, measure it with the very code the

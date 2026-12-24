@@ -263,8 +263,10 @@ fn the_register_gate_fails_on_pr7s_hammer_law() {
 ///
 /// Historically `(2.09, 4.12)` on `fafbb0e` before the OpenPlate refit;
 /// re-baselined to `(2.89, 5.73)` for the refitted Salamander strings/hammer
-/// rendered through the matched legacy FDN board.
-const BODY_AT_THE_FIT: [(Register, f64); 2] = [(Register::Tenor, 2.89), (Register::Treble, 5.73)];
+/// rendered through the matched legacy FDN board. The tenor went from 2.89 to
+/// 4.07 when the ringing segments were capped at the recordings' level: they had
+/// put 1.2 dB into the band. The owner's decision (`DECISIONS.md` 672).
+const BODY_AT_THE_FIT: [(Register, f64); 2] = [(Register::Tenor, 4.07), (Register::Treble, 5.73)];
 
 /// The guard on the legacy FDN body-band fit (`DECISIONS.md` 538) and
 /// FDN-invariance of the shipped `open_plate_v1` radiator.
@@ -642,6 +644,57 @@ fn every_recorded_keys_strike_presence_is_inside_its_bar() {
     assert!(failed.is_empty(), "{}\n{report}", failed.join("\n"));
 }
 
+/// A preset's second partial stands where its recordings have it against the
+/// fundamental, over the strike, within 4 dB on average in each register. Fitted
+/// on the mono sum of a spaced pair these were up to 16 dB off (`DECISIONS.md`
+/// 671, 674).
+fn the_fundamentals_hold_their_place(name: &str, sfz: &str) {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    let preset = Preset::load(&root.join(format!("presets/{name}.toml"))).expect("loads");
+    let sfz = root.join("data").join(sfz);
+    let board = measure_presence_uncached(&preset, &sfz, &VELOCITIES).expect("the board measures");
+    let read: Vec<PresenceVerdict> = board
+        .all()
+        .into_iter()
+        .filter(|v| presence_column_name(v.column) == "p2 re p1 0-100 ms")
+        .filter(|v| matches!(v.register, Register::Bass | Register::Tenor | Register::Treble))
+        .collect();
+    assert_eq!(read.len(), 3);
+    for v in &read {
+        let register = v.register.name();
+        println!("{name}, {register}: {:.2} dB off (limit 4)", v.value);
+    }
+    assert!(read.iter().all(|v| v.read > 0 && v.value < 4.0), "{name}");
+}
+
+/// The mono fit read 5.2, 4.7 and 12.8 dB here, bass to treble; now 1.5, 1.3, 3.0.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+#[cfg_attr(
+    all(not(vcsl), not(debug_assertions)),
+    ignore = "needs data/vcsl-knight-upright"
+)]
+fn the_uprights_fundamentals_hold_their_place() {
+    the_fundamentals_hold_their_place(
+        "upright-parlour",
+        "vcsl-knight-upright/vcsl-knight-upright.sfz",
+    );
+}
+
+/// The mono fit read 1.9, 6.3 and 16.5 dB here; now 0.4, 0.3 and 2.6.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
+#[cfg_attr(
+    all(not(bitklavier), not(debug_assertions)),
+    ignore = "needs data/bitklavier-piano-bar"
+)]
+fn the_grands_fundamentals_hold_their_place() {
+    the_fundamentals_hold_their_place(
+        "concert-grand-d",
+        "bitklavier-piano-bar/bitklavier-piano-bar.sfz",
+    );
+}
+
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
 #[cfg_attr(
@@ -698,10 +751,11 @@ fn every_recorded_keys_sustain_presence_is_inside_its_bar() {
 // The strike's velocity law (`DECISIONS.md` 583-585)
 // ---------------------------------------------------------------------------
 
-/// The `[noise.strike] velocity_db` the shipped preset carried before the law
-/// was fitted: the one `piano-tuner noise`'s balance stage wrote in item 340,
-/// on attack tonality read off the mono sum, and nothing had re-read since.
-const VELOCITY_DB_BEFORE_THE_LAW: f32 = 43.903404;
+/// How far the falsification moves the shipped `[noise.strike] velocity_db`, dB
+/// per unit of drive. It used to put back 43.90, the value from before the law
+/// was fitted, and the law now asks for 43.18 (`DECISIONS.md` 672): the old
+/// value is no longer a wrong one.
+const LAW_PUT_OUT_BY_DB: f32 = -6.0;
 
 /// How far from the recording's the shipped preset's strike column may stand
 /// across velocity, as the change to `velocity_db` the fit would still ask for, dB
@@ -743,34 +797,36 @@ fn the_strikes_velocity_law_is_the_recordings() {
     );
 }
 
-/// Its falsification: the shipped preset with nothing changed but the
-/// `velocity_db` it carried before the fit, which the same fit must refuse.
+/// Its falsification: the shipped preset with nothing changed but its
+/// `velocity_db`, put out by [`LAW_PUT_OUT_BY_DB`], which the same fit must
+/// refuse and put back.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
 #[cfg_attr(
     all(not(salamander), not(debug_assertions)),
     ignore = "needs data/salamander"
 )]
-fn the_strike_law_gate_fails_on_the_law_that_was_never_fitted() {
+fn the_strike_law_gate_fails_on_a_law_that_is_put_out() {
     if sfz().is_none() {
         panic!("data/salamander is missing: run data/fetch_salamander.sh");
     }
     let mut before = shipped_preset();
-    before.noise.strike.velocity_db = VELOCITY_DB_BEFORE_THE_LAW;
+    before.noise.strike.velocity_db += LAW_PUT_OUT_BY_DB;
+    let put_out = before.noise.strike.velocity_db;
     let cells = law_cells(&before, &board(&before));
     let delta = fit_law(&cells).expect("a law inside the reach");
     assert!(
         delta.abs() > LAW_TOLERANCE_DB,
-        "velocity_db {VELOCITY_DB_BEFORE_THE_LAW} passes the strike-law gate (the fit asks \
+        "velocity_db {put_out} passes the strike-law gate (the fit asks \
          for {delta:+.2}), so the gate does not test what it was written for"
     );
     // And it asks for the law that shipped, not merely for a change: a fit
     // that returned the wrong sign, or no minimum at all, fails here.
     let shipped = f64::from(shipped_preset().noise.strike.velocity_db);
-    let landed = f64::from(VELOCITY_DB_BEFORE_THE_LAW) + delta;
+    let landed = f64::from(put_out) + delta;
     assert!(
         (landed - shipped).abs() <= LAW_TOLERANCE_DB,
-        "from velocity_db {VELOCITY_DB_BEFORE_THE_LAW} the fit lands on {landed:.2}, not on the \
+        "from velocity_db {put_out} the fit lands on {landed:.2}, not on the \
          shipped {shipped:.2}"
     );
     assert!(law_cost(&cells, delta) < law_cost(&cells, 0.0));

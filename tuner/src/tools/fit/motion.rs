@@ -57,8 +57,14 @@
 //!    sustain and the tail, read per channel at four velocities, closed on the
 //!    render against the key's own recording (or its recorded neighbours,
 //!    interpolated): `notes.partial_gains` and `notes.partial_sigma_scale`
-//!    (`super::presence`, `DECISIONS.md` 560-563). **Opt-in** and last, on the
+//!    (`super::presence`, `DECISIONS.md` 560-563). **Opt-in**, on the
 //!    finished preset, in place of `colour`.
+//! 8. **The ring** — a partial still over its recording 4 to 8 s into a held note
+//!    gets a faster decay, and one gone by 2 to 4 s a slower one (`super::ring`,
+//!    `DECISIONS.md` 683). **Opt-in**, after `presence`.
+//! 9. **The segments' cap** — each `notes.duplex` segment brought down to what
+//!    the struck recording of its key has at its frequency (`super::segments`,
+//!    `DECISIONS.md` 672). **Opt-in** and last: it is read against the note.
 //!
 //! Without `--out` it measures and prints and writes nothing.
 //! `--draw-over-measured` is item 290's control and not a way to build an
@@ -631,9 +637,19 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // ---- 7. every key's presence, closed on the render ----------------------
-    // Opt-in and last, on the finished preset; not under item 290's control.
+    // Opt-in, on the finished preset; not under item 290's control.
     if stages.iter().any(|s| s == "presence") && !draw_over_measured {
         super::presence::close_presence(&mut preset, &library, &only);
+    }
+
+    // ---- 8. no partial ringing on longer than the recording has it -------------
+    if stages.iter().any(|s| s == "ring") {
+        super::ring::close_ring(&mut preset, &library, &only)?;
+    }
+
+    // ---- 9. the segments, no louder than the recording has them -------------
+    if stages.iter().any(|s| s == "segments") {
+        super::segments::cap_segments(&mut preset, &library, &only)?;
     }
 
     if let Some(path) = out {

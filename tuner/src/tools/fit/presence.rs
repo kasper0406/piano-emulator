@@ -1,4 +1,4 @@
-//! Stage 7 of `fit`, last: **every key's presence, closed on the render**
+//! Stage 7 of `fit`: **every key's presence, closed on the render**
 //! against the recording of the same key, read per channel, over the strike,
 //! the sustain and the tail, at four velocities (`DECISIONS.md` 560-563).
 //! `piano_tuner::estimate::presence` holds the measurement and the argument;
@@ -20,8 +20,9 @@
 //! per-key level (`DECISIONS.md` 457) is not this stage's to move. [`PASSES`]
 //! closures.
 //!
-//! **Order, and opt-in.** It runs only when `--stage presence` names it, last,
-//! on the finished preset: after `level` (whose reading it pins), and in
+//! **Order, and opt-in.** It runs only when `--stage presence` names it,
+//! on the finished preset: after `level` (whose reading it pins), before
+//! `segments` (which is read against the note this leaves), and in
 //! place of `colour` (whose rows it closes again on more windows and more
 //! velocities; running `colour` after it would put the 100 ms mono reading
 //! back). It is not a no-op on its own output: it continues the closure.
@@ -41,7 +42,7 @@ use rayon::prelude::*;
 use piano_emulator::render::{render_to_buffer, RenderEvent};
 use piano_emulator::types::Event;
 use piano_tuner::estimate::colour::bracketing;
-use piano_tuner::estimate::melody::a_weighted_channels_db;
+use piano_tuner::estimate::level::{head_level_db, HEAD_S};
 use piano_tuner::estimate::presence::{
     clamp_top_octave_p1_sigma_scale, corrected_rows_screened, decay_residuals_screened, drops,
     errors_screened, interpolated_screened, mean_rows, partial_powers_db,
@@ -57,10 +58,9 @@ use piano_tuner::{audio, detect_onset, SampleLibrary, SAMPLE_RATE};
 
 const SR: f64 = SAMPLE_RATE as f64;
 
-/// The level stage's own velocity, window and per-channel reading, so that the
-/// level this stage pins is the number that stage wrote.
+/// The level stage's own velocity, so that the level this stage pins is the
+/// number that stage wrote.
 const LEVEL_VELOCITY: u8 = piano_tuner::realism::ODE_MELODY_VEL;
-const LEVEL_HEAD_S: f64 = 0.45;
 
 /// Silence before the strike in every render, and its length past the last
 /// window, with room for the onset search.
@@ -409,14 +409,14 @@ fn clamp(row: Vec<f32>, lo: f32, hi: f32) -> Vec<f32> {
     row.into_iter().map(|g| g.clamp(lo, hi)).collect()
 }
 
-fn engine_of(preset: &Preset) -> piano_emulator::preset::Preset {
+pub(super) fn engine_of(preset: &Preset) -> piano_emulator::preset::Preset {
     piano_emulator::preset::Preset::from_toml(&preset.to_toml())
         .expect("the tuner's preset is the engine's")
 }
 
 /// The key's fundamental and its partials' frequencies as the engine builds
 /// them, up to [`MAX_PARTIAL_HZ`], its bank, or [`MAX_ROW_CELLS`].
-fn partials(
+pub(super) fn partials(
     preset: &Preset,
     engine: &piano_emulator::preset::Preset,
     key: u8,
@@ -469,7 +469,7 @@ fn render(engine: &piano_emulator::preset::Preset, key: u8, vel: u8) -> Vec<Vec<
     ]
 }
 
-/// Each key's level as the level stage reads it: A-weighted, per channel.
+/// Each key's level as the level stage reads it.
 fn levels_of(engine: &piano_emulator::preset::Preset, closures: &[Closure]) -> Vec<f64> {
     closures
         .par_iter()
@@ -482,14 +482,8 @@ fn levels_of(engine: &piano_emulator::preset::Preset, closures: &[Closure]) -> V
                 },
             )];
             let (left, right) =
-                render_to_buffer(engine, &events, (PREROLL_S + LEVEL_HEAD_S + 0.05) as f32);
-            let skip = (PREROLL_S * SR) as usize;
-            let cut = |c: &[f32]| -> Vec<f32> {
-                let c = &c[skip.min(c.len())..];
-                c[..((LEVEL_HEAD_S * SR) as usize).min(c.len())].to_vec()
-            };
-            let (l, r) = (cut(&left), cut(&right));
-            a_weighted_channels_db(&[&l, &r], SR)
+                render_to_buffer(engine, &events, (PREROLL_S + HEAD_S + 0.05) as f32);
+            head_level_db(&[&left, &right], SR)
         })
         .collect()
 }

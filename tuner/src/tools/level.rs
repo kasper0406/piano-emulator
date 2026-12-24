@@ -8,9 +8,8 @@
 //! out of the neighbouring velocity layer; measures the A-weighted energy of the
 //! note's head **per channel** (the mean of the two channels' energies, never
 //! the fold-down, which cancels a spaced pair's partials: `DECISIONS.md` 571);
-//! and writes the shrunk, smoothed,
-//! capped per-key level into `notes.partial_gains` through the field's own
-//! pinning, [`flatten_row`].
+//! and writes the shrunk, smoothed, capped per-key level into
+//! `notes.partial_gains`, as one gain on the key's whole row ([`Levelled`]).
 //!
 //! # Why `notes.partial_gains` and not a table of its own
 //!
@@ -41,6 +40,9 @@
 //!     data/salamander presets/salamander-c5.toml
 //! cargo run --release -p piano-tuner -- level \
 //!     data/salamander presets/salamander-c5.toml --passes 3 --out /tmp/levelled.toml
+//! # a preset whose library is not here, evened against its own neighbours:
+//! cargo run --release -p piano-tuner -- level \
+//!     --neighbours presets/concert-grand-d.toml --out /tmp/evened.toml
 //! ```
 
 use std::cell::RefCell;
@@ -49,15 +51,16 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::*;
 
 use piano_emulator::preset::Preset;
-use piano_emulator::render::{render_to_buffer, RenderEvent};
-use piano_emulator::types::Event;
 use piano_tuner::cache;
 use piano_tuner::estimate::level::{
-    unsampled_level_correction_db, LevelCurve, LevelPoint, MAX_LEVEL_DB,
+    departures_db, evenness_corrections_db, head_level_db, steps_db, take_distances_db,
+    unsampled_level_correction_db, worst_departure_db, LevelCurve, LevelPoint,
+    EVENNESS_VELOCITIES, HEAD_S, MAX_LEVEL_DB, UNSAMPLED_DEADBAND_MAX_DB,
 };
-use piano_tuner::estimate::melody::a_weighted_channels_db;
-use piano_tuner::estimate::shaping::{flatten_row, ShapingConfig, MAX_ROW_CELLS};
+use piano_tuner::estimate::shaping::MAX_ROW_CELLS;
+use piano_tuner::preset::{MAX_PARTIAL_GAIN, MIN_PARTIAL_GAIN};
 use piano_tuner::realism::VelocityLayers;
+use piano_tuner::renders::engine_level_db;
 use piano_tuner::sampler::SAMPLER_VERSION;
 use piano_tuner::{Audio, SampleLibrary, Sampler, SamplerEvent, TimedEvent, SAMPLE_RATE};
 
@@ -68,17 +71,11 @@ use piano_tuner::{Audio, SampleLibrary, Sampler, SamplerEvent, TimedEvent, SAMPL
 /// board's `loudness` column are all at this velocity, so the number this stage
 /// closes is the number they read.
 const VELOCITY: u8 = piano_tuner::realism::ODE_MELODY_VEL;
-/// Seconds of note rendered.
+/// Seconds of each recording kept.
 const RENDER_S: f64 = 2.6;
-/// The window the level is read over: the note's head, from its own onset.
-///
-/// The same 0.45 s `forensics/src/bin/c4_ledger.rs` reads and the same span the
-/// melody board's head window covers. A level over the *whole* note is a decay
-/// as much as a level, and the two defects of item 453 are separate.
-const HEAD_S: f64 = 0.45;
-const PREROLL_S: f64 = 0.05;
 const FIRST_KEY: u8 = 21;
 const LAST_KEY: u8 = 108;
+const KEYS: usize = (LAST_KEY - FIRST_KEY) as usize + 1;
 const SR: f64 = SAMPLE_RATE as f64;
 const MAX_CACHED_BUFFERS: usize = 8;
 
@@ -87,6 +84,11 @@ const MAX_CACHED_BUFFERS: usize = 8;
 /// its halo and the partials the row does not cover, so the response to a lift
 /// is near one and not one; damping turns that into convergence.
 const DAMPING: f64 = 0.8;
+
+/// Closures [`even_out`] makes at most, and how far inside the piano's own worst
+/// departure it aims after a refit, dB, so that what a closure leaves is inside.
+const EVEN_PASSES: usize = 6;
+const EVEN_MARGIN_DB: f64 = 0.25;
 
 thread_local! {
     static SAMPLER: RefCell<Option<Sampler>> = const { RefCell::new(None) };
@@ -113,27 +115,6 @@ fn with_sampler<T>(
 /// Secondary calibration velocity for unsampled-key smoothness closure.
 const HIGH_VELOCITY: u8 = 92;
 
-fn render_engine_vel(preset: &Preset, key: u8, velocity: u8) -> Audio {
-    let events = [RenderEvent::new(
-        PREROLL_S as f32,
-        Event::NoteOn {
-            key,
-            vel: u16::from(velocity),
-        },
-    )];
-    let (left, right) = render_to_buffer(preset, &events, (PREROLL_S + RENDER_S) as f32);
-    let skip = (PREROLL_S * SR) as usize;
-    Audio::new(
-        SAMPLE_RATE,
-        vec![left[skip..].to_vec(), right[skip..].to_vec()],
-    )
-    .expect("the engine renders stereo")
-}
-
-fn render_engine(preset: &Preset, key: u8) -> Audio {
-    render_engine_vel(preset, key, VELOCITY)
-}
-
 fn render_reference(sampler: &mut Sampler, key: u8, vel: u8) -> Result<Audio, piano_tuner::Error> {
     let events = [TimedEvent::new(0.0, SamplerEvent::NoteOn { key, vel })];
     let rendered = sampler.render(&events, RENDER_S + 0.2)?;
@@ -156,14 +137,160 @@ fn render_reference(sampler: &mut Sampler, key: u8, vel: u8) -> Result<Audio, pi
     Audio::new(SAMPLE_RATE, rendered.channels.iter().map(cut).collect())
 }
 
-/// The A-weighted energy of a note's head, dB, per channel.
+/// A note's level ([`head_level_db`]).
 fn head_db(audio: &Audio) -> f64 {
-    let channels: Vec<&[f32]> = audio
-        .channels
+    let channels: Vec<&[f32]> = audio.channels.iter().map(Vec::as_slice).collect();
+    head_level_db(&channels, SR)
+}
+
+/// A preset being levelled, with what each key has been moved by since.
+///
+/// Every row is written from the one the preset came with and the key's whole
+/// lift, never from the row the last correction left: a cell that a cut drives
+/// into [`MIN_PARTIAL_GAIN`] would otherwise stay up there when a later
+/// correction takes some of the cut back, and the row come out with a step in
+/// it. A cell the lift itself puts past a bound does sit at the bound.
+#[derive(Clone)]
+struct Levelled {
+    preset: Preset,
+    rows: Vec<Vec<f32>>,
+    lift_db: Vec<f64>,
+}
+
+impl Levelled {
+    fn new(preset: Preset) -> Levelled {
+        let mut rows = preset.notes.partial_gains.clone();
+        rows.resize(KEYS, Vec::new());
+        Levelled {
+            preset,
+            rows,
+            lift_db: vec![0.0; KEYS],
+        }
+    }
+
+    /// Adds `db` to `key` through its `notes.partial_gains` row.
+    ///
+    /// A key with **no** row plays the engine's own excitation and is given a
+    /// flat one, [`MAX_ROW_CELLS`] long, to carry a level. It is then named in
+    /// `notes.synthesized_texture`: its level may be measured, its shape is not,
+    /// and the texture stage must not read it as a recorded key's. Unless it has
+    /// a split of its own in `notes.false_beat`: that list speaks for both
+    /// tables, and the texture stage clears what it names. (That stage then
+    /// counts the flat row as a measured one.)
+    ///
+    /// A row that is there keeps its length, which the texture and brilliance
+    /// stages read as how far up the key was fitted. The partials past it are not
+    /// levelled.
+    fn lift(&mut self, key: u8, db: f64) {
+        let index = usize::from(key - FIRST_KEY);
+        self.lift_db[index] += db;
+        let gain = 10f64.powf(self.lift_db[index] / 20.0);
+        let cells = self.preset.string_params(key).partial_count().min(MAX_ROW_CELLS);
+        let notes = &mut self.preset.notes;
+        let mut row = self.rows[index].clone();
+        let has_split = notes.false_beat.get(index).is_some_and(|splits| !splits.is_empty());
+        let named = &mut notes.synthesized_texture;
+        if row.is_empty() && !has_split && !named.contains(&key) {
+            named.push(key);
+            named.sort_unstable();
+        }
+        if row.is_empty() {
+            row.resize(cells, 1.0);
+        }
+        for cell in &mut row {
+            *cell = ((f64::from(*cell) * gain) as f32).clamp(MIN_PARTIAL_GAIN, MAX_PARTIAL_GAIN);
+        }
+        let table = &mut self.preset.notes.partial_gains;
+        table.resize(KEYS, Vec::new());
+        table[index] = row;
+    }
+}
+
+/// The engine's level at every one of `keys`, `(key, dB)`.
+fn levels_at(preset: &Preset, keys: &[u8], velocity: u8) -> Vec<(u8, f64)> {
+    keys.par_iter()
+        .map(|&key| (key, engine_level_db(preset, key, velocity)))
+        .collect()
+}
+
+/// Moves each key of `before` by `target(key)` dB, closed on the render: every
+/// pass corrects the row by what is left of the target, damped. Returns the
+/// levels the last pass left; `report` is shown every pass's.
+fn close_on_target(
+    levelled: &mut Levelled,
+    before: &[(u8, f64)],
+    passes: usize,
+    target: impl Fn(u8) -> f64,
+    mut report: impl FnMut(usize, &[(u8, f64)]),
+) -> Result<Vec<(u8, f64)>, Box<dyn std::error::Error>> {
+    let keys: Vec<u8> = before.iter().map(|&(key, _)| key).collect();
+    let mut current = before.to_vec();
+    for pass in 1..=passes {
+        for (&(key, was), &(_, now)) in before.iter().zip(&current) {
+            let step = DAMPING * (target(key) - (now - was));
+            if step.is_finite() && step.abs() >= 0.01 {
+                levelled.lift(key, step);
+            }
+        }
+        levelled.preset.validate()?;
+        current = levels_at(&levelled.preset, &keys, VELOCITY);
+        report(pass, &current);
+    }
+    Ok(current)
+}
+
+/// The levels the evenness of a compass is read from, one list per velocity.
+fn evenness_levels(preset: &Preset, keys: &[u8]) -> Vec<Vec<(u8, f64)>> {
+    EVENNESS_VELOCITIES
         .iter()
-        .map(|c| &c[..((HEAD_S * SR) as usize).min(c.len())])
-        .collect();
-    a_weighted_channels_db(&channels, SR)
+        .map(|&v| levels_at(preset, keys, v))
+        .collect()
+}
+
+/// Brings every key, recorded or not, to within `limit_db` of its neighbours
+/// ([`evenness_corrections_db`]), closed on the render. It does not act on the
+/// step between two keys. What it leaves is printed, and is the evenness gate's
+/// to judge.
+fn even_out(
+    levelled: &mut Levelled,
+    keys: &[u8],
+    limit_db: f64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    println!("evenness, to within {limit_db:.2} dB of the neighbours:");
+    let before = levelled.lift_db.clone();
+    for pass in 0..=EVEN_PASSES {
+        let levels = evenness_levels(&levelled.preset, keys);
+        for (v, at) in EVENNESS_VELOCITIES.iter().zip(&levels) {
+            let (key, d) = worst(&departures_db(at));
+            let (from, step) = worst(&steps_db(at));
+            println!(
+                "  pass {pass}, v{v}: worst departure {d:+.2} dB at key {key}, worst step \
+                 {step:+.2} from key {from}"
+            );
+        }
+        let mut corrections = evenness_corrections_db(&levels, limit_db);
+        corrections.retain(|(_, db)| db.abs() >= 0.02);
+        if pass == EVEN_PASSES || corrections.is_empty() {
+            break;
+        }
+        for (key, db) in corrections {
+            levelled.lift(key, DAMPING * db);
+        }
+        levelled.preset.validate()?;
+    }
+    for (key, (now, was)) in (FIRST_KEY..).zip(levelled.lift_db.iter().zip(&before)) {
+        if now != was {
+            println!("  key {key} {:>4} moved {:+.2} dB", note_name(key), now - was);
+        }
+    }
+    Ok(())
+}
+
+fn worst(rows: &[(u8, f64)]) -> (u8, f64) {
+    rows.iter()
+        .copied()
+        .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        .unwrap_or((0, f64::NAN))
 }
 
 fn note_name(key: u8) -> String {
@@ -173,7 +300,27 @@ fn note_name(key: u8) -> String {
     format!("{}{}", NAMES[usize::from(key) % 12], i32::from(key) / 12 - 1)
 }
 
+/// `--neighbours <preset> --out <file>`: evens a preset whose library is not
+/// here against itself.
+fn neighbours(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let [preset, flag, out] = args else {
+        return Err("usage: level --neighbours <preset> --out <file>".into());
+    };
+    if flag != "--out" {
+        return Err(format!("level --neighbours: {flag} is not --out").into());
+    }
+    let mut levelled = Levelled::new(Preset::load(Path::new(preset))?);
+    let keys: Vec<u8> = (FIRST_KEY..=LAST_KEY).collect();
+    even_out(&mut levelled, &keys, UNSAMPLED_DEADBAND_MAX_DB)?;
+    levelled.preset.save(Path::new(out))?;
+    println!("wrote {out}");
+    Ok(())
+}
+
 pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    if args.first().is_some_and(|a| a == "--neighbours") {
+        return neighbours(&args[1..]);
+    }
     let mut args = args.into_iter();
     let data = PathBuf::from(args.next().unwrap_or_else(|| "data/salamander".into()));
     let preset_path = PathBuf::from(
@@ -196,13 +343,12 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("the reference piano is not here: {}", sfz.display());
         std::process::exit(2);
     }
-    let mut preset = Preset::load(&preset_path)?;
+    let mut levelled = Levelled::new(Preset::load(&preset_path)?);
     let library = SampleLibrary::from_sfz(&sfz)?;
     let mut sampled: Vec<u8> = library.samples().map(|s| s.key).collect();
     sampled.sort_unstable();
     sampled.dedup();
     let keys: Vec<u8> = (FIRST_KEY..=LAST_KEY).collect();
-    let shaping = ShapingConfig::default();
 
     let reference_cache = cache::reference_dir(&data);
     let layers = VelocityLayers::from_library(&library)?;
@@ -231,6 +377,13 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         keys.len(),
     );
 
+    let read_reference = |what: &str, mut k: cache::Fingerprint, key: u8, vel: u8| {
+        k.u64(u64::from(key));
+        let path = reference_cache.join(format!("{what}-key{key:03}-{}.wav", k.hex()));
+        cache::audio(&path, || with_sampler(&sfz, |s| render_reference(s, key, vel)))
+            .map(|a| head_db(&a))
+    };
+
     // The reference side never moves, so it is measured once.
     let reference: Vec<(u8, Option<(f64, f64)>)> = keys
         .par_iter()
@@ -238,36 +391,33 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             if !sampled.contains(&key) {
                 return Ok((key, None));
             }
-            let read = |what: &str, mut k: cache::Fingerprint, vel: u8| {
-                k.u64(u64::from(key));
-                let path = reference_cache.join(format!("{what}-key{key:03}-{}.wav", k.hex()));
-                cache::audio(&path, || {
-                    with_sampler(&sfz, |s| render_reference(s, key, vel))
-                })
-                .map(|a| head_db(&a))
-            };
-            let own = read("level", own_key, VELOCITY)?;
-            let alt = read("level-alt", alt_key, alt_velocity)?;
+            let own = read_reference("level", own_key, key, VELOCITY)?;
+            let alt = read_reference("level-alt", alt_key, key, alt_velocity)?;
             Ok((key, Some((own, alt))))
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let engine_levels = |preset: &Preset| -> Vec<(u8, f64)> {
-        keys.par_iter()
-            .map(|&key| (key, head_db(&render_engine(preset, key))))
-            .collect()
+    // How far each recorded key's two takes are apart, dB.
+    let takes: Vec<(u8, f64)> = {
+        let read: Vec<(u8, (f64, f64))> =
+            reference.iter().filter_map(|&(key, r)| Some((key, r?))).collect();
+        let levels: Vec<(f64, f64)> = read.iter().map(|&(_, r)| r).collect();
+        read.iter().map(|&(key, _)| key).zip(take_distances_db(&levels)).collect()
+    };
+    let take_of = |key: u8| -> f64 {
+        takes.iter().find(|&&(k, _)| k == key).map_or(f64::NAN, |&(_, d)| d)
     };
 
-    let before = engine_levels(&preset);
+    let before = levels_at(&levelled.preset, &keys, VELOCITY);
     let points: Vec<LevelPoint> = reference
         .iter()
         .filter_map(|&(key, r)| {
-            let (own, alt) = r?;
+            let (own, _) = r?;
             let engine = before.iter().find(|&&(k, _)| k == key)?.1;
             Some(LevelPoint {
                 key,
                 error_db: engine - own,
-                take_db: (own - alt).abs(),
+                take_db: take_of(key),
             })
         })
         .collect();
@@ -300,62 +450,27 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     // Each pass measures what is left of the target on the render and corrects
     // the row by it. The target itself is the curve above and is never
     // re-fitted: see the module header.
-    let mut lift: Vec<f64> = vec![0.0; keys.len()];
-    let mut current = before.clone();
-    for pass in 1..=passes {
-        for (i, &key) in keys.iter().enumerate() {
-            let index = usize::from(key - FIRST_KEY);
-            let got = current[i].1 - before[i].1;
-            let want = curve.at(key);
-            let step = DAMPING * (want - got);
-            if !step.is_finite() || step.abs() < 0.01 {
-                continue;
-            }
-            lift[i] = (lift[i] + step).clamp(-2.0 * MAX_LEVEL_DB, 2.0 * MAX_LEVEL_DB);
-            // A key whose `notes.partial_gains` row is empty has nowhere to
-            // carry a level: on this library that is A7 and C8, the two keys
-            // the sampler recorded and whose banks measured nothing
-            // (`DECISIONS.md` 275-276, 284). Reported in the table's `moved`
-            // column as a zero, never as a silent skip.
-            let row = &preset.notes.partial_gains[index];
-            if row.is_empty() {
-                continue;
-            }
-            preset.notes.partial_gains[index] = flatten_row(row, 1.0, step, &shaping);
-        }
-        preset.validate()?;
-        current = engine_levels(&preset);
-        let worst = keys
+    let mut current = close_on_target(&mut levelled, &before, passes, |key| curve.at(key), |pass, now| {
+        let worst = now
             .iter()
-            .enumerate()
-            .filter(|(_, k)| {
-                sampled.contains(k) && !preset.notes.partial_gains[usize::from(**k - FIRST_KEY)].is_empty()
-            })
-            .map(|(i, &k)| (current[i].1 - before[i].1 - curve.at(k)).abs())
+            .zip(&before)
+            .filter(|((key, _), _)| sampled.contains(key))
+            .map(|(&(key, now), &(_, was))| (now - was - curve.at(key)).abs())
             .fold(0.0f64, f64::max);
         println!("  pass {pass}: worst recorded key still {worst:.2} dB from its target");
-    }
+    })?;
 
     // ---- unsampled-key smoothness closure ----------------------------------
     // Recorded keys are frozen above. Every unsampled key is closed against the
     // linear interpolation of its bracketing recorded keys' FINAL rendered
-    // A-weighted levels across velocities 76 and 92, with a deadband derived
+    // A-weighted levels across the two velocities, with a deadband derived
     // from neighboring take-to-take variability.
     if passes > 0 {
         let engine_levels_vel = |preset: &Preset, vel: u8| -> Vec<f64> {
-            keys.par_iter()
-                .map(|&key| head_db(&render_engine_vel(preset, key, vel)))
-                .collect()
-        };
-        let take_of = |key: u8| -> f64 {
-            reference
-                .get(usize::from(key - FIRST_KEY))
-                .and_then(|(_, r)| *r)
-                .map(|(own, alt)| (own - alt).abs())
-                .unwrap_or(1.0)
+            levels_at(preset, &keys, vel).into_iter().map(|(_, db)| db).collect()
         };
         let mut lv76 = current.iter().map(|&(_, d)| d).collect::<Vec<f64>>();
-        let mut lv92 = engine_levels_vel(&preset, HIGH_VELOCITY);
+        let mut lv92 = engine_levels_vel(&levelled.preset, HIGH_VELOCITY);
         for upass in 1..=3 {
             let mut moved_keys = 0usize;
             let mut worst_dev = 0.0f64;
@@ -381,32 +496,34 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
                 if !step.is_finite() || step.abs() < 0.02 {
                     continue;
                 }
-                let index = usize::from(key - FIRST_KEY);
-                let mut row = preset.notes.partial_gains[index].clone();
-                let was_empty = row.is_empty();
-                let need = preset.string_params(key).partial_count().min(MAX_ROW_CELLS);
-                if row.len() < need {
-                    row.resize(need, 1.0);
-                }
-                preset.notes.partial_gains[index] = flatten_row(&row, 1.0, step, &shaping);
-                if was_empty && !preset.notes.synthesized_texture.contains(&key) {
-                    preset.notes.synthesized_texture.push(key);
-                    preset.notes.synthesized_texture.sort_unstable();
-                }
+                levelled.lift(key, step);
                 moved_keys += 1;
             }
-            preset.validate()?;
-            lv76 = engine_levels_vel(&preset, VELOCITY);
-            lv92 = engine_levels_vel(&preset, HIGH_VELOCITY);
+            levelled.preset.validate()?;
+            lv76 = engine_levels_vel(&levelled.preset, VELOCITY);
+            lv92 = engine_levels_vel(&levelled.preset, HIGH_VELOCITY);
             println!(
                 "  unsampled pass {upass}: moved {moved_keys} keys (pre-step worst |dev| {worst_dev:.2} dB)"
             );
         }
-        current = keys.iter().copied().zip(lv76).collect();
+
+        // ---- the last rail ---------------------------------------------------
+        let recorded: Vec<Vec<(u8, f64)>> = EVENNESS_VELOCITIES
+            .iter()
+            .map(|&vel| -> Result<Vec<(u8, f64)>, piano_tuner::Error> {
+                let key_of_take = fingerprint("level/reference", vel)?;
+                sampled
+                    .par_iter()
+                    .map(|&key| Ok((key, read_reference("level", key_of_take, key, vel)?)))
+                    .collect()
+            })
+            .collect::<Result<_, _>>()?;
+        even_out(&mut levelled, &keys, worst_departure_db(&recorded) - EVEN_MARGIN_DB)?;
+        current = levels_at(&levelled.preset, &keys, VELOCITY);
     }
 
     if let Some(path) = &out {
-        preset.save(path)?;
+        levelled.preset.save(path)?;
         println!("wrote {}", path.display());
     }
 
@@ -416,7 +533,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         "key", "note", "engine", "recording", "take", "err", "seam", "target", "moved"
     );
     for (i, &key) in keys.iter().enumerate() {
-        let Some((own, alt)) = reference[i].1 else {
+        let Some((own, _)) = reference[i].1 else {
             continue;
         };
         let err = before[i].1 - own;
@@ -426,7 +543,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
             note_name(key),
             before[i].1,
             own,
-            (own - alt).abs(),
+            take_of(key),
             err,
             err - curve.offset_db,
             curve.at(key),
@@ -461,4 +578,96 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
          {worst_before:.2} dB before, {worst_after:.2} dB after"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A key the fit left without a gain row plays the engine's own excitation
+    /// and must be levelled like any other: empty rows between levelled ones are
+    /// how two presets came to step 8-12 dB from one key to the next.
+    #[test]
+    fn a_key_without_a_row_reaches_its_target() {
+        let mut preset = Preset::default();
+        assert!(preset.notes.partial_gains.iter().all(Vec::is_empty));
+        // Two rows of 30 of the key's 80 or so partials, one of them drawn, and
+        // none at C8, whose bank is two partials long.
+        let fitted: Vec<f32> = (0..30).map(|k| if k % 2 == 0 { 1.2 } else { 0.8 }).collect();
+        preset.notes.partial_gains = vec![Vec::new(); KEYS];
+        preset.notes.partial_gains[usize::from(48 - FIRST_KEY)] = fitted.clone();
+        preset.notes.partial_gains[usize::from(50 - FIRST_KEY)] = fitted.clone();
+        preset.notes.synthesized_texture = vec![50];
+        let wants = [(48u8, -4.0), (50, -4.0), (60, 5.0), (108, 6.0)];
+        let keys = wants.map(|(key, _)| key);
+        let target = |key: u8| wants.iter().find(|w| w.0 == key).expect("one of them").1;
+        let mut levelled = Levelled::new(preset);
+        let before = levels_at(&levelled.preset, &keys, VELOCITY);
+        let after = close_on_target(&mut levelled, &before, 3, target, |_, _| ()).expect("closes");
+        for ((key, was), (_, now)) in before.iter().zip(&after) {
+            let missed = now - was - target(*key);
+            assert!(missed.abs() < 0.3, "key {key} stops {missed:+.2} dB from its target");
+        }
+        let preset = &levelled.preset;
+        // A row that was there is what it was times one gain, and no longer:
+        // its length is how far the key was fitted.
+        for key in [48, 50] {
+            let row = &preset.notes.partial_gains[usize::from(key - FIRST_KEY)];
+            assert_eq!(row.len(), fitted.len());
+            for (cell, was) in row.iter().zip(&fitted) {
+                assert!((cell / row[0] - was / fitted[0]).abs() < 1e-4, "{cell} from {was}");
+            }
+        }
+        // A level is not a fitted shape: the two that had no row say so.
+        assert_eq!(preset.notes.synthesized_texture, [50, 60, 108]);
+    }
+
+    /// A cut that drives a weak partial into the gain floor and is then taken
+    /// back leaves the row it started from.
+    #[test]
+    fn a_correction_taken_back_leaves_no_step_in_the_row() {
+        let mut preset = Preset::default();
+        let row = vec![1.0, 0.06, 0.5];
+        preset.notes.partial_gains = vec![Vec::new(); KEYS];
+        preset.notes.partial_gains[usize::from(60 - FIRST_KEY)] = row.clone();
+        let mut levelled = Levelled::new(preset);
+        let now = |l: &Levelled| l.preset.notes.partial_gains[usize::from(60 - FIRST_KEY)].clone();
+        levelled.lift(60, -6.0);
+        assert_eq!(now(&levelled)[1], MIN_PARTIAL_GAIN);
+        levelled.lift(60, 8.0);
+        for (cell, was) in now(&levelled).iter().zip(&row) {
+            assert!((cell / was - 10f32.powf(2.0 / 20.0)).abs() < 1e-5, "{cell} from {was}");
+        }
+    }
+
+    /// A key with no gain row but a split of its own keeps the split: naming it
+    /// as synthesized would have the next texture run clear both.
+    #[test]
+    fn a_split_the_key_already_had_is_not_called_drawn() {
+        let mut preset = Preset::default();
+        preset.notes.false_beat = vec![Vec::new(); KEYS];
+        preset.notes.false_beat[usize::from(60 - FIRST_KEY)] =
+            vec![piano_emulator::preset::FalseBeat { k: 4, hz: 1.96, db: -10.87 }];
+        let mut levelled = Levelled::new(preset);
+        levelled.lift(60, 2.0);
+        levelled.lift(62, 2.0);
+        assert_eq!(levelled.preset.notes.synthesized_texture, [62]);
+    }
+
+    /// A key left 9 dB under its neighbours comes back to the limit, and the
+    /// keys that were inside it stay where they were.
+    #[test]
+    fn a_compass_is_left_no_less_even_than_its_limit() {
+        let mut levelled = Levelled::new(Preset::default());
+        let keys: Vec<u8> = (48..=72).collect();
+        levelled.lift(60, -9.0);
+        let before = evenness_levels(&levelled.preset, &keys);
+        assert!(worst_departure_db(&before) > 7.0);
+        even_out(&mut levelled, &keys, 4.75).expect("evens");
+        let after = evenness_levels(&levelled.preset, &keys);
+        assert!(worst_departure_db(&after) <= 5.0, "{:.2}", worst_departure_db(&after));
+        for (was, now) in before.iter().flatten().zip(after.iter().flatten()) {
+            assert!(was.0 == 60 || was.1 == now.1, "key {} moved", was.0);
+        }
+    }
 }

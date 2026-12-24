@@ -15,9 +15,9 @@
 //! ```
 //!
 //! With no `--stage`, the first five **motion** stages run in order, which is
-//! the re-entrant path; the sixth, `colour`, and the seventh, `presence`, run
-//! only when named (each is a per-preset decision, `DECISIONS.md` 546, 563);
-//! `presets/salamander-c5.toml` is built with `presence`, last:
+//! the re-entrant path; `colour`, `presence`, `ring` and `segments` run only
+//! when named (`DECISIONS.md` 546, 563, 683, 672);
+//! `presets/salamander-c5.toml` is built with `presence`, `ring`, then `segments`:
 //!
 //! | stage | field |
 //! |---|---|
@@ -28,8 +28,10 @@
 //! | `texture` | both, **drawn** for the keys the library never sampled |
 //! | `colour` | `notes.partial_gains` of the unsampled keys from C5 up: their octave balance closed on the recorded neighbours' |
 //! | `presence` | `notes.partial_gains` and `notes.partial_sigma_scale` of every key from A1 up: each partial's level over the strike, the sustain and the tail, per channel, at four velocities, closed on the recording (`DECISIONS.md` 560-563) |
+//! | `ring` | `notes.partial_sigma_scale`, raised where a partial is still over the recording 4 to 8 s into a held note, lowered where it is gone too soon at 2 to 4 s (`DECISIONS.md` 683) |
+//! | `segments` | `notes.duplex`: no segment louder in a held note than the recording of that key is at its frequency (`DECISIONS.md` 672) |
 //!
-//! `--stage partials` is the eighth and is **opt-in and alone**: it is not
+//! `--stage partials` is **opt-in and alone**: it is not
 //! re-entrant, its `--preset` and `--out` may not be the same file, and it must
 //! be fitted from the survey base rather than from a preset that already
 //! carries its answers (see [`partials`]'s own header). Asking for it in the
@@ -45,6 +47,8 @@ pub mod colour;
 pub mod motion;
 pub mod partials;
 pub mod presence;
+pub mod ring;
+pub mod segments;
 
 /// Splits the `--stage` list off and hands the rest to the driver that owns
 /// the named stages. Every other flag is passed through untouched, so each
@@ -61,7 +65,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    const MOTION_STAGES: [&str; 7] = [
+    const MOTION_STAGES: [&str; 9] = [
         "false_beat",
         "strike_direction",
         "detune",
@@ -69,6 +73,8 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         "texture",
         "colour",
         "presence",
+        "ring",
+        "segments",
     ];
     if let Some(unknown) = stages
         .iter()

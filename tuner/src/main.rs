@@ -66,8 +66,8 @@ the preset factory, in the order the stages run:
   fit <instrument.sfz> --preset <base.toml> [--out <f>] [--stage <name>]...
         stage 2, the per-note fits. Stages, in order, and the first five run
         when --stage is not given: false_beat, strike_direction, detune,
-        partial_gains, texture, colour (opt-in: only when named).
-        --stage partials is the seventh and runs alone: it is not
+        partial_gains, texture, colour, presence, ring, segments (from colour on
+        only when named). --stage partials runs alone: it is not
         re-entrant and is fitted from the survey base.
         Also: --key <n>, --draw-over-measured (motion stages);
         --keys <a,b,..>, --cache <dir> (partials).
