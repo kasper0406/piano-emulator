@@ -46,7 +46,7 @@ fn neighbouring_keys_hold_alike() {
 
 /// The stage on three recorded keys: 60 lasts in its hardest layer only, 63 has no
 /// layer for the hardest, 66 has everything. 63 is fitted by what it has, and 61,
-/// between them, by 63 and 66 or 60 and 66, whichever were read at that velocity.
+/// which has no key read below it at the softer ones, by 60 and 66 at the hardest.
 #[test]
 #[cfg(feature = "tools")] // the command is there
 fn a_layer_that_is_missing_costs_neither_its_key_nor_the_neighbours() {

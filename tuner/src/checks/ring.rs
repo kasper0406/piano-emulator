@@ -129,11 +129,10 @@ fn complaints(name: &str, ring: &Ring, read: &[(u8, f64, f64, f64)]) -> Vec<Stri
                 ring.under_db
             ));
         }
-        let over = mean.max(hardest);
-        // `max` drops a NaN, so each is asked.
         if key <= HIGHEST_RING_KEY && !(mean <= BAR_DB && hardest <= BAR_DB) {
             faults.push(format!(
-                "{name} key {key}: {over:.1} dB over its recording at 4-8 s, bar {BAR_DB}"
+                "{name} key {key}: {mean:.1} dB over its recording at 4-8 s, {hardest:.1} at \
+                 {HARDEST}, bar {BAR_DB}"
             ));
         }
     }
