@@ -487,7 +487,7 @@ func a_host_cannot_edit_the_presets() throws {
     unit.fullState = state
     try unit.allocateRenderResources()
     check(
-        unit.currentPreset?.number == 0 && unit.factoryPresets?.map(\.number) == Array(0..<7),
+        unit.currentPreset?.number == 0 && unit.factoryPresets?.map(\.number) == Array(PresetLibrary.presets.indices),
         "the numbers are what they were")
 
     let edited = unit.factoryPresets![1]
@@ -931,7 +931,8 @@ func the_factory_presets_are_all_there() throws {
     // A saved project holds the number.
     let numbers = [
         "default", "salamander-c5", "felt-intimate", "vintage-honkytonk", "bright-stage",
-        "concert-grand-d", "upright-parlour",
+        "concert-grand-d", "upright-parlour", "warm-grand", "felt-upright", "fortepiano",
+        "small-grand",
     ]
     check(
         PresetLibrary.presets.map(\.resource) == numbers, "the numbers mean what they always meant")
