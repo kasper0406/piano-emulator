@@ -432,7 +432,8 @@ piano-tuner fit data/headroom-piano/headroom-piano.sfz --preset /tmp/4.toml --ou
     --stage presence --stage ring
 piano-tuner retune data/headroom-piano/headroom-piano.sfz --preset /tmp/5.toml --out /tmp/6.toml \
     --refused /tmp/6r.toml
-# refused: A4 and F#5 are gone too soon. Once more mends A4, and F#5 stays 0.3 dB over its bar
+# A4 comes out at its limit, 9.0 dB under the recording at 2-4 s, so this may be refused; go on from
+# whichever of the two files it wrote (--refused wants a new name each run). Once more mends A4
 piano-tuner fit data/headroom-piano/headroom-piano.sfz --preset /tmp/6r.toml --out /tmp/7.toml --stage ring
 piano-tuner level data/headroom-piano /tmp/7.toml --passes 3 --out presets/small-grand.toml
 piano-tuner voice --loudness      # and the description, by hand

@@ -143,7 +143,7 @@ pub const PLANS: [Plan; 4] = [
             recorded_to: 93,
             fewest: 20,
             even_to: 95,
-            under_db: 8.0,
+            under_db: 9.0,
         },
         decays: &[],
         is_salamander: false,
