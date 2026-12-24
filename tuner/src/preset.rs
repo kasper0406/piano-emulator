@@ -84,6 +84,12 @@ pub const MAX_FALSE_BEAT_DB: f32 = 0.0;
 /// over it loads and is played at the bound (`DECISIONS.md` 625).
 pub const MAX_FALSE_BEAT_CENTS: f32 = 10.0;
 
+/// The largest split a fit still takes for a false beat, as a share of its
+/// partial's frequency. A twentieth is 84 cents: past it the two are two pitches
+/// and not one that beats, no flaw of one wire puts them that far apart, and in
+/// the lowest octave a rate read that fast is not the string's.
+pub const MAX_FALSE_BEAT_SHARE: f64 = 0.05;
+
 /// The fastest split a fit may step to on a partial at `partial_hz`, in hertz.
 pub fn max_false_beat_hz(partial_hz: f64) -> f64 {
     let ratio = (f64::from(MAX_FALSE_BEAT_CENTS) / 1200.0).exp2();
