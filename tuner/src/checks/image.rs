@@ -16,6 +16,11 @@ const N: usize = 65_536;
 /// Longest lag looked for, frames (1 ms).
 const REACH: usize = 48;
 const FIRST_KEY: u8 = 28;
+/// Above E6 no partial is left in the band the lag is read in.
+const LAST_LAG_KEY: u8 = 88;
+/// The furthest one key's fine structure may lag, us: ear to ear around a head.
+/// The recordings read past it.
+const LAG_BAR_US: f64 = 660.0;
 /// How far side over mid may step between keys, dB: the recordings' own.
 const SIDE_STEP_DB: f64 = 7.3;
 /// The keys it is read on.
@@ -224,6 +229,21 @@ pub fn sides_db(preset: &Preset) -> Vec<f64> {
     line(preset, SIDE_KEYS, 80).iter().map(|[l, r]| side_db(l, r)).collect()
 }
 
+fn furthest(lags: &[f64]) -> f64 {
+    lags.iter().fold(0.0f64, |m, v| m.max(v.abs()))
+}
+
+/// No key's fine structure lags by more than [`LAG_BAR_US`].
+pub fn lag_faults(preset: &Preset) -> Vec<String> {
+    let notes = line(preset, FIRST_KEY..=LAST_LAG_KEY, 80);
+    let lags: Vec<f64> = notes.iter().map(|[l, r]| read(l, r).lag_us).collect();
+    let worst = furthest(&lags);
+    if worst <= LAG_BAR_US {
+        return Vec::new();
+    }
+    vec![format!("a key lags by {worst:.0} us, bar {LAG_BAR_US}")]
+}
+
 /// Side over mid steps by no more than the bar over a minor third and over a semitone.
 pub fn side_step_faults(sides_db: &[f64]) -> Vec<String> {
     [(3, "a minor third"), (1, "a semitone")]
@@ -242,8 +262,7 @@ pub fn faults(name: &str, preset: &Preset) -> Vec<String> {
     let narrow = compass(&narrow);
 
     let from = |key: u8| usize::from(key - FIRST_KEY);
-    // Above E6 no partial is left in the band the lag is read in.
-    let lags: Vec<f64> = notes[..=from(88)].iter().map(|n| n.lag_us).collect();
+    let lags: Vec<f64> = notes[..=from(LAST_LAG_KEY)].iter().map(|n| n.lag_us).collect();
     let widths: Vec<f64> = notes[from(*SIDE_KEYS.start())..].iter().map(|n| n.side_db).collect();
     let treble = from(72)..;
     let envelope = percentile(notes[treble.clone()].iter().map(|n| n.envelope_lag_us), 50);
@@ -257,7 +276,7 @@ pub fn faults(name: &str, preset: &Preset) -> Vec<String> {
     };
     let fine_side = added(0..=from(88), |n| n.fine_side);
     let treble_side = added(from(72)..=from(108), |n| n.treble_side);
-    let worst = lags.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let worst = furthest(&lags);
     // Phase of the left ear against the right in each band, all keys together, degrees.
     let phases: Vec<f64> = (0..PHASE_BANDS)
         .map(|b| notes.iter().map(|n| n.cross[b]).sum::<Complex64>())
@@ -278,8 +297,7 @@ pub fn faults(name: &str, preset: &Preset) -> Vec<String> {
         50.0,
     );
     check("lag against pitch, us per octave", trend(&lags), 50.0);
-    // Ear to ear around a head. The recordings read past it.
-    check("worst key's lag, us", worst, 660.0);
+    check("worst key's lag, us", worst, LAG_BAR_US);
     // The recordings: median 610, 90th percentile 1370.
     check("lag step over a minor third, us", step(&lags, 3), 610.0);
     check("median envelope lag, C5 up, us", envelope, 50.0);

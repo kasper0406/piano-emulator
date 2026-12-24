@@ -52,6 +52,7 @@ use rayon::prelude::*;
 
 use piano_emulator::preset::Preset;
 use piano_tuner::cache;
+use piano_tuner::checks::PLANS;
 use piano_tuner::estimate::level::{
     departures_db, evenness_corrections_db, head_level_db, steps_db, take_distances_db,
     unsampled_level_correction_db, worst_departure_db, LevelCurve, LevelPoint,
@@ -85,8 +86,8 @@ const MAX_CACHED_BUFFERS: usize = 8;
 /// is near one and not one; damping turns that into convergence.
 const DAMPING: f64 = 0.8;
 
-/// Closures [`even_out`] makes at most, and how far inside the piano's own worst
-/// departure it aims after a refit, dB, so that what a closure leaves is inside.
+/// Closures [`even_out`] makes at most, and how far inside its limit
+/// it aims after a refit, dB, so that what a closure leaves is inside.
 const EVEN_PASSES: usize = 6;
 const EVEN_MARGIN_DB: f64 = 0.25;
 
@@ -535,7 +536,11 @@ pub fn level(
                     .collect()
             })
             .collect::<Result<_, _>>()?;
-        even_out(&mut levelled, &keys, worst_departure_db(&recorded) - EVEN_MARGIN_DB)?;
+        // The piano's own worst key, or the preset's bar where that is stricter: one
+        // key 9 dB out would let every other be as far out as that.
+        let bar = PLANS.iter().find(|plan| plan.name == levelled.preset.name);
+        let limit = bar.map_or(f64::INFINITY, |plan| plan.piano.departure_db);
+        even_out(&mut levelled, &keys, worst_departure_db(&recorded).min(limit) - EVEN_MARGIN_DB)?;
         current = levels_at(&levelled.preset, &keys, VELOCITY);
     }
 
