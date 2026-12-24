@@ -103,7 +103,8 @@ fn within(field: &'static str, value: f32, bounds: (f32, f32)) -> Result<(), Sch
 /// Clean-room 42.7 ms open spruce soundboard + open-lid stereo radiator (`open_plate_v1`).
 ///
 /// When present on `SoundboardVoicing`, replaces the legacy FDN + body-mode + sparse
-/// early-reflection chain with a zero-latency uniform-partitioned stereo FIR radiator.
+/// early-reflection chain with a zero-latency uniform-partitioned stereo FIR radiator. The
+/// body modes ring on beside it after each blow.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenPlateVoicing {

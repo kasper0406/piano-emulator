@@ -43,7 +43,7 @@
 //! independent rather than correlated.
 
 use crate::preset::{EventNoise, NoiseAnchor, NoiseTables};
-use crate::types::{db_to_amp, interp_anchors, key_position, SAMPLE_RATE};
+use crate::types::{db_to_amp, interp_anchors, key_position, velocity_from_midi, SAMPLE_RATE};
 
 /// Upper edge of the **action's** spectrum, Hz.
 ///
@@ -109,6 +109,18 @@ pub const NOMINAL_PEDAL_DRIVE: f32 = 1.0;
 /// level of −20 dB means −20 dB under the note it is part of, at the velocity
 /// that note was measured at.
 pub const NOMINAL_STRIKE_DRIVE: f32 = crate::preset::NOMINAL_STRIKE_VELOCITY as f32 / 127.0;
+
+/// How much of its tabulated level a key-off keeps after a note struck at `vel`: all of it
+/// at velocity 90, which the tables are quoted against, and in proportion to the velocity
+/// from there, about 12 dB down and 3 up at most.
+///
+/// A key played gently is let go gently, and few keyboards say so: most send no release
+/// velocity. The library plays its own releases by the velocity of the note. A key pressed
+/// without a blow plays the table's level.
+pub fn key_off_blow(vel: u16) -> f32 {
+    let nominal = f32::from(crate::preset::NOMINAL_STRIKE_VELOCITY);
+    (velocity_from_midi(vel) / nominal).clamp(0.25, std::f32::consts::SQRT_2)
+}
 
 /// Seed for the event on `key` at `frame`.
 ///
@@ -359,6 +371,11 @@ impl EventModel {
             velocity_db,
             reference: drive_reference,
         }
+    }
+
+    /// The same event `gain` times as loud.
+    pub fn scaled(self, gain: f32) -> EventModel {
+        EventModel { level: self.level * gain, ..self }
     }
 
     /// An event of this shape at unit peak amplitude and with no velocity
@@ -955,8 +972,8 @@ mod tests {
             "velocity span {span:.1} dB"
         );
         // ... and at the nominal drive the burst peaks at the tabulated level
-        // relative to a strike, which is the number `docs/history/TUNING_REPORT.md` §5
-        // reports for C4: -35.4 dB. Averaged over seeds, because the peak of
+        // relative to a strike, which for C4 is -43.4 dB: the -35.4 of
+        // `docs/history/TUNING_REPORT.md` §5 less the 8 dB of `DECISIONS.md` 670. Averaged over seeds, because the peak of
         // one realization of a noise band scatters by a couple of dB and that
         // scatter is a feature: no two releases of a real key are identical.
         // Two means over eight draws each still differ by a dB or so, which is
@@ -976,14 +993,14 @@ mod tests {
         // the calibration says a velocity-90 strike of this key comes to
         // (`calibrate.rs`), which is what the table's dB are relative to. That
         // the *rendered* thump then lands there through the board is
-        // `acceptance::a_note_off_thumps_at_the_level_the_recordings_measured`.
+        // `acceptance::a_note_off_thumps_at_the_level_the_preset_asks_for`.
         let preset = Preset::default();
         let shapes = NoiseShapes::new(&preset.noise);
         let reference = MechanismCalibration::new(&preset, &shapes).key_off(60);
         let re_strike = mean - amp_to_db(reference);
         assert!(
-            (re_strike + 35.4).abs() < 2.5,
-            "C4 key-off is {re_strike:.1} dB re a strike, expected -35.4"
+            (re_strike + 43.4).abs() < 2.5,
+            "C4 key-off is {re_strike:.1} dB re a strike, expected -43.4"
         );
     }
 }

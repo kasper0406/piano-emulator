@@ -204,7 +204,7 @@ fn hash_noise(noise: &NoiseTables) -> u64 {
 
 /// **The bit-exactness pin**, the other half of the falsification.
 ///
-/// Measured 2026-08-20 on `presets/salamander-c5.toml`'s own `[noise]` tables —
+/// Measured 2026-08-20 on `presets/salamander-c5.toml`'s then `[noise]` tables —
 /// the four mechanism events as the survey wrote them before the gate existed —
 /// and reproduced by the gated code from the corpus. **Do not update this
 /// constant to make a test pass.** It moving means the mechanism of the one
@@ -245,8 +245,14 @@ fn salamanders_own_mechanism_is_written_bit_identically() {
     for ((name, ours), (_, theirs)) in fitted.events().into_iter().zip(shipped.noise.events()) {
         assert_eq!(ours, theirs, "[noise.{name}] moved");
     }
+    // The pin is on what was measured, before the 8 dB the owner took off it
+    // (`DECISIONS.md` 670).
+    let as_recorded = NoiseConfig {
+        key_off_db: 0.0,
+        ..config
+    };
     assert_eq!(
-        hash_noise(&fitted),
+        hash_noise(&fit_noise_screened(&measurements, &base.noise, &as_recorded).0),
         SALAMANDER_MECHANISM_HASH,
         "the mechanism of the measured preset moved"
     );

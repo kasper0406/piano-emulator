@@ -1059,7 +1059,8 @@ pub struct SoundboardVoicing {
     /// Direct/board balance: `out = (1 - mix) * panned + mix * board`.
     #[serde(serialize_with = "short::scalar")]
     pub board_mix: f32,
-    /// Weight of the body-mode bank in the board's drive signal.
+    /// Weight of the body-mode bank in the board's drive signal; with `open_plate`, the
+    /// level of the ring it leaves after the blow.
     #[serde(serialize_with = "short::scalar")]
     pub body_mix: f32,
     /// Broadband gain correction that makes the board path unity, so
@@ -1090,7 +1091,8 @@ pub struct SoundboardVoicing {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_plate: Option<OpenPlateVoicing>,
     /// Body modes. Their frequencies are kept off the equal-tempered grid so
-    /// no single key is emphasised.
+    /// no single key is emphasised. With `open_plate` they ring 3 times as long as `q`
+    /// says.
     pub body_modes: Vec<BodyMode>,
     /// The strings' **radiated response between their partials**.
     ///
@@ -1160,7 +1162,8 @@ pub struct BodyMode {
     pub hz: f32,
     #[serde(serialize_with = "short::scalar")]
     pub q: f32,
-    /// Peak gain relative to the board's drive signal.
+    /// Peak gain relative to the board's drive signal. With `open_plate`, the mode's weight
+    /// in the ring after the blow, before the ring's own band (`DECISIONS.md` 660).
     #[serde(serialize_with = "short::scalar")]
     pub gain: f32,
 }
@@ -2809,9 +2812,9 @@ fn is_default_noise(noise: &NoiseTables) -> bool {
 ///
 /// Levels are that table's "peak re strike" column, anchored at the keys the
 /// samples belong to: `rel1` = A0, `rel37` = A3, `rel40` = C4, `rel52` = C5,
-/// `rel76` = C7. They are not smooth — the recordings differ by 10 dB between
-/// neighbouring octaves — and they are written as measured rather than
-/// flattened, because a hand-drawn curve here would be a guess dressed as data.
+/// `rel76` = C7. The key-off is written 8 dB under what was measured, and C5 6
+/// more: at the measured level the owner heard it as too loud, and `rel52`
+/// stands 5 to 12 dB over the other four (`DECISIONS.md` 670).
 ///
 /// The one event the report could **not** measure is the damper *lift*:
 /// Salamander ships no such sample, and no library does, because a lift under a
@@ -2824,11 +2827,11 @@ impl Default for NoiseTables {
     fn default() -> NoiseTables {
         // (key, peak dB re a velocity-90 strike of that key)
         const KEY_OFF: [(u8, f32); 5] = [
-            (21, -37.3),
-            (57, -30.2),
-            (60, -35.4),
-            (72, -25.4),
-            (96, -33.5),
+            (21, -45.3),
+            (57, -38.2),
+            (60, -43.4),
+            (72, -39.4),
+            (96, -41.5),
         ];
         let anchors = |table: &[(u8, f32)], offset: f32| -> Vec<NoiseAnchor> {
             table

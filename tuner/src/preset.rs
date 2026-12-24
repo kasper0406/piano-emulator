@@ -973,17 +973,17 @@ impl NoiseTables {
     }
 }
 
-/// The mechanism as `docs/history/TUNING_REPORT.md` §5 measured it — the engine's own
-/// default, duplicated here because the file is the interface between the two
+/// The mechanism as `docs/history/TUNING_REPORT.md` §5 measured it, its key-off
+/// turned down (`DECISIONS.md` 670) — the engine's own default, duplicated here because the file is the interface between the two
 /// crates and a section written at its default must not appear in it.
 impl Default for NoiseTables {
     fn default() -> NoiseTables {
         const KEY_OFF: [(u8, f32); 5] = [
-            (21, -37.3),
-            (57, -30.2),
-            (60, -35.4),
-            (72, -25.4),
-            (96, -33.5),
+            (21, -45.3),
+            (57, -38.2),
+            (60, -43.4),
+            (72, -39.4),
+            (96, -41.5),
         ];
         let anchors = |table: &[(u8, f32)], offset: f32| -> Vec<NoiseAnchor> {
             table

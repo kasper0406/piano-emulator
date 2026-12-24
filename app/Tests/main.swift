@@ -905,6 +905,28 @@ func the_factory_presets_are_all_there() throws {
     }
 }
 
+func every_place_states_one_version() throws {
+    // The app registers the unit itself when the extension is not there.
+    let folder = Bundle.main.executableURL!.deletingLastPathComponent()
+    let plist = try PropertyListSerialization.propertyList(
+        from: Data(contentsOf: folder.appendingPathComponent("AUv3-Info.plist")), format: nil)
+    let `extension` = (plist as? [String: Any])?["NSExtension"] as? [String: Any]
+    let attributes = `extension`?["NSExtensionAttributes"] as? [String: Any]
+    let components = attributes?["AudioComponents"] as? [[String: Any]]
+    let registered = components?.first?["version"] as? Int
+    let version = PianoIdentity.version
+    check(
+        registered == Int(version),
+        "the extension registers version \(registered ?? -1), the app \(version)")
+
+    let name = "\(version >> 16).\(version >> 8 & 0xff).\(version & 0xff)"
+    let project = try String(
+        contentsOf: folder.appendingPathComponent("project.yml"), encoding: .utf8)
+    let stated = project.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        .filter { $0.hasPrefix("MARKETING_VERSION:") }
+    check(stated == ["MARKETING_VERSION: \"\(name)\""], "and the bundles say \(name): \(stated)")
+}
+
 // MARK: - the app
 
 /// One MIDI 1.0 message in an event list.
@@ -1427,6 +1449,7 @@ let tests: [(String, () throws -> Void)] = [
     ("the_trim_moves_in_order", the_trim_moves_in_order),
     ("the_tail_outlasts_the_strings", the_tail_outlasts_the_strings),
     ("the_factory_presets_are_all_there", the_factory_presets_are_all_there),
+    ("every_place_states_one_version", every_place_states_one_version),
     ("a_source_that_leaves_lets_go", a_source_that_leaves_lets_go),
     ("an_unplugged_keyboard_lets_go", an_unplugged_keyboard_lets_go),
     (

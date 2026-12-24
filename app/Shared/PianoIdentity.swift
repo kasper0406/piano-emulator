@@ -27,8 +27,9 @@ public enum PianoIdentity {
     /// unique enough for a machine and honest about being provisional.
     public static let manufacturer: OSType = fourCharCode("KsNi")
 
-    /// 1.0.0, in Core Audio's packed form: `0xMMMMmmbb`.
-    public static let version: UInt32 = 0x0001_0000
+    /// 0.1.0, in Core Audio's packed form: `0xMMMMmmbb`. `AUv3/Info.plist` has
+    /// the same number and `project.yml` the same version; a test compares them.
+    public static let version: UInt32 = 0x0000_0100
 
     public static var componentDescription: AudioComponentDescription {
         AudioComponentDescription(

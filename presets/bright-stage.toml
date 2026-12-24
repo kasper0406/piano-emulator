@@ -1702,23 +1702,23 @@ velocity_db = 12.0
 
 [[noise.key_off.level_db]]
 key = 21
-db = -40.3
+db = -48.3
 
 [[noise.key_off.level_db]]
 key = 57
-db = -33.2
+db = -41.2
 
 [[noise.key_off.level_db]]
 key = 60
-db = -38.4
+db = -46.4
 
 [[noise.key_off.level_db]]
 key = 72
-db = -28.4
+db = -42.4
 
 [[noise.key_off.level_db]]
 key = 96
-db = -36.5
+db = -44.5
 
 [noise.damper_lift]
 centroid_hz = 280.0
@@ -1727,23 +1727,23 @@ velocity_db = 12.0
 
 [[noise.damper_lift.level_db]]
 key = 21
-db = -46.3
+db = -54.3
 
 [[noise.damper_lift.level_db]]
 key = 57
-db = -39.2
+db = -47.2
 
 [[noise.damper_lift.level_db]]
 key = 60
-db = -44.4
+db = -52.4
 
 [[noise.damper_lift.level_db]]
 key = 72
-db = -34.4
+db = -48.4
 
 [[noise.damper_lift.level_db]]
 key = 96
-db = -42.5
+db = -50.5
 
 [noise.pedal_down]
 centroid_hz = 77.0
