@@ -922,7 +922,9 @@ func every_place_states_one_version() throws {
     let name = "\(version >> 16).\(version >> 8 & 0xff).\(version & 0xff)"
     let project = try String(
         contentsOf: folder.appendingPathComponent("project.yml"), encoding: .utf8)
-    check(project.contains("MARKETING_VERSION: \"\(name)\""), "and the bundles say \(name)")
+    let stated = project.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        .filter { $0.hasPrefix("MARKETING_VERSION:") }
+    check(stated == ["MARKETING_VERSION: \"\(name)\""], "and the bundles say \(name): \(stated)")
 }
 
 // MARK: - the app
