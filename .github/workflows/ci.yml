@@ -24,6 +24,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-26, ubuntu-24.04]
+        # Three machines per system, so the wait is the longest part and not the
+        # sum. Together they run what `cargo test --release` runs.
+        part: [engine, tuner-levels, tuner-rest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     steps:
@@ -37,15 +40,28 @@ jobs:
         run: rustup toolchain install 1.82.0 --profile minimal --no-self-update && rustc -V
       # Without it the byte-for-byte header check passes unread.
       - name: cbindgen
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.part == 'engine'
         run: cargo install cbindgen --version 0.28.0 --locked
-      # The default members: engine, ffi, tuner, schema. The recordings are not
-      # here, so the tests that need them are listed as ignored.
-      - run: cargo test --release --locked --no-fail-fast
+      # The recordings are not here, so the tests that need them are listed as
+      # ignored.
+      - name: Every crate but the tuner
+        if: matrix.part == 'engine'
+        run: cargo test --release --locked --no-fail-fast --workspace --exclude forensics --exclude piano-tuner
+      # The two slowest files of the tuner.
+      - name: Tuner, level and calibration
+        if: matrix.part == 'tuner-levels'
+        run: cargo test --release --locked --no-fail-fast -p piano-tuner --test level --test calibration
+      # Takes those two away and lets cargo find the rest, so nothing new is missed.
+      - name: Tuner, everything else
+        if: matrix.part == 'tuner-rest'
+        run: |
+          rm tuner/tests/level.rs tuner/tests/calibration.rs
+          cargo test --release --locked --no-fail-fast -p piano-tuner
       - name: forensics still builds
+        if: matrix.part == 'engine'
         run: cargo check --release --locked -p forensics --all-targets
       - name: Slow sweeps
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && matrix.part == 'engine'
         run: cargo test --release --locked -p piano-emulator --test variation -- --ignored slow_
 
   swift:
