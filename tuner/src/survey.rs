@@ -874,10 +874,6 @@ fn cache_path(dir: &Path, sample: &Sample, stft: &StftConfig) -> PathBuf {
 /// recording of a key the library never struck is measured against the nearest
 /// key it did, and says which.
 ///
-/// It still reads the fold-down, where every other stage reads the channels
-/// (`DECISIONS.md` 678): the shipped `[noise]` tables are pinned bit for bit to
-/// what it writes, so reading it right is a change to `salamander-c5`.
-///
 /// A recording that will not decode is skipped rather than fatal: this runs at
 /// the end of a survey that took minutes, and one missing file must not cost
 /// the other ninety.
@@ -894,7 +890,7 @@ pub fn measure_mechanism(
         let sample = library.nearest_layer(key, config.reference_velocity)?;
         let level = *strikes.entry(sample.path.clone()).or_insert_with(|| {
             let recording = audio::load_at(&sample.path, SAMPLE_RATE).ok()?;
-            let metrics = transient_metrics(&recording.fold_down(), f64::from(SAMPLE_RATE))?;
+            let metrics = transient_metrics(&recording, f64::from(SAMPLE_RATE))?;
             Some(sample.volume_db + 20.0 * metrics.peak.log10())
         });
         Some((sample.key, level?))
@@ -905,7 +901,7 @@ pub fn measure_mechanism(
             .into_iter()
             .filter_map(|sample| {
                 let recording = audio::load_at(&sample.path, SAMPLE_RATE).ok()?;
-                let metrics = transient_metrics(&recording.fold_down(), f64::from(SAMPLE_RATE))?;
+                let metrics = transient_metrics(&recording, f64::from(SAMPLE_RATE))?;
                 // A global event has no key of its own; the middle of the
                 // keyboard is what §5 measured the pedal against.
                 let (reference_key, strike_db) = reference(sample.key.unwrap_or(60))?;

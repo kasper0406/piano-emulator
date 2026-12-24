@@ -35,7 +35,7 @@ use piano_tuner::estimate::noise::{
 };
 use piano_tuner::preset::{EventNoise, NoiseTables, Preset};
 use piano_tuner::survey::measure_mechanism;
-use piano_tuner::SampleLibrary;
+use piano_tuner::{Audio, SampleLibrary};
 
 fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -204,12 +204,12 @@ fn hash_noise(noise: &NoiseTables) -> u64 {
 
 /// **The bit-exactness pin**, the other half of the falsification.
 ///
-/// Measured 2026-08-20 on `presets/salamander-c5.toml`'s then `[noise]` tables —
-/// the four mechanism events as the survey wrote them before the gate existed —
-/// and reproduced by the gated code from the corpus. **Do not update this
+/// Measured 2026-12-24 on the corpus, with the recordings read per channel
+/// (`DECISIONS.md` 678); before that it was the four events as the survey wrote
+/// them off the fold-down on 2026-08-20. **Do not update this
 /// constant to make a test pass.** It moving means the mechanism of the one
 /// measured piano this repository is barred against has moved.
-const SALAMANDER_MECHANISM_HASH: u64 = 0xf250_ba06_a3d1_3131;
+const SALAMANDER_MECHANISM_HASH: u64 = 0xff0f_24c6_b90d_11d4;
 
 /// The gate costs the genuine library nothing: same readings, same tables, and
 /// they are the tables already in the shipped preset.
@@ -256,4 +256,40 @@ fn salamanders_own_mechanism_is_written_bit_identically() {
         SALAMANDER_MECHANISM_HASH,
         "the mechanism of the measured preset moved"
     );
+}
+
+/// A key-off recorded with its channels in antiphase reads what it reads with
+/// them in phase, and so does the strike it is quoted against.
+#[test]
+fn a_mechanism_recording_in_antiphase_reads_the_same() {
+    let dir = std::env::temp_dir().join(format!("mechanism-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let level = |right: f32| {
+        for (file, peak) in [("strike.wav", 0.5f32), ("off.wav", 0.01)] {
+            let left: Vec<f32> = (0..24_000)
+                .map(|i| {
+                    let t = i as f32 / 48_000.0;
+                    peak * (-12.0 * t).exp() * (std::f32::consts::TAU * 220.0 * t).sin()
+                })
+                .collect();
+            let other = left.iter().map(|x| x * right).collect();
+            Audio { channels: vec![left, other], sample_rate: 48_000 }
+                .write_wav(&dir.join(file))
+                .expect("a scratch file");
+        }
+        let map = dir.join("map.sfz");
+        std::fs::write(
+            &map,
+            "<region> sample=strike.wav lokey=60 hikey=60 pitch_keycenter=60\n\
+             <region> trigger=release pitch_keytrack=0 sample=off.wav lokey=60 hikey=60 pitch_keycenter=60\n",
+        )
+        .expect("a scratch map");
+        let library = SampleLibrary::from_sfz(&map).expect("the map reads");
+        let read = measure_mechanism(&library, &NoiseConfig::default());
+        read.key_off.first().map(|e| e.level_db)
+    };
+    let (in_phase, antiphase) = (level(1.0), level(-1.0));
+    std::fs::remove_dir_all(&dir).expect("the scratch directory");
+    let (a, b) = (in_phase.expect("a reading"), antiphase.expect("a reading"));
+    assert!((a - b).abs() < 0.01 && (a + 34.0).abs() < 0.1, "{a:.2} dB, {b:.2} in antiphase");
 }
