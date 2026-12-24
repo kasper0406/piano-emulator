@@ -27,12 +27,13 @@ required-features = ["tools"]
 # downstream that wants the *library* alone takes it with
 # `default-features = false` and links none of them.
 default = ["tools"]
-tools = ["engine-events", "dep:png", "dep:rayon"]
+tools = ["engine-events", "dep:png"]
 # The sampler's translation of the engine's own event list into the reference
 # player's, and back (`sampler::engine_events`). Not on by itself, so the
 # library still links without the engine; on inside this crate's own tests,
 # which have the engine as a dev-dependency anyway, and on whenever `tools` is.
-engine-events = ["dep:piano-emulator"]
+# With it come `checks`, which render in bulk and so take the thread pool.
+engine-events = ["dep:piano-emulator", "dep:rayon"]
 
 [dependencies]
 hound = "3.5"
@@ -55,8 +56,8 @@ png = { version = "0.17", optional = true }
 # independent notes per run; each render builds its own engine and shares
 # nothing, so the loops over them are data-parallel by construction. The
 # library measures one signal at a time and stays single-threaded; only the
-# tools that run it in bulk pay for a thread pool, which is why this is behind
-# `tools` rather than unconditional. Every parallel loop collects into an
+# tools and `checks`, which run it in bulk, pay for a thread pool, which is why
+# this is optional. Every parallel loop collects into an
 # ordered container, so the output is the same bytes at any thread count
 # (`DECISIONS.md` 284).
 rayon = { version = "1.12", optional = true }

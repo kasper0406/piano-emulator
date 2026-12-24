@@ -38,6 +38,8 @@
 pub mod adapter;
 pub mod audio;
 pub mod cache;
+#[cfg(feature = "engine-events")]
+pub mod checks;
 pub mod error;
 pub mod estimate;
 pub mod library;

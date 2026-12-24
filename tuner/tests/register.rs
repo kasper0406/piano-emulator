@@ -44,11 +44,12 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use piano_emulator::preset::{Preset, RegisterVelocityCurve, VelocityCurve};
+use piano_tuner::checks::{self, fundamentals_faults, plan_for, presence_line};
 use piano_tuner::realism::STEREO_PREROLL_SAMPLES;
 use piano_tuner::register::{
     body_band, fit_law, law_cost, law_errors, law_slope, measure_law, measure_presence_uncached,
-    measure_uncached, measure_upper_uncached, presence_column_name, read_from_onset,
-    without_strike, Board, Keys, LawCell, LawRefusal, PresenceBoard, PresenceVerdict, Register,
+    measure_uncached, measure_upper_uncached, read_from_onset,
+    without_strike, Board, Keys, LawCell, LawRefusal, PresenceBoard, Register,
     Statistic, UpperBoard, LAW_REACH_DB, PRESENCE_LOWEST_KEY, RENDER_S, UPPER_BANDS_HZ,
     UPPER_LOWEST_KEY, UPPER_WINDOWS_S, VELOCITIES,
 };
@@ -518,18 +519,6 @@ fn bare_presence() -> Option<&'static PresenceBoard> {
         .as_ref()
 }
 
-fn presence_line(v: &PresenceVerdict) -> String {
-    format!(
-        "{} {}: mean |engine - recording| {:.2} dB (signed {:+.2}) over {} cells against a bar of {:.2}",
-        v.register.name(),
-        presence_column_name(v.column),
-        v.value,
-        v.signed,
-        v.read,
-        v.bar
-    )
-}
-
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the gate is only meaningful in --release")]
 #[cfg_attr(
@@ -542,49 +531,16 @@ fn every_recorded_keys_strike_presence_is_inside_its_bar() {
     };
     let report = board.report();
     println!("{report}");
-    // Every recorded key from A1 up at every velocity: Salamander records
-    // every third key, 26 of them from A1.
-    assert_eq!(board.cells.len(), 26 * VELOCITIES.len(), "{report}");
-    let verdicts = board.verdicts();
-    assert_eq!(verdicts.len(), 2, "{report}");
-    for v in &verdicts {
-        // every key of the register at every velocity is read
-        let cells = board
-            .cells
-            .iter()
-            .filter(|c| Register::of(c.key) == v.register)
-            .count();
-        assert_eq!(v.read, cells, "{}\n{report}", presence_line(v));
-    }
-    let failed: Vec<String> = verdicts
-        .iter()
-        .filter(|v| !v.pass)
-        .map(presence_line)
-        .collect();
-    assert!(failed.is_empty(), "{}\n{report}", failed.join("\n"));
+    let faults = checks::salamanders_presence_faults(board);
+    assert!(faults.is_empty(), "{}\n{report}", faults.join("\n"));
 }
 
-/// A preset's second partial stands where its recordings have it against the
-/// fundamental, over the strike, within 4 dB on average in each register. Fitted
-/// on the mono sum of a spaced pair these were up to 16 dB off (`DECISIONS.md`
-/// 671, 674).
-fn the_fundamentals_hold_their_place(name: &str, sfz: &str) {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
-    let preset = Preset::load(&root.join(format!("presets/{name}.toml"))).expect("loads");
-    let sfz = root.join("data").join(sfz);
-    let board = measure_presence_uncached(&preset, &sfz, &VELOCITIES).expect("the board measures");
-    let read: Vec<PresenceVerdict> = board
-        .all()
-        .into_iter()
-        .filter(|v| presence_column_name(v.column) == "p2 re p1 0-100 ms")
-        .filter(|v| matches!(v.register, Register::Bass | Register::Tenor | Register::Treble))
-        .collect();
-    assert_eq!(read.len(), 3);
-    for v in &read {
-        let register = v.register.name();
-        println!("{name}, {register}: {:.2} dB off (limit 4)", v.value);
-    }
-    assert!(read.iter().all(|v| v.read > 0 && v.value < 4.0), "{name}");
+fn the_fundamentals_hold_their_place(name: &str) {
+    let sfz = plan_for(name).expect("a measured preset").sfz();
+    let board = measure_presence_uncached(&checks::shipped(name), &sfz, &VELOCITIES)
+        .expect("the board measures");
+    let faults = fundamentals_faults(name, &board);
+    assert!(faults.is_empty(), "{}", faults.join("\n"));
 }
 
 /// The mono fit read 5.2, 4.7 and 12.8 dB here, bass to treble; now 1.5, 1.3, 3.0.
@@ -595,10 +551,7 @@ fn the_fundamentals_hold_their_place(name: &str, sfz: &str) {
     ignore = "needs data/vcsl-knight-upright"
 )]
 fn the_uprights_fundamentals_hold_their_place() {
-    the_fundamentals_hold_their_place(
-        "upright-parlour",
-        "vcsl-knight-upright/vcsl-knight-upright.sfz",
-    );
+    the_fundamentals_hold_their_place("upright-parlour");
 }
 
 /// The mono fit read 1.9, 6.3 and 16.5 dB here; now 0.4, 0.3 and 2.6.
@@ -609,10 +562,7 @@ fn the_uprights_fundamentals_hold_their_place() {
     ignore = "needs data/bitklavier-piano-bar"
 )]
 fn the_grands_fundamentals_hold_their_place() {
-    the_fundamentals_hold_their_place(
-        "concert-grand-d",
-        "bitklavier-piano-bar/bitklavier-piano-bar.sfz",
-    );
+    the_fundamentals_hold_their_place("concert-grand-d");
 }
 
 #[test]
