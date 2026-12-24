@@ -101,9 +101,14 @@ fn cross(l: &[Complex64], r: &[Complex64]) -> [Complex64; PHASE_BANDS] {
     bands
 }
 
+/// The band in which the ears compare the wave itself.
+fn fine(x: &[f32]) -> Vec<Complex64> {
+    band(x.iter().map(|&v| f64::from(v)), 300.0, 1_400.0)
+}
+
 fn read(l: &[f32], r: &[f32]) -> Note {
     let ears = [l, r].map(|x| x.iter().map(|&v| f64::from(v)));
-    let [fine_l, fine_r] = ears.clone().map(|x| band(x, 300.0, 1_400.0));
+    let [fine_l, fine_r] = [l, r].map(fine);
     let [treble_l, treble_r] = ears.map(|x| band(x, 2_000.0, 8_000.0));
     let treble_side = side_over_mid(&treble_l, &treble_r);
     let treble_ild_db = 10.0 * (power(&treble_l) / power(&treble_r)).log10();
@@ -236,7 +241,7 @@ fn furthest(lags: &[f64]) -> f64 {
 /// No key's fine structure lags by more than [`LAG_BAR_US`].
 pub fn lag_faults(preset: &Preset) -> Vec<String> {
     let notes = line(preset, FIRST_KEY..=LAST_LAG_KEY, 80);
-    let lags: Vec<f64> = notes.iter().map(|[l, r]| read(l, r).lag_us).collect();
+    let lags: Vec<f64> = notes.iter().map(|[l, r]| lag_us(&fine(l), &fine(r))).collect();
     let worst = furthest(&lags);
     if worst <= LAG_BAR_US {
         return Vec::new();

@@ -74,7 +74,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         return Err(USAGE.into());
     };
 
-    if let Some(taken) = refused.iter().find(|path| path.exists() || **path == out) {
+    if let Some(taken) = refused.iter().find(|path| path.exists() || same_file(path, &out)) {
         return Err(format!("--refused {}: it wants a file of its own", taken.display()).into());
     }
 
@@ -143,6 +143,17 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|refusal| kept(refusal.to_string(), &now, refused.as_deref()))?;
     println!("\nevery check passes: wrote {}", out.display());
     Ok(())
+}
+
+/// Whether two names, of files that need not be there yet, are one file's. Names
+/// that differ in case alone are one on a Mac, and taken for one everywhere.
+fn same_file(a: &Path, b: &Path) -> bool {
+    let folder = |path: &Path| {
+        let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        folder.canonicalize().unwrap_or_else(|_| folder.to_owned())
+    };
+    let name = |path: &Path| path.file_name().map(|name| name.to_ascii_lowercase());
+    name(a) == name(b) && folder(a) == folder(b)
 }
 
 /// Writes what was refused where it was asked for, for the stages that may still
@@ -252,6 +263,22 @@ mod tests {
         check_and_save(&path, &shipped, plan, &plan.sfz()).expect("saves");
         assert_eq!(read(), shipped.to_toml());
         std::fs::remove_file(&path).expect("removes");
+    }
+
+    #[test]
+    fn one_file_by_two_names_is_one_file() {
+        let dir = std::env::temp_dir().join(format!("same-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).expect("a scratch directory");
+        let out = dir.join("out.toml");
+        for other in ["sub/../out.toml", "./out.toml", "Out.toml"] {
+            assert!(same_file(&out, &dir.join(other)), "{other}");
+        }
+        for other in ["sub/out.toml", "other.toml"] {
+            assert!(!same_file(&out, &dir.join(other)), "{other}");
+        }
+        assert!(same_file(Path::new("x.toml"), Path::new("./x.toml")));
+        assert!(!same_file(Path::new("/nowhere/x.toml"), Path::new("x.toml")));
+        std::fs::remove_dir_all(&dir).expect("removes the scratch directory");
     }
 
     /// Refused before anything is rendered, with the file that is there untouched.

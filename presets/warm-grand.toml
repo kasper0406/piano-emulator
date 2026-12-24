@@ -1,5 +1,5 @@
 name = "warm-grand"
-description = "Hand-voiced warm grand, derived by `piano-tuner voice` from the salamander-c5 measurements and not a measurement of any instrument itself: needled hammers, the lid on the half stick, the microphones further from the hammers. Its strings, tuning, decay and texture are salamander-c5's, estimated from the Salamander Grand Piano V3 (Yamaha C5) by Alexander Holm, CC BY 3.0, and changed here."
+description = "Hand-voiced warm grand, derived by `piano-tuner voice` from the salamander-c5 measurements and not a measurement of any instrument itself: needled hammers, the lid on the half stick, more of the board and less of the strike, as from further away. Its strings, tuning, decay and texture are salamander-c5's, estimated from the Salamander Grand Piano V3 (Yamaha C5) by Alexander Holm, CC BY 3.0, and changed here."
 
 [voicing]
 excitation_scale = 0.4

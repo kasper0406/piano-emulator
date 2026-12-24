@@ -103,8 +103,8 @@ fn save(preset: &Preset, path: &Path) -> Exit {
 /// A medium grand with needled hammers, its lid on the half stick.
 fn warm_grand(p: &mut Preset) {
     p.description = "Hand-voiced warm grand, derived by `piano-tuner voice` from the salamander-c5 measurements \
-        and not a measurement of any instrument itself: needled hammers, the lid on the half stick, the microphones \
-        further from the hammers. Its strings, tuning, decay and texture are salamander-c5's, estimated from the \
+        and not a measurement of any instrument itself: needled hammers, the lid on the half stick, more of the \
+        board and less of the strike, as from further away. Its strings, tuning, decay and texture are salamander-c5's, estimated from the \
         Salamander Grand Piano V3 (Yamaha C5) by Alexander Holm, CC BY 3.0, and changed here."
         .into();
     // Needling the crown makes the felt four times softer at mezzo-forte, and
@@ -116,8 +116,8 @@ fn warm_grand(p: &mut Preset) {
     p.hammer.una_corda_stiffness = 0.6;
     let plate = &mut p.soundboard.open_plate;
     plate.lid_mix = 0.15; // half the lid: less of its first reflection (0.35)
-    // Microphones over the bridges and not over the strike line: more board,
-    // less strike.
+    // As if the microphones were over the bridges and not over the strike line:
+    // more board, less strike. The pair itself stays where it was.
     plate.body_trim_db = 0.4;
     plate.presence_db = -1.5;
     // Behind a half stick, further off, there is less of the treble that beams

@@ -422,20 +422,22 @@ piano-tuner listen       data/bitklavier-piano-bar presets/concert-grand-d.toml
 `mics` are not run, and `fit` is told its stages, without the strike's direction:
 
 ```sh
+d=$(mktemp -d)
 piano-tuner survey data/headroom-piano/headroom-piano.sfz --preset presets/default.toml \
-    --cache data/cache/headroom --name small-grand --out /tmp/1.toml --credit '...'
-piano-tuner fit data/headroom-piano/headroom-piano.sfz --preset /tmp/1.toml --out /tmp/2.toml \
+    --cache data/cache/headroom --name small-grand --out $d/1.toml --credit '...'
+piano-tuner fit data/headroom-piano/headroom-piano.sfz --preset $d/1.toml --out $d/2.toml \
     --stage false_beat --stage detune --stage partial_gains --stage texture
-piano-tuner tail data/headroom-piano /tmp/2.toml --passes 8 --out /tmp/3.toml
-piano-tuner level data/headroom-piano /tmp/3.toml --passes 3 --out /tmp/4.toml
-piano-tuner fit data/headroom-piano/headroom-piano.sfz --preset /tmp/4.toml --out /tmp/5.toml \
+piano-tuner tail data/headroom-piano $d/2.toml --passes 8 --out $d/3.toml
+piano-tuner level data/headroom-piano $d/3.toml --passes 3 --out $d/4.toml
+piano-tuner fit data/headroom-piano/headroom-piano.sfz --preset $d/4.toml --out $d/5.toml \
     --stage presence --stage ring
-piano-tuner retune data/headroom-piano/headroom-piano.sfz --preset /tmp/5.toml --out /tmp/6.toml \
-    --refused /tmp/6r.toml
-# A4 comes out at its limit, 9.0 dB under the recording at 2-4 s, so this may be refused; go on from
-# whichever of the two files it wrote (--refused wants a new name each run). Once more mends A4
-piano-tuner fit data/headroom-piano/headroom-piano.sfz --preset /tmp/6r.toml --out /tmp/7.toml --stage ring
-piano-tuner level data/headroom-piano /tmp/7.toml --passes 3 --out presets/small-grand.toml
+piano-tuner retune data/headroom-piano/headroom-piano.sfz --preset $d/5.toml --out $d/6.toml \
+    --refused $d/6r.toml
+# A4 comes out at its limit, 9.0 dB under the recording at 2-4 s, so this may be refused: go on from
+# whichever file it wrote. Once more mends A4
+[ -e $d/6.toml ] || mv $d/6r.toml $d/6.toml
+piano-tuner fit data/headroom-piano/headroom-piano.sfz --preset $d/6.toml --out $d/7.toml --stage ring
+piano-tuner level data/headroom-piano $d/7.toml --passes 3 --out presets/small-grand.toml
 piano-tuner voice --loudness      # and the description, by hand
 ```
 
@@ -697,7 +699,7 @@ preset's own `description` field.
 | `presets/felt-intimate.toml` | — | — | MIT | physically voiced soft-felt chamber piano: elevated felt hysteresis, cushioned contact width, warm soundboard roll-off with audible felt overtone detail, close-miked intimate open-plate spruce soundboard |
 | `presets/vintage-honkytonk.toml` | — | — | MIT | voiced tack piano: an old bar upright, unisons ~8–10 c apart (0 c on single strings), bounded per-note drift (±2–10 c), a tack in every hammer, short stiff strings, upright cabinet |
 | `presets/bright-stage.toml` | — | — | MIT | voiced bright stage grand: hard lacquered hammers that still open with the blow, high lid, presence and treble lift, wide image |
-| `presets/warm-grand.toml` | — | from `salamander-c5` | CC BY 3.0 | voiced: needled hammers, half-stick lid, microphones further off |
+| `presets/warm-grand.toml` | — | from `salamander-c5` | CC BY 3.0 | voiced: needled hammers, half-stick lid, less of the strike, as from further off |
 | `presets/felt-upright.toml` | — | from `upright-parlour` | CC0 1.0 | voiced: the practice rail's felt between hammers and strings, close microphones |
 | `presets/fortepiano.toml` | — | — | MIT | a Viennese grand of about 1795 computed from published string scales and leather hammers; real compass F1–F6 |
 

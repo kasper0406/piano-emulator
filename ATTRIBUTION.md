@@ -165,7 +165,7 @@ in 2002 at Headroom Recordings, Karlstad, Sweden, in a room of 120 m².
 
 ## `presets/warm-grand.toml` — voiced from salamander-c5
 
-`presets/salamander-c5.toml` with its hammers, microphones, lid and shelf
+`presets/salamander-c5.toml` with its hammers, lid, radiation and shelf
 changed by hand (`tuner/src/tools/voice.rs`). The strings, tuning, decay and
 texture are still estimates from the **Salamander Grand Piano V3** by
 **Alexander Holm**, **CC BY 3.0** — <https://creativecommons.org/licenses/by/3.0/>
