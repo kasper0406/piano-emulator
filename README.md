@@ -326,7 +326,7 @@ and `open_plate.stereo_width`, runs `fit --stage ring`, reads the ringing segmen
 and caps them, and fits the strike's velocity law where the library allows, in the one order that is right. Then it
 reads the test suite's own gates on level, held notes, segments, image, body, pitch, presence and, on Salamander,
 the melody board, and writes `--out` only if every one passes; if not it says which failed and by how much, and
-leaves the file that was there; `--refused <file>` keeps the refused result. It takes about a quarter of an hour. Run the whole suite once the preset is saved:
+leaves the file that was there; `--keep-refused` keeps the refused result, as `<out>.refused`. It takes about a quarter of an hour. Run the whole suite once the preset is saved:
 the upper-band, halo and stereo boards are not in it. The order and the reasons are in `tuner/src/tools/retune.rs`
 (`DECISIONS.md` 679-681).
 
@@ -432,10 +432,10 @@ piano-tuner level data/headroom-piano $d/3.toml --passes 3 --out $d/4.toml
 piano-tuner fit data/headroom-piano/headroom-piano.sfz --preset $d/4.toml --out $d/5.toml \
     --stage presence --stage ring
 piano-tuner retune data/headroom-piano/headroom-piano.sfz --preset $d/5.toml --out $d/6.toml \
-    --refused $d/6r.toml
+    --keep-refused
 # A4 comes out at its limit, 9.0 dB under the recording at 2-4 s, so this may be refused: go on from
 # whichever file it wrote. Once more mends A4
-[ -e $d/6.toml ] || mv $d/6r.toml $d/6.toml
+[ -e $d/6.toml ] || mv $d/6.toml.refused $d/6.toml
 piano-tuner fit data/headroom-piano/headroom-piano.sfz --preset $d/6.toml --out $d/7.toml --stage ring
 piano-tuner level data/headroom-piano $d/7.toml --passes 3 --out presets/small-grand.toml
 piano-tuner voice --loudness      # and the description, by hand

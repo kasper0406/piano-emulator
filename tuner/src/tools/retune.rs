@@ -50,16 +50,19 @@ const LEVEL_PASSES: usize = 3;
 const LEVEL_RUNS: usize = 4;
 
 const USAGE: &str =
-    "usage: retune <library.sfz> --preset <in.toml> --out <out.toml> [--refused <file>]";
+    "usage: retune <library.sfz> --preset <in.toml> --out <out.toml> [--keep-refused]";
 
 pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
-    let (mut sfz, mut preset, mut out, mut refused) = (None, None, None, None);
+    let (mut sfz, mut preset, mut out, mut keep) = (None, None, None, false);
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let slot = match arg.as_str() {
             "--preset" => &mut preset,
             "--out" => &mut out,
-            "--refused" => &mut refused,
+            "--keep-refused" => {
+                keep = true;
+                continue;
+            }
             flag if flag.starts_with("--") => return Err(format!("{flag}? {USAGE}").into()),
             _ => {
                 if sfz.replace(PathBuf::from(arg)).is_some() {
@@ -74,8 +77,9 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         return Err(USAGE.into());
     };
 
-    if let Some(taken) = refused.iter().find(|path| path.exists() || same_file(path, &out)) {
-        return Err(format!("--refused {}: it wants a file of its own", taken.display()).into());
+    let refused = keep.then(|| beside(&out, "refused"));
+    if let Some(taken) = refused.iter().find(|path| path.exists()) {
+        return Err(format!("{} is there already: move it away first", taken.display()).into());
     }
 
     let was = Preset::load(&preset)?;
@@ -145,18 +149,14 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Whether two names, of files that need not be there yet, are one file's. Names
-/// that differ in case alone are one on a Mac, and taken for one everywhere.
-fn same_file(a: &Path, b: &Path) -> bool {
-    let folder = |path: &Path| {
-        let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        folder.canonicalize().unwrap_or_else(|_| folder.to_owned())
-    };
-    let name = |path: &Path| path.file_name().map(|name| name.to_ascii_lowercase());
-    name(a) == name(b) && folder(a) == folder(b)
+/// `path` with `.ending` after its whole name, so never `path` itself.
+fn beside(path: &Path, ending: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{ending}"));
+    PathBuf::from(name)
 }
 
-/// Writes what was refused where it was asked for, for the stages that may still
+/// Writes what was refused beside where it would have gone, for the stages that may still
 /// mend it, and says so after the reason.
 fn kept(refusal: String, preset: &Preset, at: Option<&Path>) -> String {
     let Some(at) = at else { return refusal };
@@ -204,9 +204,7 @@ fn levelled(
 /// Writes beside `path` and renames, so that what was there is there until all
 /// of what replaces it is.
 fn replace(path: &Path, text: &str) -> std::io::Result<()> {
-    let mut beside = path.as_os_str().to_owned();
-    beside.push(format!(".{}.tmp", std::process::id()));
-    let beside = PathBuf::from(beside);
+    let beside = beside(path, &format!("{}.tmp", std::process::id()));
     std::fs::write(&beside, text)
         .and_then(|()| std::fs::rename(&beside, path))
         .inspect_err(|_| {
@@ -231,7 +229,7 @@ mod tests {
         assert_eq!(read(), "old");
         save_if_sound(&path, &preset, &[]).expect("saves");
         assert_eq!(read(), preset.to_toml());
-        // What is refused goes where it was asked for, and the reason comes first.
+        // What is refused is kept if that was asked for, and the reason comes first.
         let aside = dir.join("refused.toml");
         assert_eq!(kept("why".into(), &preset, None), "why");
         assert!(kept("why".into(), &preset, Some(&aside)).starts_with("why\n"));
@@ -265,22 +263,6 @@ mod tests {
         std::fs::remove_file(&path).expect("removes");
     }
 
-    #[test]
-    fn one_file_by_two_names_is_one_file() {
-        let dir = std::env::temp_dir().join(format!("same-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("sub")).expect("a scratch directory");
-        let out = dir.join("out.toml");
-        for other in ["sub/../out.toml", "./out.toml", "Out.toml"] {
-            assert!(same_file(&out, &dir.join(other)), "{other}");
-        }
-        for other in ["sub/out.toml", "other.toml"] {
-            assert!(!same_file(&out, &dir.join(other)), "{other}");
-        }
-        assert!(same_file(Path::new("x.toml"), Path::new("./x.toml")));
-        assert!(!same_file(Path::new("/nowhere/x.toml"), Path::new("x.toml")));
-        std::fs::remove_dir_all(&dir).expect("removes the scratch directory");
-    }
-
     /// Refused before anything is rendered, with the file that is there untouched.
     #[test]
     fn a_preset_nobody_measured_or_the_wrong_library_is_refused() {
@@ -290,11 +272,16 @@ mod tests {
             let args = [sfz, "--preset", &preset, "--out", "/nonexistent/out.toml"];
             run(args.map(String::from).to_vec()).expect_err("refused").to_string()
         };
-        // Nor is a file that is there given to `--refused`: it may be the input.
-        let taken = repo.join("presets/default.toml").display().to_string();
-        let args = ["any.sfz", "--preset", &taken, "--out", "/nonexistent/out.toml", "--refused", &taken];
+        // Nor is what an earlier run kept written over: it may be the input.
+        let out = std::env::temp_dir().join(format!("kept-{}.toml", std::process::id()));
+        let kept = beside(&out, "refused");
+        std::fs::write(&kept, "old").expect("writes");
+        let out = out.display().to_string();
+        let args = ["any.sfz", "--preset", "any.toml", "--out", &out, "--keep-refused"];
         let said = run(args.map(String::from).to_vec()).expect_err("refused").to_string();
-        assert!(said.contains("a file of its own"), "{said}");
+        assert!(said.contains("is there already"), "{said}");
+        assert_eq!(std::fs::read_to_string(&kept).expect("reads"), "old");
+        std::fs::remove_file(&kept).expect("removes");
         let said = retune("any.sfz", "presets/default.toml");
         assert!(said.contains("not a measured preset"), "{said}");
         let said = retune("any.sfz", "presets/upright-parlour.toml");
